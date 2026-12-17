@@ -32,8 +32,9 @@ export const keys = new Set([
   'primary+shift+tab',
 ])
 
-// Only local code can bind an OCR or AX observation to an action.
+// Only local code can bind an OCR, advisory observed label, or AX observation to an action.
 export const ocrTarget = Symbol('OCR target')
+export const observedLabel = Symbol('observed label')
 export const axTarget = Symbol('AX target')
 
 // Opaque AX references live in a module-private WeakMap so external JSON or
@@ -90,6 +91,36 @@ export function isAxContext(value) {
   return Boolean(value && axContexts.has(value))
 }
 
+const AX_MAX_NODES = 120
+const AX_MAX_PROMPT_CHARS = 4000
+const AX_MAX_NAME_CHARS = 80
+
+function cleanAxLabel(value) {
+  if (typeof value !== 'string') return ''
+  return value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, AX_MAX_NAME_CHARS)
+}
+
+function projectAxCandidate(c) {
+  const name = cleanAxLabel(c.name)
+  const context = cleanAxLabel(c.context)
+  const projected = {
+    id: c.id,
+    role: typeof c.role === 'string' && c.role ? c.role : 'control',
+    ...(name ? { name } : {}),
+    ...(context && context !== name ? { context } : {}),
+    x: Math.round(c.x),
+    y: Math.round(c.y),
+    width: Number.isFinite(c.width) ? Math.max(0, Math.round(c.width)) : 0,
+    height: Number.isFinite(c.height) ? Math.max(0, Math.round(c.height)) : 0,
+    disabled: false,
+    ...(typeof c.focused === 'boolean' ? { focused: c.focused } : {}),
+    ...(typeof c.selected === 'boolean' ? { selected: c.selected } : {}),
+    ...(typeof c.checked === 'boolean' || c.checked === 'mixed' ? { checked: c.checked } : {}),
+    ...(typeof c.expanded === 'boolean' ? { expanded: c.expanded } : {}),
+  }
+  return Object.freeze(projected)
+}
+
 export function createAxContext(observation) {
   if (
     !observation ||
@@ -117,7 +148,11 @@ export function createAxContext(observation) {
   }
   const displayed = new Map()
   const tokens = new Map()
+  const promptList = []
+  const labels = new Set()
+  let promptChars = 2
   for (const c of observation.candidates) {
+    if (promptList.length >= AX_MAX_NODES) break
     if (typeof c?.id !== 'string' || !c.id || counts.get(c.id) !== 1) continue
     if (c.disabled === true) continue
     if (!Number.isFinite(c.x) || !Number.isFinite(c.y)) continue
@@ -132,7 +167,14 @@ export function createAxContext(observation) {
     ) {
       continue
     }
-    displayed.set(c.id, { candidate: c, binding })
+    const projected = projectAxCandidate(c)
+    const itemLen = JSON.stringify(projected).length + (promptList.length ? 1 : 0)
+    if (promptChars + itemLen > AX_MAX_PROMPT_CHARS) break
+    promptChars += itemLen
+    promptList.push(projected)
+    if (projected.name) labels.add(projected.name)
+    if (projected.context) labels.add(projected.context)
+    displayed.set(c.id, { candidate: projected, binding })
   }
 
   let active = true
@@ -195,6 +237,13 @@ export function createAxContext(observation) {
     hitsProtected(point) {
       return Boolean(point && protectedRects.some((p) => pointInRawRect(point, p.rawRect)))
     },
+    promptControls() {
+      if (!active || consumed || !promptList.length) return null
+      return promptList.slice()
+    },
+    exposedLabels() {
+      return new Set(labels)
+    },
   }
   axContexts.add(ctx)
   return ctx
@@ -219,6 +268,7 @@ export function isAxClick(a) {
 export function sameAction(a, b) {
   if (JSON.stringify(a) !== JSON.stringify(b)) return false
   if (a?.[ocrTarget] !== b?.[ocrTarget]) return false
+  if (a?.[observedLabel] !== b?.[observedLabel]) return false
   const refA = a?.[axTarget]
   const refB = b?.[axTarget]
   if (!refA && !refB) return true
@@ -237,7 +287,7 @@ export function sameAction(a, b) {
 
 export function action(input) {
   if (!input || typeof input !== 'object' || typeof input.name !== 'string') throw Error('动作格式无效')
-  if (input.target !== undefined) throw Error('动作包含未解析的目标标识')
+  if (input.target !== undefined || input.observationId !== undefined) throw Error('动作包含未解析的目标标识')
   if (input[axTarget] !== undefined && !axRefs.has(input[axTarget])) throw Error('动作目标绑定无效')
   const a = { name: input.name }
   if (pointerActions.has(a.name)) {
@@ -301,6 +351,7 @@ export function action(input) {
   if (input.expectedEffect && !visibleOnly.has(a.name)) a.expectedEffect = string(input.expectedEffect, 240)
   if (input.review) a.review = string(input.review, 160)
   if (input[ocrTarget]) a[ocrTarget] = input[ocrTarget]
+  if (input[observedLabel]) a[observedLabel] = input[observedLabel]
   if (input[axTarget]) attachAxRef(a, input[axTarget])
   return a
 }

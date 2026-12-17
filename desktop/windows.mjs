@@ -70,6 +70,7 @@ const LEFT_DOWN = 2,
   RIGHT_UP = 16,
   WHEEL = 0x800
 const inputError = 'Windows 未接受输入，请检查窗口和权限'
+const SYNTHETIC_GRACE_MS = 50
 
 // Win64 INPUT is 40 bytes. The first DWORD identifies the event type and
 // the union begins at byte 8. Leave time and dwExtraInfo at the system defaults.
@@ -90,14 +91,39 @@ function mouse(flags, delta = 0) {
   return packet
 }
 
-export function openWindows({ screen }, _display, api = user32()) {
+export function openWindows({ screen }, _display, api = user32(), now = () => performance.now()) {
   let held = null
   let closed = false
   let previous
   let last = api.lastInput()
+  let pendingSynthetic = false
+  let syntheticUntil = 0
   const down = (code) => Boolean(api.state(code) & 0x8000)
   const available = () => {
     if (closed || modifiers.some(down) || down(vk.escape)) throw Error(inputError)
+  }
+  const consumeSynthetic = (tick) => {
+    if (!pendingSynthetic) return false
+    if (now() > syntheticUntil) {
+      pendingSynthetic = false
+      return false
+    }
+    if (tick === last) return false
+    pendingSynthetic = false
+    last = tick
+    return true
+  }
+  const syncAfterSend = (before) => {
+    const after = api.lastInput()
+    if (after !== before) {
+      last = after
+      pendingSynthetic = false
+    } else {
+      // SendInput updates GetLastInputInfo asynchronously on the Raw Input Thread.
+      // Allow the first delayed tick bump within a short window without self-takeover.
+      pendingSynthetic = true
+      syntheticUntil = now() + SYNTHETIC_GRACE_MS
+    }
   }
   const windowId = (hwnd) => {
     const pid = hwnd && api.owner(hwnd)
@@ -113,6 +139,9 @@ export function openWindows({ screen }, _display, api = user32()) {
   }
 
   function send(packets, kind, heldAfter = held) {
+    const before = api.lastInput()
+    const unobserved = before !== last && !consumeSynthetic(before)
+    if (unobserved && (kind === 'text' || kind === 'shortcut')) throw Error('检测到手动按键，已取消输入')
     const count = packets.length
     const sent = api.send(count, Buffer.concat(packets), INPUT_SIZE)
     if (sent !== count) {
@@ -123,10 +152,11 @@ export function openWindows({ screen }, _display, api = user32()) {
           kind === 'shortcut' ? packets.slice(-Math.min(sent, count - sent)) : sent % 2 ? [packets[sent]] : []
         if (releases.length) api.send(releases.length, Buffer.concat(releases), INPUT_SIZE)
       }
+      if (sent > 0 && !unobserved) syncAfterSend(before)
       throw Error(inputError)
     }
     held = heldAfter
-    last = api.lastInput()
+    if (!unobserved) syncAfterSend(before)
   }
 
   function button(which, pressed) {
@@ -157,6 +187,7 @@ export function openWindows({ screen }, _display, api = user32()) {
       // Only sample aggregate interaction time, Esc, and pointer buttons.
       // No keyboard hooks, key histories or clipboard access.
       const tick = api.lastInput()
+      consumeSynthetic(tick)
       const typing =
         !!previous &&
         tick !== last &&
@@ -171,10 +202,18 @@ export function openWindows({ screen }, _display, api = user32()) {
     },
     move(pos) {
       available()
+      const before = api.lastInput()
+      const unobserved = before !== last && !consumeSynthetic(before)
       // The controller holds the mouse button through the full drag motion.
       const { x, y } = screen.dipToScreenPoint(pos)
       if (!api.cursor(x, y)) throw Error(inputError)
-      last = api.lastInput()
+      if (!unobserved) {
+        const after = api.lastInput()
+        if (after !== before) {
+          last = after
+          pendingSynthetic = false
+        }
+      }
     },
     button,
     wheel(dy) {
@@ -211,8 +250,17 @@ export function openWindows({ screen }, _display, api = user32()) {
       }
     },
     close() {
+      if (closed) return
       closed = true
-      if (held) button(held, false)
+      if (held) {
+        const current = held
+        held = null
+        try {
+          send([mouse(current === 'right' ? RIGHT_UP : LEFT_UP)], 'mouse', null)
+        } catch {
+          // Best-effort release during teardown; UIPI can reject SendInput.
+        }
+      }
     },
   }
 }

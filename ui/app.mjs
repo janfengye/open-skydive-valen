@@ -7,7 +7,7 @@ import { showReport } from './activity.mjs'
 import { icons } from './icons.mjs'
 import { ink } from './ink.mjs'
 import { anchors, bounds, canvasControls, perform, setupLab, cancelLab } from './lab.mjs'
-import { createLaunch, preferredBrain, preferredTaskReview, dualDisclosure } from './launch.mjs'
+import { createLaunch, preferredBrain, preferredTaskReview, dualDisclosure, axDisclosure, axSlotSupported } from './launch.mjs'
 import { openMic, endMic } from './media.mjs'
 
 const $ = (id) => document.getElementById(id)
@@ -22,7 +22,10 @@ let caps = {},
   settingsOpen = false
 let acting,
   micOn = false,
+  voiceReady = false,
+  retryHint = '',
   compactVoice = false,
+  axReservedHeight = 0,
   launch,
   desktopFromLaunch = false,
   probeVersion = 0,
@@ -104,6 +107,8 @@ function refresh() {
   $('submit').hidden = active && !field.value.trim()
   $('submit').disabled = !field.value.trim()
   $('mic').setAttribute('aria-pressed', String(micOn))
+  // The recognizer can take seconds to load. Audio queues meanwhile, so say so.
+  $('mic').setAttribute('aria-busy', String(micOn && !voiceReady))
   $('mic').title = t(micOn ? '断开语音' : '开始说话')
   $('mic').querySelector('i').hidden = micOn
   $('mic').querySelector('.wave').hidden = !micOn
@@ -111,9 +116,11 @@ function refresh() {
     $('voiceStage').textContent = t('正在规划…')
     $('voiceStage').hidden = !!field.value
   } else if (field.value) $('voiceStage').hidden = true
-  field.placeholder = t(
+  field.placeholder = retryHint || t(
     micOn
-      ? '正在聆听…'
+      ? voiceReady
+        ? '正在聆听…'
+        : '正在准备语音…'
       : active
         ? '输入新的指令以调整…'
         : cfg.desktop && cfg.mode === 'local' && cfg.guide
@@ -172,7 +179,8 @@ function render(state) {
   $('dismiss').hidden = review || ['paused', 'running', 'thinking'].includes(phase)
   if (review) {
     const ms = state.countdownMs > 0 ? state.countdownMs : 0
-    $('allow').textContent = t(state.taskReview ? '允许连续输入' : ms ? '立即执行' : '确认执行')
+    const groupedLabel = state.kind === 'click' ? '确认点击并允许输入' : '允许连续输入'
+    $('allow').textContent = t(state.taskReview ? groupedLabel : ms ? '立即执行' : '确认执行')
     if (state.taskReview) {
       $('why').textContent = t('允许本条指令在当前应用连续输入文字和使用导航键。点击、提交和提示复核的动作需另行确认。')
     } else if (ms) {
@@ -269,11 +277,70 @@ function incrementalOptions(model, desktop) {
     ($('continuous').checked ? '' : t('提前拟定的操作须与最终指令一致，并按原有规则通过审批后才能执行。'))
 }
 
+function clearAxDockReservation() {
+  axReservedHeight = 0
+  document.body.classList.remove('ax-stable')
+  $('dock').style.minHeight = ''
+  $('feedback').style.maxHeight = ''
+}
+
+// Reserve enough height in the floating dock for review controls before the
+// first AX capture so review/checking/running never resize or shift the panel.
+function reserveAxDock() {
+  if (!cfg.desktop || !cfg.axTree || settingsOpen) {
+    clearAxDockReservation()
+    return
+  }
+  const dock = $('dock')
+  const feedback = $('feedback')
+  const review = $('review')
+  const status = $('status')
+  const why = $('why')
+  const dismiss = $('dismiss')
+  const resume = $('resume')
+  const activity = $('activity')
+  const prev = {
+    dockMin: dock.style.minHeight,
+    fbMax: feedback.style.maxHeight,
+    fbHidden: feedback.hidden,
+    revHidden: review.hidden,
+    dismissHidden: dismiss.hidden,
+    resumeHidden: resume.hidden,
+    activityHidden: activity.hidden,
+    statusText: status.textContent,
+    whyText: why.textContent,
+  }
+  dock.style.minHeight = ''
+  feedback.style.maxHeight = ''
+  feedback.hidden = false
+  review.hidden = false
+  dismiss.hidden = true
+  resume.hidden = true
+  activity.hidden = true
+  status.textContent = en ? 'Review  ·  Click (500, 500)' : '请确认  ·  点击 (500, 500)'
+  why.textContent = t('请检查执行目标和内容。')
+  const fbHeight = Math.ceil(feedback.getBoundingClientRect().height)
+  const dockHeight = Math.ceil(dock.getBoundingClientRect().height)
+  feedback.hidden = prev.fbHidden
+  review.hidden = prev.revHidden
+  dismiss.hidden = prev.dismissHidden
+  resume.hidden = prev.resumeHidden
+  activity.hidden = prev.activityHidden
+  status.textContent = prev.statusText
+  why.textContent = prev.whyText
+  axReservedHeight = dockHeight
+  document.body.classList.add('ax-stable')
+  dock.style.minHeight = dockHeight + 'px'
+  feedback.style.maxHeight = fbHeight + 'px'
+  if (native) call('layout', dockHeight)
+}
+
 function configure(settings) {
   if (!cfg.desktop && settings.desktop) desktopFromLaunch = !$('launch').hidden
   const leaving = cfg.desktop && !settings.desktop
   cfg = settings
   clearVoiceHints()
+  clearAxDockReservation()
   document.body.classList.toggle('desktop', cfg.desktop)
   const choice = modeChoice(cfg)
   const model = visionProfile(choice)
@@ -286,11 +353,13 @@ function configure(settings) {
     (cfg.region ? t('工作区') + ' ' + cfg.region.width + '×' + cfg.region.height : t('主屏幕')) +
     '  ·  ' +
     $('model').textContent +
+    (cfg.axTree ? '  ·  AX' : '') +
     (cfg.guide ? (en ? '  ·  Guide only' : '  ·  仅标注') : '')
   $('prompt').value = ''
   $('ink').replaceChildren()
   closeSettings()
   render({ phase: 'idle' })
+  if (cfg.desktop && cfg.axTree) reserveAxDock()
   if (cfg.desktop || leaving) launch?.show(leaving && desktopFromLaunch && cfg.mode === 'local')
   if ($('launch').hidden) field.focus({ preventScroll: true })
 }
@@ -312,7 +381,26 @@ function notice() {
   incrementalOptions(model, desktop)
   $('advancedMode').textContent = $('continuous').checked ? t('语音分步执行') : ''
   const dual = !$('brainBox').hidden && $('brain').value === 'dual'
-  $('taskReviewBox').hidden = !desktop || !model || dual || $('guide').checked
+  const slot = mode === 'vision' ? 'primary' : mode
+  const canAx = !!caps.axTree?.supported && desktop && !dual && axSlotSupported(slot, model)
+  $('axBox').hidden = !canAx
+  if (!canAx) $('axTree').checked = false
+  const axEnabled = canAx && $('axTree').checked
+  if (axEnabled) {
+    $('incremental').checked = false
+    $('continuous').checked = false
+    $('prelocate').checked = false
+    incrementalOptions(model, desktop)
+  }
+  const axEndpoint = model
+    ? ['deepseek', 'valen', 'anthropic', 'chat'].includes(mode)
+      ? model.endpoint
+      : caps.endpoint
+    : ''
+  $('axNote').textContent = canAx
+    ? axDisclosure(caps, { modelName: model?.model, endpoint: axEndpoint, area })
+    : ''
+  $('taskReviewBox').hidden = !desktop || !model || $('guide').checked
   const groupReview = !$('taskReviewBox').hidden && $('taskReview').checked
   $('fastClicks').disabled = dual || $('continuous').checked || groupReview
   if ($('fastClicks').disabled) $('fastClicks').checked = false
@@ -320,7 +408,7 @@ function notice() {
   const parts = []
   if (dual && !$('guide').checked) parts.push(dualDisclosure(mode !== 'valen' && caps.fastDecider))
   if (desktop && $('continuous').checked && !$('guide').checked) parts.push(t('边说边执行，点击需确认。'))
-  if (groupReview) parts.push(t('单脑文字任务可合并确认连续键盘输入。点击仍需逐次确认。'))
+  if (groupReview) parts.push(t('文字指令可合并确认连续输入。每次点击都需确认。'))
   if (desktop && $('guide').checked) parts.push(t('只在屏幕上标注，不点击或输入。1 秒内双按 Esc 退出。'))
   else if (desktop)
     parts.push(
@@ -363,6 +451,7 @@ function notice() {
               '. Speech is transcribed locally.'
           : '每轮会向 ' + recipient + ' 发送' + area + '的截图、指令和近期操作。语音在本机转写。',
       )
+      if (axEnabled) parts.push(axDisclosure(caps, { modelName: model.model, endpoint: recipient, area }))
     }
     const verifier = !$('verifyGoalBox').hidden && $('verifyGoal').checked ? caps.goalVerifier : null
     if (verifier)
@@ -449,6 +538,7 @@ function showSettings(desktop = cfg.desktop) {
   call('pause')
   if (micOn || $('mic').disabled) call('mic', false)
   clearVoiceHints()
+  clearAxDockReservation()
   settingsOpen = true
   $('launch').inert = true
   $('advanced').open = $('launch').hidden && !cfg.desktop
@@ -471,6 +561,7 @@ function showSettings(desktop = cfg.desktop) {
   $('verifyGoal').checked = cfg.verifyGoal === true
   $('incremental').checked = cfg.incremental === true && (vision || desktop === cfg.desktop)
   $('continuous').checked = cfg.continuous === true && vision
+  $('axTree').checked = cfg.axTree === true && desktop === cfg.desktop
   notice()
 }
 function closeSettings() {
@@ -481,9 +572,11 @@ function closeSettings() {
   $('apiKey').value = ''
   $('connectionError').hidden = true
   $('settings').hidden = true
+  if (cfg.desktop && cfg.axTree) reserveAxDock()
 }
 function submit(value) {
   if (!value.trim()) return
+  retryHint = ''
   field.value = ''
   closeSettings()
   refresh()
@@ -507,6 +600,8 @@ function acceptsVoiceHints() {
 function endListening() {
   endMic()
   micOn = false
+  voiceReady = false
+  retryHint = ''
   clearVoiceHints()
   $('mic').disabled = false
   refresh()
@@ -530,6 +625,7 @@ async function listen() {
   $('home').disabled = true
   try {
     const inStudio = studio.active
+    voiceReady = false
     const rate = await call('mic', inStudio ? 'studio' : true)
     if (settingsOpen || studio.active !== inStudio) return call('mic', false)
     if (rate && (await openMic(rate))) {
@@ -538,6 +634,7 @@ async function listen() {
         return call('mic', false)
       }
       micOn = true
+      if (inStudio) studio.status(t(voiceReady ? '正在聆听…' : '正在准备语音…'))
       refresh()
     }
   } catch (e) {
@@ -589,6 +686,11 @@ function event(op, data) {
     case 'endMic':
       endListening()
       break
+    case 'voiceReady':
+      voiceReady = true
+      if (studio.active && micOn) studio.status(t('正在聆听…'))
+      refresh()
+      break
     case 'studioTranscript':
       if (studio.active && micOn) {
         if (data.final) studio.submit(data.text)
@@ -597,7 +699,11 @@ function event(op, data) {
       break
     case 'transcript':
       if (data.final) clearVoiceHints()
-      if (micOn) field.placeholder = data.final ? t('正在聆听…') : data.text
+      if (micOn) {
+        retryHint = data.final && data.hint && data.text ? t(data.text) : ''
+        if (data.final) refresh()
+        else field.placeholder = data.text
+      }
       break
     case 'voiceStage': {
       if (compactVoice && !['following', 'revising', 'checking'].includes(data)) {
@@ -667,7 +773,10 @@ if (native) {
   hints.push(en ? 'Double Esc to exit' : '双按 Esc 退出')
   $('help').textContent = hints.join('   ·   ')
   new ResizeObserver(() => {
-    if (cfg.desktop) call('layout', $('dock').offsetHeight)
+    if (cfg.desktop) {
+      const h = axReservedHeight && !settingsOpen ? Math.max(axReservedHeight, $('dock').offsetHeight) : $('dock').offsetHeight
+      call('layout', h)
+    }
   }).observe($('dock'))
 } else {
   $('computer').hidden = true
@@ -716,12 +825,16 @@ document.addEventListener('keydown', (e) => {
     !e.metaKey &&
     !e.altKey &&
     !settingsOpen &&
-    phase === 'paused' &&
     !field.value.trim() &&
     inPrompt
   ) {
-    e.preventDefault()
-    call('resume').catch(report)
+    if (phase === 'paused') {
+      e.preventDefault()
+      call('resume').catch(report)
+    } else if (phase === 'review' && reviewId != null && document.activeElement === field) {
+      e.preventDefault()
+      call('review', { id: reviewId, accept: true }).catch(report)
+    }
   }
 })
 
@@ -945,7 +1058,7 @@ if (native) {
   }
   $('provider').onchange()
   $('providerForm').oninput = () => {
-    $('prelocate').checked = false
+    $('prelocate').checked = $('axTree').checked = false
     resetProbe()
     $('connectionError').hidden = true
   }
@@ -1040,9 +1153,11 @@ if (native) {
       const data = await call('doctor')
       list.replaceChildren()
       for (const item of data.checks) {
+        const entry = document.createElement('div')
+        entry.className = 'doctorItem'
+        if (item.id) entry.dataset.check = item.id
         const row = document.createElement('div')
-        row.style.cssText =
-          'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;font-size:12px'
+        row.className = 'doctorRow'
         const left = document.createElement('span')
         const dot = item.status === 'ok' ? '● ' : item.status === 'warn' ? '◐ ' : '○ '
         left.textContent = dot + item.label + ': ' + item.detail
@@ -1055,7 +1170,15 @@ if (native) {
           btn.onclick = () => call('openSettings', item.settingsUrl).catch(report)
           row.append(btn)
         }
-        list.append(row)
+        entry.append(row)
+        const fix = typeof item.fix === 'string' ? item.fix.trim() : ''
+        if (item.status !== 'ok' && fix) {
+          const hint = document.createElement('div')
+          hint.className = 'doctorFix'
+          hint.textContent = fix
+          entry.append(hint)
+        }
+        list.append(entry)
       }
     } catch (e) {
       list.textContent = e.message || String(e)
@@ -1101,7 +1224,8 @@ $('apply').onclick = async () => {
   try {
     const choice = $('mode').value
     const verifyGoal = !$('verifyGoalBox').hidden && $('verifyGoal').checked
-    const continuous = !verifyGoal && canRunSteps() && $('continuous').checked
+    const axTree = !$('axBox').hidden && $('axTree').checked
+    const continuous = !axTree && !verifyGoal && canRunSteps() && $('continuous').checked
     await call('configure', {
       region,
       localOcr: !$('ocrBox').hidden && $('localOcr').checked,
@@ -1117,11 +1241,12 @@ $('apply').onclick = async () => {
       guide: $('guide').checked,
       fastClicks: !$('fastBox').hidden && $('fastClicks').checked,
       taskReview: !$('taskReviewBox').hidden && $('taskReview').checked,
+      axTree,
       continuous,
-      prelocate: continuous && canPrelocate() && $('prelocate').checked,
+      prelocate: !axTree && continuous && canPrelocate() && $('prelocate').checked,
       ...(continuous && { countdown: false }),
       verifyGoal,
-      incremental: !verifyGoal && !$('incrementalBox').hidden && $('incremental').checked,
+      incremental: !axTree && !verifyGoal && !$('incrementalBox').hidden && $('incremental').checked,
     })
     if (!$('taskReviewBox').hidden)
       localStorage.setItem('groupKeyboardApproval', $('taskReview').checked ? 'on' : 'off')
@@ -1143,6 +1268,7 @@ function changeRoute() {
   const vision = !!model && !model.textOnly
   if (vision) $('speed').value = 'fast'
   $('incremental').checked = $('continuous').checked = vision
+  $('axTree').checked = false
   notice()
 }
 
@@ -1150,21 +1276,42 @@ $('fastVoice').onclick = () => {
   if ($('fastVoice').hidden) return
   $('speed').value = 'fast'
   $('incremental').checked = true
+  $('axTree').checked = false
   notice()
   $('incremental').focus({ preventScroll: true })
   $('incrementalBox').scrollIntoView({ block: 'nearest' })
 }
-for (const id of ['incremental', 'continuous', 'speed']) $(id).onchange = notice
+$('axTree').onchange = () => {
+  if ($('axTree').checked) {
+    $('incremental').checked = false
+    $('continuous').checked = false
+    $('prelocate').checked = false
+  }
+  notice()
+}
+for (const id of ['incremental', 'continuous']) {
+  $(id).onchange = () => {
+    if ($(id).checked) $('axTree').checked = false
+    notice()
+  }
+}
+$('speed').onchange = notice
 function changeScope() {
   if (visionProfile($('mode').value)?.textOnly) $('incremental').checked = false
+  $('axTree').checked = false
   notice()
 }
 $('mode').onchange = changeRoute
 for (const id of ['target', 'localOcr']) $(id).onchange = changeScope
-for (const id of ['brain', 'fastClicks', 'taskReview', 'verifyGoal', 'quick']) $(id).onchange = notice
+$('brain').onchange = () => {
+  $('axTree').checked = false
+  notice()
+}
+for (const id of ['fastClicks', 'taskReview', 'verifyGoal', 'quick']) $(id).onchange = notice
 $('instructions').oninput = notice
 $('guide').onchange = () => {
   $('continuous').checked = false
+  $('axTree').checked = false
   notice()
 }
 for (const id of ['config', 'more']) $(id).onclick = () => showSettings()

@@ -50,6 +50,7 @@ export const defaults = Object.freeze({
   incremental: false,
   quick: true,
   localOcr: false,
+  axTree: false,
   region: null,
 })
 
@@ -190,6 +191,33 @@ function batchSignature(task) {
   return signature
 }
 
+function scrubAxText(text, task) {
+  if (typeof text !== 'string' || !text || !task?.axLabels?.size) return text
+  const goalText = typeof task.goal === 'string' ? task.goal : JSON.stringify(task.goal ?? '')
+  let out = text
+  for (const label of [...task.axLabels].sort((a, b) => b.length - a.length)) {
+    if (label.length >= 2 && !goalText.includes(label) && out.includes(label)) {
+      out = out.replaceAll(label, '[control]')
+    }
+  }
+  return out
+}
+
+function scrubAxAction(a, task) {
+  if (!task?.axLabels?.size) return a
+  if (isAxClick(a) && a.review) delete a.review
+  else if (a.review) a.review = scrubAxText(a.review, task)
+  if (a.expectedEffect) a.expectedEffect = scrubAxText(a.expectedEffect, task)
+  if (a.label) a.label = scrubAxText(a.label, task)
+  return a
+}
+
+// Keep the exact text for approval, dispatch and duplicate-input checks.
+function sharedHistory(task) {
+  if (!task.axLabels?.size) return task.history
+  return task.history.map((a) => a.name === 'type' ? { ...a, text: scrubAxText(a.text, task) } : a)
+}
+
 // One local digest per observation. Neither the digest nor a previous frame
 // is serialized into the provider request, activity report or chat history.
 async function modelPlan(host, task, config, memory, signal, inputHeld) {
@@ -233,7 +261,7 @@ async function modelPlan(host, task, config, memory, signal, inputHeld) {
         return turn.stream(run, requestSignal, guarded, preview)
       },
       goal: modelGoal(goal, revisions),
-      history,
+      history: sharedHistory(task),
       rounds,
       activity,
       voice,
@@ -250,6 +278,8 @@ async function modelPlan(host, task, config, memory, signal, inputHeld) {
         discardObservation()
         const ctx = createAxContext(observation)
         task.axContext = ctx
+        if (!task.axLabels) task.axLabels = new Set()
+        for (const label of ctx.exposedLabels()) task.axLabels.add(label)
         if (turn) turn.axContext = ctx
         return ctx
       },
@@ -461,7 +491,9 @@ export class Session {
       if (countdownMs > 0) {
         timer = setTimeout(() => this.review(id, true), countdownMs)
       }
-      this.update('review', describe(a), { id, review: a.review || '', countdownMs, ...(grouped && { taskReview: true }) })
+      this.update('review', describe(a), {
+        id, review: a.review || '', countdownMs, ...(grouped && { taskReview: true, kind: a.name }),
+      })
     })
   }
 
@@ -514,17 +546,17 @@ export class Session {
 
   // Only our local parser can create deferred OCR steps. Never send an external
   // command to the desktop's selected cloud planner or resume it after takeover.
-  submitLocalCommand(text) {
+  submitLocalCommand(text, { onAccepted } = {}) {
     if (typeof text !== 'string' || !text.trim() || text.length > 2500) {
       throw Error('请输入 1 到 2500 个字符')
     }
     const plan = planLocal(text.trim())
     // The last step is the local parser's completion marker.
     if (plan.length - 1 > 8) throw Error('每次必须提供 1 到 8 个动作')
-    return this.#startExternal(plan, text)
+    return this.#startExternal(plan, text, onAccepted)
   }
 
-  submitActions(list, goal = 'MCP action') {
+  submitActions(list, goal = 'MCP action', { onAccepted } = {}) {
     if (!Array.isArray(list) || !list.length || list.length > 8) {
       throw Error('每次必须提供 1 到 8 个动作')
     }
@@ -543,10 +575,10 @@ export class Session {
       throw Error('结束动作必须排在最后')
     }
     if (validated.at(-1).name !== 'done') validated.push({ name: 'done', text: '已完成' })
-    return this.#startExternal(validated, goal)
+    return this.#startExternal(validated, goal, onAccepted)
   }
 
-  #startExternal(pending, goal) {
+  #startExternal(pending, goal, onAccepted) {
     if (
       this.config.guide &&
       pending.some((a) => !visibleOnly.has(a.name === 'locate' ? a.gesture : a.name))
@@ -556,6 +588,7 @@ export class Session {
     if (!this.config.localOcr && pending.some((a) => a.name === 'locate')) {
       throw Error('请在设置中启用本地文字定位')
     }
+    onAccepted?.()
     const prev = this.task
     this.interrupt()
     if (prev) this.remember(prev, '已被新指令打断')
@@ -577,8 +610,8 @@ export class Session {
     if (task.external || (task.local && this.config.mode !== 'local')) return
     this.memory.push({
       goal: modelGoal(task.goal, task.revisions),
-      actions: task.history.slice(-5).map(describe),
-      result,
+      actions: sharedHistory(task).slice(-5).map(describe),
+      result: scrubAxText(result, task),
     })
     if (this.memory.length > 4) this.memory.shift()
   }
@@ -616,7 +649,7 @@ export class Session {
           error = Error('界面持续变化，请等画面稳定后重试')
         }
         this.interrupt()
-        this.update('error', error.message || '操作中断')
+        this.update('error', scrubAxText(error.message || '操作中断', task))
         this.task = null
         return
       }
@@ -674,7 +707,7 @@ export class Session {
       }
       const signal = task.turn?.signal ?? parent
       signal.throwIfAborted()
-      let a = task.pending[0]
+      let a = scrubAxAction(task.pending[0], task)
       if (a.name === 'locate') {
         if (!cfg.desktop || !cfg.localOcr) throw Error('请在设置中启用本地文字定位')
         this.update('thinking', a.label)
@@ -693,8 +726,9 @@ export class Session {
         task.turn?.abort()
         if (task.local && !task.external && task.history.length === 1 && task.history[0].name === 'scroll')
           this.scroll = { direction: Math.sign(task.history[0].dy), time: performance.now() }
-        this.remember(task, a.text)
-        this.update('done', a.text)
+        const cleanDone = scrubAxText(a.text, task)
+        this.remember(task, cleanDone)
+        this.update('done', cleanDone)
         parent.throwIfAborted()
         this.controller = this.task = null
         return
@@ -722,14 +756,28 @@ export class Session {
         const error = await checked
         if (error) throw error
       }
+      const groupReview = cfg.taskReview && cfg.desktop && !task.local && !task.voice && !task.flow
+      const groupKeyboard = groupReview && focus != null
+      const hitsProtected = (act) => {
+        const axArea = task.axContext?.scope?.area
+        return (
+          !isAxClick(act) &&
+          cfg.desktop &&
+          clicks.has(act.name) &&
+          act.x != null &&
+          axArea != null &&
+          task.axContext.hitsProtected(toPoint(act, axArea))
+        )
+      }
       if (cfg.fastDecision && !task.local && isInput(a)) {
         if (task.flow?.hold) await task.flow.wait(signal, true)
         assertFocus()
         // A fresh sample and the risk vote are independent read-only work.
         // The approved input still needs its own post-review check.
         const prevAx = a[axTarget]
+        const allowGroupedRisk = groupKeyboard && !isAxClick(a) && !hitsProtected(a)
         const [assessed] = await untilAbort(Promise.all([
-          this.host.assessAction(a, task, signal),
+          this.host.assessAction(a, task, signal, allowGroupedRisk),
           task.turn?.check(a),
         ]), signal)
         if (prevAx && assessed && !assessed[axTarget]) a = action({ ...assessed, [axTarget]: prevAx })
@@ -741,26 +789,20 @@ export class Session {
         const resolved = resolveAxBinding(a, task.axContext)
         if (!resolved || !task.axContext.lock(resolved.id)) throw new StalePlan('ax')
       }
-      const axArea = task.axContext?.scope?.area
-      const protectedHit =
-        !axClick &&
-        cfg.desktop &&
-        clicks.has(a.name) &&
-        a.x != null &&
-        axArea != null &&
-        task.axContext.hitsProtected(toPoint(a, axArea))
+      const protectedHit = hitsProtected(a)
       const forceManual = axClick || protectedHit
       // A closed stream object can already be reviewed. The actuator is
       // still gated by final validation and the pre-dispatch scene check.
-      const groupReview = cfg.taskReview && cfg.desktop && cfg.brain === 'single' && !task.local && !task.voice
-      const shareApproval = !forceManual && groupReview && focus != null && canShareTaskApproval(a)
-      // Only consecutive edits with the same known focus can share approval.
+      const shareApproval = !forceManual && groupKeyboard && canShareTaskApproval(a)
+      // Every click is still shown for review. Its confirmation can also
+      // cover the typing that follows it in the same app unless manual review is forced.
+      const startApproval = !forceManual && groupKeyboard && (shareApproval || (a.name === 'click' && !a.review))
       if (!shareApproval || task.approvedFocus !== focus) task.approvedFocus = undefined
       const review = forceManual
         ? true
         : shareApproval
           ? task.approvedFocus !== focus
-          : needsReview(a, cfg) || (crossCheck && cfg.desktop)
+          : startApproval || needsReview(a, cfg) || (crossCheck && cfg.desktop)
       const recheckTarget = axClick || (review && task.evidence && clicks.has(a.name) && this.host.recheck)
       if (task.turn && a.name !== 'wait') {
         if (!cfg.fastDecision || !isInput(a)) await task.turn.check(a)
@@ -775,7 +817,7 @@ export class Session {
         this.host.preview?.(a)
         signal.throwIfAborted()
         const start = performance.now()
-        const approval = this.ask(a, signal, { grouped: shareApproval, required: groupReview || forceManual }).then(() => {
+        const approval = this.ask(a, signal, { grouped: startApproval, required: groupReview || forceManual }).then(() => {
           signal.throwIfAborted()
           this.host.timing?.('approval', start)
           if (crossCheck) this.update('thinking', '正在核对点击位置…', { checkingTarget: true })
@@ -849,7 +891,7 @@ export class Session {
       }
       assertFocus()
       if (axClick && !resolveAxBinding(a, task.axContext)) throw new StalePlan('ax')
-      if (shareApproval && review) task.approvedFocus = focus
+      if (startApproval && review) task.approvedFocus = focus
       // A takeover can discard an unapproved plan. Count the batch only at its first dispatch.
       if (signature !== undefined) {
         task.repeatedBatch = task.previousBatch === signature

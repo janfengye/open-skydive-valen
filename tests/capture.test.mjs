@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { toPoint } from '../src/actions.mjs'
-import { viewport } from '../src/viewport.mjs'
-import { snapshot } from '../desktop/capture.mjs'
+import { maskScreenRect, viewport } from '../src/viewport.mjs'
+import { snapshot, snapshotWithMeta } from '../desktop/capture.mjs'
 import { textPlan } from '../desktop/text-model.mjs'
 import { withScreenshotCoordinates } from '../desktop/vision.mjs'
 
@@ -187,6 +187,147 @@ test('snapshot requests scaled HiDPI thumbnailSize and preserves full physical p
     assert.equal(resized, undefined, `${c.name} should not downsample crops <= 1440x960`)
     assert.deepEqual(encodedSize, c.expectedOutput, c.name)
   }
+})
+
+test('snapshot rounds 125% fractional crops inward and keeps the floating panel masked', async () => {
+  const scale = 1.25
+  const display = {
+    id: 3,
+    scaleFactor: scale,
+    bounds: { x: 0, y: 0, width: 1536, height: 864 },
+    size: { width: 1536, height: 864 },
+  }
+  const region = { x: 101, y: 81, width: 402, height: 302 }
+  const panelBounds = [
+    { x: 101, y: 81, width: 41, height: 31 },
+    { x: 251, y: 181, width: 74, height: 42 },
+  ]
+  const pendingPanels = [...panelBounds]
+  const panel = { getBounds: () => pendingPanels.shift() ?? panelBounds.at(-1) }
+
+  const selLeft = region.x * scale
+  const selTop = region.y * scale
+  const selRight = (region.x + region.width) * scale
+  const selBottom = (region.y + region.height) * scale
+  const inPanel = (px, py) =>
+    panelBounds.some(
+      (b) =>
+        px + 1 > b.x * scale &&
+        px < (b.x + b.width) * scale &&
+        py + 1 > b.y * scale &&
+        py < (b.y + b.height) * scale,
+    )
+
+  let requestedSize,
+    croppedBounds,
+    resized,
+    encodedSize,
+    verifiedPixels = false
+  const frame = {
+    isEmpty: () => false,
+    getSize: () => requestedSize,
+    crop(bounds) {
+      croppedBounds = bounds
+      return {
+        resize(opts) {
+          resized = opts
+          return this
+        },
+        toBitmap() {
+          const buf = Buffer.alloc(bounds.width * bounds.height * 4)
+          for (let cy = 0; cy < bounds.height; cy++) {
+            const py = bounds.y + cy
+            for (let cx = 0; cx < bounds.width; cx++) {
+              const px = bounds.x + cx
+              const off = 4 * (cx + cy * bounds.width)
+              const insideSelection =
+                px >= selLeft && px + 1 <= selRight && py >= selTop && py + 1 <= selBottom
+              if (!insideSelection) {
+                buf[off] = 11
+                buf[off + 1] = 22
+                buf[off + 2] = 33
+                buf[off + 3] = 255
+              } else if (inPanel(px, py)) {
+                buf[off] = 200
+                buf[off + 1] = 100
+                buf[off + 2] = 50
+                buf[off + 3] = 255
+              } else {
+                buf[off] = 66
+                buf[off + 1] = 66
+                buf[off + 2] = 66
+                buf[off + 3] = 255
+              }
+            }
+          }
+          return buf
+        },
+      }
+    },
+  }
+
+  const platform = {
+    desktopCapturer: {
+      async getSources({ thumbnailSize }) {
+        requestedSize = thumbnailSize
+        return [{ display_id: '3', thumbnail: frame }]
+      },
+    },
+    nativeImage: {
+      createFromBitmap(pixels, size) {
+        encodedSize = size
+        let maskedPanelPixels = 0
+        let unmaskedSelectionPixels = 0
+        for (let cy = 0; cy < size.height; cy++) {
+          const py = croppedBounds.y + cy
+          for (let cx = 0; cx < size.width; cx++) {
+            const px = croppedBounds.x + cx
+            const off = 4 * (cx + cy * size.width)
+            const b = pixels[off]
+            const g = pixels[off + 1]
+            const r = pixels[off + 2]
+            const a = pixels[off + 3]
+            if (b === 11 && g === 22 && r === 33) {
+              assert.fail(`pixel (${px}, ${py}) leaked from outside the selection`)
+            }
+            if (b === 200 && g === 100 && r === 50) {
+              assert.fail(`panel pixel (${px}, ${py}) leaked past the mask`)
+            }
+            if (inPanel(px, py)) {
+              if (b !== 239 || g !== 233 || r !== 228 || a !== 255) {
+                assert.fail(`panel pixel (${px}, ${py}) must be masked with #e4e9ef`)
+              }
+              maskedPanelPixels++
+            } else if (b === 66 && g === 66 && r === 66 && a === 255) {
+              unmaskedSelectionPixels++
+            }
+          }
+        }
+        assert.ok(maskedPanelPixels > 0, 'expected floating panel pixels to be covered by the mask')
+        assert.ok(unmaskedSelectionPixels > 0, 'expected non-panel selection pixels to remain unmasked')
+        const cornerOff = 4 * (size.width - 1 + (size.height - 1) * size.width)
+        assert.deepEqual(
+          [pixels[cornerOff], pixels[cornerOff + 1], pixels[cornerOff + 2], pixels[cornerOff + 3]],
+          [66, 66, 66, 255],
+        )
+        verifiedPixels = true
+        return { toJPEG: () => Buffer.from('125-percent') }
+      },
+    },
+    screen: { getAllDisplays: () => [display] },
+  }
+
+  await snapshot(platform, { display, assertDisplay() {} }, panel, region, new AbortController().signal)
+
+  assert.deepEqual(requestedSize, { width: 1920, height: 1080 })
+  assert.deepEqual(croppedBounds, { x: 127, y: 102, width: 501, height: 376 })
+  assert.ok(croppedBounds.x >= selLeft, 'left edge must round inward')
+  assert.ok(croppedBounds.y >= selTop, 'top edge must round inward')
+  assert.ok(croppedBounds.x + croppedBounds.width <= selRight, 'right edge must round inward')
+  assert.ok(croppedBounds.y + croppedBounds.height <= selBottom, 'bottom edge must round inward')
+  assert.equal(resized, undefined, '125% crop <= 1440x960 should not downsample')
+  assert.deepEqual(encodedSize, { width: 501, height: 376 })
+  assert.equal(verifiedPixels, true)
 })
 
 test('snapshot caps huge 8K HiDPI captures uniformly while keeping aspect ratio and PR #52 dimensions accurate', async () => {
@@ -397,4 +538,59 @@ test('snapshot safely handles empty Windows multi-display display_id while rejec
     ),
     /主屏/,
   )
+})
+
+test('3A-2: maskScreenRect and snapshotWithMeta map padded masks back to screen DIPs across non-zero regions, fractional scaling, and moved panels', async () => {
+  // Exact 3A-2 scenario: 1440x900 display, 2880x1800 source, panel (200,20,500,164) -> mask [196,16,508,172] (bottom 188).
+  const display = { id: 1, scaleFactor: 2, bounds: { x: 0, y: 0, width: 1440, height: 900 }, size: { width: 1440, height: 900 } }
+  const rawPanel = { x: 200, y: 20, width: 500, height: 164 }
+  assert.deepEqual(maskScreenRect({ display: display.bounds, region: null, panel: rawPanel }, 2880, 1800), {
+    x: 196,
+    y: 16,
+    width: 508,
+    height: 172,
+  })
+
+  // Non-zero display origin + non-zero region + fractional 1.75x scaling + panel moving during capture.
+  const disp2 = {
+    id: 2,
+    scaleFactor: 1.75,
+    bounds: { x: 100, y: 50, width: 1097, height: 617 },
+    size: { width: 1097, height: 617 },
+  }
+  const region = { x: 120, y: 80, width: 500, height: 400 }
+  const startPanel = { x: 260, y: 150, width: 200, height: 60 }
+  const endPanel = { x: 260, y: 240, width: 200, height: 60 }
+  let panelCalls = 0
+  const panel = { getBounds: () => (panelCalls++ === 0 ? startPanel : endPanel) }
+  const platform = {
+    desktopCapturer: {
+      async getSources({ thumbnailSize }) {
+        return [{ display_id: '2', thumbnail: mockFrame(thumbnailSize) }]
+      },
+    },
+    nativeImage: {
+      createFromBitmap: () => ({ toJPEG: () => Buffer.from('jpg') }),
+    },
+    screen: { getAllDisplays: () => [disp2] },
+  }
+  const res = await snapshotWithMeta(
+    platform,
+    { display: disp2, assertDisplay() {} },
+    panel,
+    region,
+    new AbortController().signal,
+  )
+  assert.equal(res.panelMoved, true)
+  assert.deepEqual(res.area, { x: 220, y: 130, width: 500, height: 400 })
+  // rawPanels preserves both unpadded panel bounds with endPanel last for Control.
+  assert.deepEqual(res.rawPanels, [startPanel, endPanel])
+  assert.equal(res.maskRects.length, 2)
+  // Both screen mask rects conservatively cover their respective raw panels.
+  for (let i = 0; i < 2; i++) {
+    const raw = res.rawPanels[i]
+    const m = res.maskRects[i]
+    assert.ok(m.x <= raw.x && m.y <= raw.y)
+    assert.ok(m.x + m.width >= raw.x + raw.width && m.y + m.height >= raw.y + raw.height)
+  }
 })

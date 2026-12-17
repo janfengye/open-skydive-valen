@@ -15,6 +15,11 @@ const planners = new Map([
   ['chat', planChatVision],
   ['valen', planValen],
 ])
+export const AX_VISION_SLOTS = new Set(['primary', 'alternate', 'deepseek', 'anthropic', 'chat'])
+
+export function supportsAxTree({ platform = process.platform, env = process.env } = {}) {
+  return platform === 'darwin' && env?.SKYDIVE_AX_TREE !== '0'
+}
 
 // Every source of a proposal (early, spoken step, typed or follow-up) uses
 // this same provider binding. An OCR profile can never acquire an image.
@@ -23,12 +28,28 @@ export function nativePlanner(slot, provider, screenshotSize) {
   if (!run || !provider || provider.textOnly) throw Error('所选模型不支持原生视觉')
   const usesCoordinates = slot === 'chat' || slot === 'deepseek'
   return (task, frame, signal) => {
-    const size = usesCoordinates && task.config.desktop && !task.landmarks && screenshotSize?.(frame)
+    const size = usesCoordinates && task.config.desktop && !task.landmarks && !task.verifyingGoal && screenshotSize?.(frame)
     return run(provider, size ? { ...task, screenshotSize: size } : task, frame, signal)
   }
 }
 
-export function executionSettings(options, config, textVerifier = false, fastDecider = false) {
+export async function verifyScreenGoal(plan, { goal, config, activity }, { frame, state }, signal) {
+  const limit = AbortSignal.any([signal, AbortSignal.timeout(4500)])
+  try {
+    // Read the screenshot independently of the action history and primary
+    // planner response, with no action stream or dispatch path.
+    const actions = await plan({
+      config, goal, activity, verifyingGoal: true, latestScreenText: state.ocrRows,
+    }, frame, limit)
+    limit.throwIfAborted()
+    return actions.length === 1 && actions[0].name === 'done' && actions[0].text === 'complete'
+  } catch {
+    signal.throwIfAborted()
+    return false
+  }
+}
+
+export function executionSettings(options, config, textVerifier = false, fastDecider = false, runtime) {
   if (!['vision', 'local'].includes(options.mode)) throw Error('未知的后端')
   const vision = options.mode === 'vision'
   const modelSlot = vision ? (options.modelSlot ?? defaultVisionSlot(config)) : 'primary'
@@ -41,6 +62,8 @@ export function executionSettings(options, config, textVerifier = false, fastDec
   const dual = native && options.brain === 'dual'
   const fastDecision = dual && fastDecider && modelSlot !== 'valen' && !options.guide
   const desktop = options.desktop === true
+  const axEligible = supportsAxTree(runtime) && desktop && native && !dual && AX_VISION_SLOTS.has(modelSlot)
+  const axTree = axEligible && options.axTree === true
   const settings = {
     mode: options.mode,
     modelSlot,
@@ -55,15 +78,17 @@ export function executionSettings(options, config, textVerifier = false, fastDec
       .trim()
       .slice(0, 1200),
     localOcr: desktop && (vision ? provider.textOnly : options.localOcr === true),
+    axTree,
     verifyGoal: !!(options.verifyGoal && textVerifier && provider.textOnly && !options.guide),
     reviseGoal: !!(vision && !options.guide && (provider.textOnly || fastDecision)),
     fastClicks: desktop && !dual && options.fastClicks === true,
-    taskReview: desktop && vision && !dual && !options.guide && options.taskReview === true,
+    taskReview: desktop && vision && !options.guide && options.taskReview === true,
     countdown: !dual && options.countdown !== false,
   }
-  settings.incremental = vision && !settings.verifyGoal && (options.incremental ?? native) === true
-  settings.continuous = native && options.continuous !== false && supportsFlow(settings)
+  settings.incremental = !axTree && vision && !settings.verifyGoal && (options.incremental ?? native) === true
+  settings.continuous = !axTree && native && options.continuous !== false && supportsFlow(settings)
   settings.prelocate =
+    !axTree &&
     modelSlot === 'deepseek' &&
     settings.continuous &&
     desktop &&

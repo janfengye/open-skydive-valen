@@ -48,7 +48,7 @@ From the practice canvas, click **Home** to return to the launch screen. The lau
 
 Keys last until you quit by default. If system encryption is available, you can choose to remember the key. Applying a new connection replaces any saved one. [Launch-time configuration](../.env.example)
 
-**Privacy** — Vision tasks share screenshots, commands, partial transcripts and recent actions with your provider. Enabling early location sends DeepSeek a screenshot when the mic opens. API fees may apply.
+**Privacy** — Vision tasks share screenshots, commands, partial transcripts and recent actions with your provider. Enabling early location sends DeepSeek a screenshot when the mic opens. On macOS in Single vision mode, opting into **Share visible control metadata (Accessibility)** for the current session also sends visible control names, parent context, roles, states and normalized geometry within the active workspace to the selected model endpoint; input values and password fields stay local, and each control click requires confirmation. Turning the toggle off, changing scope/model/connection, or setting `SKYDIVE_AX_TREE=0` stops accessibility collection. API fees may apply.
 
 <img src="media/launch-en.png" width="560" alt="Launch screen with Single, Dual, speech download and practice canvas">
 
@@ -56,7 +56,7 @@ Keys last until you quit by default. If system encryption is available, you can 
 
 Start with **Single** to let one vision model plan the next step. Set the mode on the launch screen or under **Execution mode** in the controls.
 
-**Group keyboard approvals** is off by default. Enable it under **Speech and action options** for typed requests in **Single** mode. Choose **Allow typing** to approve consecutive text entry, Select All and navigation keys such as Tab or the arrow keys while the same app stays focused. Each click, Enter and any flagged action requires separate approval and ends the group. Switching apps, giving a new instruction or taking over also resets approval.
+**Group keyboard approvals** is off by default. You can turn it on under **Speech and action options** for typed requests in Single and Dual desktop modes. Choose **Allow typing** or **Confirm click and allow typing** to approve consecutive text entry, Select All and navigation keys such as Tab or the arrow keys while the same app stays focused. Each click, Enter and any flagged action has its own prompt. A new instruction, a focus change or taking over resets approval.
 
 **Dual** also sends workspace screenshots and speech transcripts to Valen 4B by default. It checks intent, targets, risk and visible results. A disagreement blocks the click. Desktop clicks still require your approval. Extra requests can add latency and cost.
 

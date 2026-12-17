@@ -21,10 +21,11 @@ const translations = {
   '边说边执行，点击需确认。': 'Steps can run as you speak. Clicks need approval.',
   合并确认连续键盘输入: 'Group keyboard approvals',
   允许连续输入: 'Allow typing',
+  确认点击并允许输入: 'Confirm click and allow typing',
   '允许本条指令在当前应用连续输入文字和使用导航键。点击、提交和提示复核的动作需另行确认。':
     'Allow consecutive typing and navigation keys in this app for this request. Approve clicks, submissions and flagged actions separately.',
-  '单脑文字任务可合并确认连续键盘输入。点击仍需逐次确认。':
-    'Typed Single requests can group keyboard approvals. Each click still needs approval.',
+  '文字指令可合并确认连续输入。每次点击都需确认。':
+    'Typed requests can group keyboard approvals. Each click needs approval.',
   '核对后确认点击。': 'Review clicks before approving them.',
   返回首页: 'Home',
   更多设置: 'More settings',
@@ -265,6 +266,7 @@ const translations = {
   执行指令: 'Run command',
   停止当前动作: 'Stop action',
   '正在聆听…': 'Listening…',
+  '正在准备语音…': 'Preparing speech…',
   退出控制: 'Leave desktop',
   换成日落: 'Use sunset',
   换成松林: 'Use forest',
@@ -323,6 +325,7 @@ const translations = {
   '运行 npm run voice:install 安装中英语音包': 'Install local speech with npm run voice:install',
   '无法确认目标窗口，已取消输入': 'Could not confirm the target window. Input cancelled.',
   '指令不完整，请补充': 'The request is incomplete. Please say the full command.',
+  '请再说一遍，或输入完整指令': 'Say that again, or type the full command.',
   '界面已改变，请重新下令': 'The screen changed. Please repeat your command.',
   '已点击一次，无法确认结果，已阻止后续操作':
     'Clicked once. The result is unverified, so further actions were blocked.',
@@ -341,6 +344,17 @@ const translations = {
     'Grant Accessibility access in Privacy & Security and retry.',
   '桌面控制需要 X11 会话': 'Desktop control requires an X11 session on Linux.',
   此系统暂不支持控制桌面: 'Desktop control is unavailable on this system.',
+  '同时共享当前窗口可见控件信息（辅助功能）': 'Also share visible control metadata from the active window (Accessibility)',
+  '共享可见控件信息（辅助功能）': 'Share visible control metadata (Accessibility)',
+  '无效的无障碍观测数据': 'Invalid accessibility observation.',
+  '无效的无障碍观测上下文': 'Invalid accessibility context.',
+  '无障碍观测已失效': 'Accessibility observation expired.',
+  '缺少目标复检证据，已取消点击': 'Missing target verification evidence. Click cancelled.',
+  '工作区或控制条位置已变化，已取消点击': 'Workspace or control bar moved. Click cancelled.',
+  '落点位于受保护区域，已取消点击': 'Click point landed in a protected area. Cancelled.',
+  '指针已偏移，已取消点击': 'Pointer drifted before click. Cancelled.',
+  '缺少无障碍命中复检能力，已取消点击': 'Missing accessibility hit-test verification. Click cancelled.',
+  '无障碍目标绑定已失效': 'Accessibility target binding expired.',
 }
 const setupErrors = {
   'Choose a provider.': '请选择服务商',

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
-import { delay, ocrTarget } from '../src/actions.mjs'
-import { checkReplan, checkRisk, confirmListSelection, stepEvidence, decideSpeech, decisionReviewer, expectedEffect, routeSpeech } from './dual-brain.mjs'
+import { delay, isAxClick, observedLabel, ocrTarget } from '../src/actions.mjs'
+import { checkReplan, checkRisk, confirmListSelection, stepEvidence, decideSpeech, decisionReviewer, expectedEffect, riskReview, routeSpeech } from './dual-brain.mjs'
 import { buildDeciders, configureExecution, developmentDecisions } from './decision-provider.mjs'
 import { DuplexPreview } from './duplex-preview.mjs'
 import { speechEvidence, SpeechTurns } from './duplex.mjs'
@@ -18,16 +18,17 @@ import { viewport } from '../src/viewport.mjs'
 import { canvasGoal, canvasGoalMet, paletteNames } from '../src/canvas-state.mjs'
 import { Session, defaults } from '../src/session.mjs'
 import { StalePlan } from '../src/planning-turn.mjs'
-import { snapshot, visualEvidence, compareEvidence, inspectTarget, selectionPanels, revalidateAction } from './capture.mjs'
+import { snapshot, snapshotWithMeta, visualEvidence, compareEvidence, inspectTarget, selectionPanels, revalidateAction } from './capture.mjs'
+import { captureDesktopSample, createAxCollector, observeDesktopFrame } from './ax.mjs'
 import { VisualStream } from './visual-stream.mjs'
 import { watchPlanning } from './planning-watch.mjs'
-import { VoiceFlow, literalClicks } from './voice-flow.mjs'
+import { VoiceFlow, awaitingReplacement, literalClicks } from './voice-flow.mjs'
 import { cancelled, unfinished, voiceLabel } from './voice-intent.mjs'
 import { Control } from './control.mjs'
 import { defaultVisionSlot, loadConfig, modelMenu, selectModel } from './config.mjs'
 import { createOcrReader, resolveLabel } from './ocr.mjs'
 import { screenRows, textPlan } from './text-model.mjs'
-import { nativePlanner as createNativePlanner, visualReviewer } from './native-route.mjs'
+import { nativePlanner as createNativePlanner, supportsAxTree, verifyScreenGoal, visualReviewer } from './native-route.mjs'
 import { landmarks } from './landmarks.mjs'
 import { indexDeepSeek } from './deepseek-vision.mjs'
 import { ControlIndex } from './control-index.mjs'
@@ -36,6 +37,7 @@ import { MAC_SETTINGS_URLS, runDoctor } from './doctor.mjs'
 import { modelFiles } from './speech.mjs'
 import { startBridge } from './bridge.mjs'
 import { claimSingleInstance, revealWindow } from './single-instance.mjs'
+import { sameWindowUrl, shortcutCandidates, shouldMinimizeOnClose } from './window-policy.mjs'
 
 const { app, BrowserWindow, Menu, globalShortcut, ipcMain, screen, shell, systemPreferences } = electron
 const screenshotSize = (frame) => electron.nativeImage.createFromDataURL(frame).getSize()
@@ -76,6 +78,7 @@ let selecting = null
 let win,
   overlay,
   control,
+  axCollector,
   bridge,
   geometry,
   shortcut = '',
@@ -139,73 +142,90 @@ function timing(stage, start) {
     console.info('timing', stage, Math.round(performance.now() - start))
 }
 
+function getAxCollector() {
+  if (!control || !session.config.axTree || !supportsAxTree()) return null
+  if (!axCollector) axCollector = createAxCollector()
+  return axCollector
+}
+
 // Only a digest crosses the observation boundary. Never cache a previous frame as new evidence.
 const digest = (value) => createHash('sha256').update(value).digest('hex')
 async function observeFrame(task, signal, compact) {
   let after = task.inputAt ?? -Infinity
   const previous = task.history.at(-1)
-  // The watcher and pre-dispatch checks need evidence in all desktop modes.
-  // Keep the stronger post-click effect requirement on its original routes.
-  const checking = task.priorEvidence && previous?.name === 'click' && !task.config.localOcr &&
-    (task.flow || task.config.brain === 'dual')
+  const provider = task.config.mode === 'vision' ? selectModel(config, task.config.modelSlot) : null
+  const checking =
+    task.priorEvidence &&
+    previous?.name === 'click' &&
+    !task.config.localOcr &&
+    (task.flow || task.config.brain === 'dual' || isAxClick(previous))
   const literal = checking && !task.flow && !requiresSave(task.goal) && literalClicks(task)
-  let evidence,
-    relevant = !checking
-  const frame = await task.observeAfterInput(
-    async () => {
-      const frame = await recentImage(signal, compact, after)
-      // An unchanged retry may bypass sufficient(). Do not attribute a
-      // transient pressed-state frame to a later, reverted observation.
-      evidence = undefined
-      relevant = !checking
-      task.targetUpdated = false
-      after = performance.now()
-      // A cleared canvas preview can survive for one compositor frame. Read
-      // again only on mismatch. Reuse still requires an exact digest match.
-      const draft = !control && currentDraft(task)
-      if (draft?.route === 'vision' && draft.job?.target && draft.job.scene !== digest(frame))
-        return image(signal, compact)
-      return frame
-    },
+  return observeDesktopFrame({
+    task,
+    signal,
+    compact,
+    hasControl: !!control,
     digest,
-    (sample) => {
-      if (!checking) return true
-      evidence = targets.describeFrame(sample)
-      const change = compareEvidence(task.priorEvidence, evidence, previous, {
-        allowListUpdate: task.flow
-          ? !task.flow.tail && task.flow.index < task.flow.units.length
-          : task.history.length < (literal?.length ?? 0),
+    describeFrame: (sample) => targets.describeFrame(sample),
+    allowListUpdate: task.flow
+      ? !task.flow.tail && task.flow.index < task.flow.units.length
+      : task.history.length < (literal?.length ?? 0),
+    allowDistantChange: Boolean(control && task.config.fastDecision && !task.voice && !task.flow && !literal),
+    earlyCheckWait: Boolean(task.config.fastDecision && (literal || task.flow?.sequence || task.flow?.started)),
+    canRecordAx: () => Boolean(control && task.config.axTree && session.config.axTree && supportsAxTree()),
+    async captureSample() {
+      const sample = await captureDesktopSample({
+        task,
+        provider,
+        signal,
+        compact,
+        recentImage: async (sig, cmp) => {
+          const frame = await recentImage(sig, cmp, after)
+          after = performance.now()
+          const draft = !control && currentDraft(task)
+          if (draft?.route === 'vision' && draft.job?.target && draft.job.scene !== digest(frame))
+            return image(sig, cmp)
+          return frame
+        },
+        captureWithMeta: async (sig, cmp) => {
+          control.assertDisplay()
+          const meta = await snapshotWithMeta(electron, control, win, session.config.region, sig, cmp)
+          after = performance.now()
+          return meta
+        },
+        focusToken,
+        getPanelBounds: () => win.getBounds(),
+        getArea: () => control.area,
+        getDisplay: () => control.display,
+        assertDisplay: () => control.assertDisplay(),
+        getAxCollector,
       })
-      relevant = change.relevant
-      task.targetUpdated = change.target
-      // The first compositor frame can be a pressed button with the old
-      // page still underneath. Use the existing bounded second observation
-      // before binding another request to that in-between state.
-      if (task.config.fastDecision && (literal || task.flow?.sequence || task.flow?.started) &&
-          performance.now() - task.inputAt < 100) return false
-      return relevant
+      return sample
     },
-  )
-  if (checking && !relevant) {
-    const { flow } = task
-    const ack = executedActions.get(task.activity)
-    const completed = flow?.ended && flow.sequence && !flow.tail && flow.index === flow.units.length
-      ? flow.completed.at(-1)
-      : literal && literal.length === task.history.length && ack?.scene?.literalIndex === literal.length - 1
-        ? literal.at(-1) : null
-    if (!task.config.fastDecision || ack?.action !== previous || !completed?.label ||
-        completed.gesture !== 'click' || completed.desired || requiresSave(task.goal) ||
-        !compareEvidence(task.priorEvidence, evidence, previous, { allowListUpdate: true }).relevant)
-      throw Error('未能确认目标变化，请检查屏幕')
-    task.verifySelection = completed.label
-  }
-  if (control && !task.config.guide) {
-    const next = evidence || targets.describeFrame(frame)
-    if (!next) throw Error('屏幕帧已过期，请重新下令')
-    task.recordEvidence(next)
-    task.observedEvidence = next
-  }
-  return frame
+    fallbackCheck(evidence, prev) {
+      const { flow } = task
+      const ack = executedActions.get(task.activity)
+      const completed =
+        flow?.ended && flow.sequence && !flow.tail && flow.index === flow.units.length
+          ? flow.completed.at(-1)
+          : literal && literal.length === task.history.length && ack?.scene?.literalIndex === literal.length - 1
+            ? literal.at(-1)
+            : null
+      if (
+        !task.config.fastDecision ||
+        ack?.action !== prev ||
+        !completed?.label ||
+        completed.gesture !== 'click' ||
+        completed.desired ||
+        requiresSave(task.goal) ||
+        !compareEvidence(task.priorEvidence, evidence, prev, { allowListUpdate: true }).relevant
+      ) {
+        return false
+      }
+      task.verifySelection = completed.label
+      return true
+    },
+  })
 }
 
 const focusToken = () => control && (win.isFocused() ? control.target : control.driver.foreground())
@@ -432,7 +452,8 @@ async function decisionScene(task, frame, signal, tagged = false) {
   const save = requiresSave(task.goal)
   // A spoken sequence already binds every step to a fresh screenshot.
   // Do not rescan the first clause's label before each later step.
-  const shouldRead = control && !tagged && (save || (!task.flow?.sequence && !task.flow?.started && voiceLabel(task.goal)))
+  const shouldRead = control && !tagged &&
+    (save || task.distantChange || (!task.flow?.sequence && !task.flow?.started && voiceLabel(task.goal)))
   const readSignal = shouldRead && AbortSignal.any([signal, AbortSignal.timeout(700)])
   const labels = shouldRead ? await ocr.scan(frame, readSignal, config.ocrLang).catch(() => null) : null
   signal.throwIfAborted()
@@ -444,17 +465,23 @@ async function decisionScene(task, frame, signal, tagged = false) {
     hasAnnotations: controls.hasAnnotations,
     focusedTarget: controls.focusedTarget,
   } : {
-    ...(save && { ocrRows: labels?.length ? screenRows(labels).map((row) => row.map(([, text]) => text)) : [] }),
+    ...((save || labels?.length && task.distantChange) && {
+      ocrRows: screenRows(labels ?? []).map((row) => row.map(([, text]) => text)),
+    }),
   }
   return { frame, state, controls, labels, evidence: task.observedEvidence ?? visualEvidence(electron.nativeImage, frame) }
 }
 
-async function planNativeDual(task, scene, run, signal, retried = false) {
+async function planNativeDual(task, scene, native, signal, retried = false) {
   const previous = executedActions.get(task.activity)
   const effect = previous && expectedEffect(previous.action)
   const observation = effect && stepEvidence({ action: previous.action, effect, before: previous.scene, current: scene })
-  const plan = (requestSignal, stepFeedback) =>
-    run(stepFeedback ? { ...task, stepFeedback } : task, scene.frame, requestSignal)
+  const plan = (requestSignal, stepFeedback = task.stepFeedback) =>
+    task.streamActions(
+      (onStreamAction, generation) => native({ ...task, stepFeedback, onStreamAction }, scene.frame, generation),
+      requestSignal,
+      !!previous,
+    )
   const visibleState = {
     ...scene.state,
     ...(previous && { lastAction: previous.action.name }),
@@ -472,10 +499,13 @@ async function planNativeDual(task, scene, run, signal, retried = false) {
     decisionScenes.set(task.activity, updated)
     next.controls = updated.controls ?? undefined
     bindReview(next, frame)
-    return planNativeDual(next, updated, run, requestSignal, true)
+    return planNativeDual(next, updated, native, requestSignal, true)
   }
   return planWithGoalCheck({
     verifier: fastGoalVerifier, task, visibleState, image: scene.frame, plan, signal,
+    fallback: control && !task.voice && !task.flow
+      ? (requestSignal) => verifyScreenGoal(native, task, scene, requestSignal)
+      : undefined,
     outcome: previous && { observation, effect, retry, retried },
   })
 }
@@ -532,6 +562,12 @@ const host = {
   clearPreview() {
     mark({ name: 'clearPreview' })
   },
+  hitTest(request, signal) {
+    if (!control || !session.config.axTree || !supportsAxTree() || !axCollector) {
+      return Promise.resolve({ ok: false, reason: 'ax_unavailable' })
+    }
+    return axCollector.hitTest({ ...request, excludePid: process.pid }, signal)
+  },
   async recheck(before, a, signal, compact) {
     mark({ name: 'clearPreview' })
     // Approval may have been open for minutes. Clear the overlay, acquire
@@ -554,19 +590,20 @@ const host = {
     }
     throw new StalePlan('target')
   },
-  async assessAction(a, task, signal) {
+  async assessAction(a, task, signal, groupKeyboard) {
     const scene = decisionScenes.get(task.activity)
     if (!scene) throw Error('没有当前界面，已取消操作')
-    if (a.name === 'click' && scene.labels?.length) {
+    if (a.name === 'click' && !a[ocrTarget] && scene.labels?.length) {
       const matching = scene.labels.filter((b) =>
         Math.abs(a.x - b.x) <= b.width / 2 && Math.abs(a.y - b.y) <= b.height / 2,
       )
-      if (matching.length === 1) a[ocrTarget] = matching[0].text
+      if (matching.length === 1) a[observedLabel] = matching[0].text
     }
     const risk = await (task.reviewer?.preparedRisk?.(a, scene) ??
       checkRisk(fastDecider, { action: a, scene, signal, activity: task.activity }))
     signal.throwIfAborted()
-    if (risk !== 'low' && !a.review) a.review = fastProvider.name + (risk === 'needs_review' ? ' · 需确认' : ' · 风险待确认')
+    const reason = riskReview(a, risk, fastProvider.name, groupKeyboard)
+    if (reason) a.review = reason
     return a
   },
   async revalidatePlan(a, task, signal) {
@@ -772,16 +809,18 @@ const host = {
     }
     const inference = performance.now()
     const native = nativePlanner(task.config.modelSlot, provider)
-    const plan = (request, snapshot, requestSignal) =>
-      request.streamActions(
-        (onStreamAction, generation) => native({ ...request, onStreamAction }, snapshot, generation),
-        requestSignal,
-        !!scene && executedActions.has(task.activity),
-      )
-    const view = { ...task, controls: control ? undefined : (scene?.controls ?? geometry) }
+    const axContext = control && task.config.axTree && !scene ? task.axContext : null
+    const view = {
+      ...task,
+      controls: control ? undefined : (scene?.controls ?? geometry),
+      axContext: axContext ?? undefined,
+    }
     const actions = scene
-      ? await planNativeDual(view, scene, plan, signal)
-      : await plan(view, frame, signal)
+      ? await planNativeDual(view, scene, native, signal)
+      : await task.streamActions(
+          (onStreamAction, generation) => native({ ...view, onStreamAction }, frame, generation),
+          signal,
+        )
     timing('inference', inference)
     return actions
   },
@@ -865,7 +904,7 @@ const turns = new SpeechTurns({
       if (!final) {
         // Debounce unstable ASR, keeping local previews and stopping signals
         // independent of the remote service.
-        if (unfinished(text) || cancelled(text)) return 'unknown'
+        if (unfinished(text) || cancelled(text) || awaitingReplacement(text)) return 'unknown'
         await delay(120, signal)
       }
       const input = speechEvidence({
@@ -950,7 +989,7 @@ const turns = new SpeechTurns({
     })
   },
   incomplete: (turn) => {
-    if (turn.assess) send('transcript', { text: '请再说一遍，或输入完整指令', final: true })
+    if (turn.assess) send('transcript', { text: '请再说一遍，或输入完整指令', final: true, hint: true })
     else session.stop('指令不完整，请补充')
   },
   timing,
@@ -964,7 +1003,7 @@ const turns = new SpeechTurns({
     if (route === 'resume') return session.resume()
     if (route === 'unknown') {
       send('voiceStage', '')
-      send('transcript', { text: '请再说一遍，或输入完整指令', final: true })
+      send('transcript', { text: '请再说一遍，或输入完整指令', final: true, hint: true })
       return
     }
     const draft = turns.current?.draft
@@ -1006,6 +1045,10 @@ function dispose() {
   stopMic()
   speech.close()
   session.forget()
+  if (axCollector) {
+    void axCollector.close()
+    axCollector = null
+  }
   control?.close()
   control = null
   if (overlay && !overlay.isDestroyed()) overlay.destroy()
@@ -1019,7 +1062,8 @@ function closeSession() {
     dispose()
     session.config = { ...defaults }
     send('configured', session.config)
-    win.hide()
+    if (shouldMinimizeOnClose(process.platform, shortcut, voiceShortcut)) win.minimize()
+    else win.hide()
   }
 }
 
@@ -1248,6 +1292,7 @@ function permissionHandlers() {
 }
 
 function capabilities() {
+  const axSupported = supportsAxTree()
   return {
     connection: setup.status(),
     canInstallVoice: !config.voicePath,
@@ -1261,6 +1306,11 @@ function capabilities() {
     hotkey: shortcut,
     voiceHotkey: voiceShortcut,
     platform: process.platform,
+    axTree: {
+      supported: axSupported,
+      disabledByEnv: process.env.SKYDIVE_AX_TREE === '0',
+      trusted: axSupported ? Boolean(systemPreferences.isTrustedAccessibilityClient?.(false)) : false,
+    },
   }
 }
 
@@ -1270,7 +1320,7 @@ function register() {
     !win.isDestroyed() &&
     e.sender === win.webContents &&
     e.senderFrame === win.webContents.mainFrame &&
-    e.senderFrame.url === winURL
+    sameWindowUrl(e.senderFrame.url, winURL)
   ipcMain.on('reply', (e, id, value) => {
     if (valid(e)) requests.get(id)?.(value)
   })
@@ -1463,15 +1513,16 @@ else app.whenReady().then(async () => {
   makeStudio()
   permissionHandlers()
   register()
-  for (const key of ['Control+Space', 'Control+Shift+Space']) {
+  const shortcuts = shortcutCandidates(process.platform)
+  for (const key of shortcuts.toggle) {
     if (
       globalShortcut.register(key, () => {
+        if (!win || win.isDestroyed() || selecting) return
         if (win.isVisible()) {
           closeSession()
-          win.hide()
+          if (win.isVisible()) win.hide()
         } else {
-          win.show()
-          win.focus()
+          revealWindow(win)
         }
       })
     ) {
@@ -1479,12 +1530,11 @@ else app.whenReady().then(async () => {
       break
     }
   }
-  for (const key of ['Alt+Space', 'Alt+Shift+Space']) {
+  for (const key of shortcuts.voice) {
     if (
       globalShortcut.register(key, () => {
         if (!win || win.isDestroyed() || selecting) return
-        if (!win.isVisible()) win.show()
-        win.focus()
+        revealWindow(win)
         send('voiceToggle')
       })
     ) {
@@ -1535,14 +1585,12 @@ else app.whenReady().then(async () => {
         },
         act: (actions, goal) => {
           if (!control) throw Error('请先开启桌面控制或桌面标注')
-          supersedeSpeech()
-          session.submitActions(actions, goal)
+          session.submitActions(actions, goal, { onAccepted: supersedeSpeech })
           return session.state
         },
         submit: (command) => {
           if (!control) throw Error('请先开启桌面控制或桌面标注')
-          supersedeSpeech()
-          session.submitLocalCommand(command)
+          session.submitLocalCommand(command, { onAccepted: supersedeSpeech })
           return session.state
         },
         stop: ({ clear }) => {

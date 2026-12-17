@@ -516,6 +516,10 @@ p {
   animation-delay: -0.45s;
   height: 100%;
 }
+#mic[aria-busy='true'] .wave b {
+  animation-play-state: paused;
+  opacity: 0.45;
+}
 @keyframes wave {
   to {
     transform: scaleY(0.35);
@@ -802,11 +806,19 @@ input[type='checkbox'] {
   color: #b4362d;
 }
 #voiceNote,
-#incrementalNote {
+#incrementalNote,
+#axNote {
   font-size: 12px;
   padding-top: 6px;
   color: var(--muted);
   line-height: 1.6;
+}
+#axBox {
+  border-bottom: 1px solid #e9edf3;
+  padding-bottom: 8px;
+}
+#axBox .setting {
+  border-bottom: 0;
 }
 #continuousBox {
   margin: 10px 0 5px;
@@ -835,6 +847,31 @@ input[type='checkbox'] {
 #modelSetup {
   user-select: text;
   overflow-wrap: anywhere;
+}
+.doctorItem {
+  padding: 4px 0;
+  font-size: 12px;
+}
+.doctorRow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.doctorRow > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.doctorRow button {
+  flex: none;
+}
+.doctorFix {
+  margin-top: 2px;
+  padding-left: 14px;
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 #model,
 #scope {
@@ -870,6 +907,12 @@ input[type='checkbox'] {
   display: flex;
   flex-direction: column;
   gap: 9px;
+}
+.desktop.ax-stable #dock {
+  justify-content: flex-end;
+}
+.desktop.ax-stable #feedback {
+  overflow-y: auto;
 }
 .desktop #panel {
   border-radius: 23px;
