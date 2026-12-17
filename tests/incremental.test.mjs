@@ -364,6 +364,18 @@ test('a local pause after an incomplete verb or connector keeps one turn and sub
   turns.reset()
   t.mock.timers.tick(1200)
   assert.equal(incomplete, 1)
+  for (const connector of ['随后', '然后再']) {
+    const before = submitted.length
+    segment('点击设置' + connector + '。')
+    t.mock.timers.tick(900)
+    assert.equal(submitted.length, before)
+    segment('点击帮助')
+    assert.deepEqual(submitted.slice(before), ['点击设置' + connector + '点击帮助'])
+    segment('点击设置' + connector)
+    t.mock.timers.tick(1200)
+    assert.equal(submitted.length, before + 1)
+  }
+  assert.equal(incomplete, 3)
 })
 
 test('native DeepSeek can prepare from pixels alone but cannot bypass desktop review', async (t) => {

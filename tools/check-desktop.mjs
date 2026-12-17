@@ -22,6 +22,7 @@ if (process.env.SKYDIVE_TEST_NO_SANDBOX === '1') flags.push('--no-sandbox')
 const app = await _electron.launch({
   executablePath: process.env.SKYDIVE_TEST_EXECUTABLE || createRequire(import.meta.url)('electron'),
   args: process.env.SKYDIVE_TEST_EXECUTABLE ? flags : [...flags, '.'],
+  chromiumSandbox: process.env.SKYDIVE_TEST_SANDBOX === '1',
   timeout: 30000,
 })
 const screenshots = process.env.SKYDIVE_SCREENSHOTS

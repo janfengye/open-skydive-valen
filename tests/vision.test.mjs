@@ -91,7 +91,7 @@ test('alternate is opt-in and does not change an existing image model or provide
   assert.equal(selectModel(pair, 'alternate').effort, undefined)
   assert.equal(selectModel(pair, 'alternate').token, undefined)
   assert.equal(modelMenu(pair).vision, false)
-  assert.equal(selectModel(loadConfig('/missing', {})).model, 'gpt-5-mini')
+  assert.equal(selectModel(loadConfig('/missing', {})).model, 'gpt-6.1-terra')
 })
 
 test('only plain or four-digit DeepSeek Flash IDs route both model slots to OCR', () => {

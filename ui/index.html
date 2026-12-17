@@ -38,9 +38,25 @@
         <h1 id="launchTitle">Open Skydive</h1>
         <p>边说边操作，随时接管桌面。</p>
       </div>
+      <div class="launchPractice">
+        <button id="launchPractice" class="outline" aria-describedby="launchPracticeHint">进入练习画布</button>
+        <p id="launchPracticeHint">无需 API 密钥或桌面权限。</p>
+      </div>
+      <div class="launchProviders" role="group" aria-label="模型连接">
+        <button id="launchDeepSeek" type="button" class="outline" aria-controls="modelHelp">DeepSeek</button>
+        <button id="launchOpenAI" type="button" class="outline" aria-controls="modelHelp">OpenAI</button>
+        <button id="launchCustom" type="button" class="outline" aria-controls="modelHelp">自定义服务</button>
+      </div>
       <div id="launchCredentials">
         <label for="launchKey">DeepSeek API 密钥</label>
-        <input id="launchKey" type="password" maxlength="4096" autocomplete="off" spellcheck="false" placeholder="粘贴 API 密钥">
+        <input id="launchKey" type="password" maxlength="4096" autocomplete="off" spellcheck="false" placeholder="粘贴 API 密钥" aria-describedby="launchKeyHint">
+        <p id="launchKeyHint">默认使用 DeepSeek V4.1 Flash。粘贴 DeepSeek 开放平台创建的 API 密钥。</p>
+        <div class="between launchConnectionActions">
+          <button id="launchDeepSeekKeys" type="button" class="setupLink">创建 DeepSeek API 密钥</button>
+          <button id="launchTest" type="button" class="outline" aria-describedby="launchTestNote" disabled>测试连接</button>
+        </div>
+        <p id="launchTestNote">测试只发送内置图片和固定短文本，可能产生 API 费用。</p>
+        <p id="launchTestResult" role="status" hidden></p>
         <label id="rememberRow" class="launchCheck"><input type="checkbox" id="launchPersist" autocomplete="off">使用系统加密存储记住密钥</label>
       </div>
       <div id="launchConnected" class="between" hidden>
@@ -62,7 +78,6 @@
       <p id="launchDisclosure"></p>
       <p id="launchError" role="alert" hidden></p>
       <button id="launchStart" class="solid" aria-describedby="launchDisclosure"><i data-icon="display"></i>允许截图并开启桌面控制</button>
-      <button id="launchPractice">进入练习画布</button>
     </div>
   </section>
   <section class="studio practice">
@@ -137,16 +152,29 @@
             <option value="openrouter">OpenRouter</option>
             <option value="ollama">Ollama（本地免密）</option>
             <option value="lmstudio">LM Studio（本地免密）</option>
-            <option value="proxy">兼容服务</option>
+            <option value="proxy">自定义服务</option>
           </select>
           <label id="baseLabel" for="baseUrl" hidden>服务地址</label>
           <input type="url" id="baseUrl" disabled hidden placeholder="https://example.com/v1" maxlength="2048">
-          <label for="modelId">主模型</label>
-          <input id="modelId" required maxlength="160" value="gpt-5-mini">
+          <label id="protocolLabel" for="apiProtocol" hidden>API 协议</label>
+          <select id="apiProtocol" disabled hidden>
+            <option value="responses">Responses</option>
+            <option value="chat">Chat Completions</option>
+          </select>
+          <label id="openaiModelLabel" for="openaiModel" hidden>主模型</label>
+          <select id="openaiModel" disabled hidden>
+            <option value="">手动输入模型 ID</option>
+          </select>
+          <label id="modelIdLabel" for="modelId">主模型</label>
+          <input id="modelId" required maxlength="160" spellcheck="false">
           <label id="secondLabel" for="secondModel">备选模型</label>
           <input id="secondModel" maxlength="160" placeholder="可选">
           <label for="apiKey">API 密钥</label>
-          <input id="apiKey" type="password" autocomplete="off" required maxlength="4096" placeholder="输入新密钥">
+          <input id="apiKey" type="password" autocomplete="off" spellcheck="false" required maxlength="4096" placeholder="输入新密钥">
+          <div class="wide" id="providerKeyHelp" hidden>
+            <p id="providerKeyHint"></p>
+            <button id="createProviderKey" class="setupLink" type="button"></button>
+          </div>
           <label class="wide remember"><input id="persist" type="checkbox">使用系统加密存储</label>
           <p class="wide" id="modelSetup"></p>
           <p class="wide" id="testNote"></p>
@@ -182,6 +210,7 @@
         <label class="setting" id="quickBox" for="quick" hidden>本地快捷指令<input type="checkbox" id="quick" checked></label>
         <label class="setting" id="ocrBox" for="localOcr" hidden>本地文字定位<input type="checkbox" id="localOcr"></label>
         <label class="setting" for="guide">只标注，不操作<input type="checkbox" id="guide"></label>
+        <label class="setting" id="taskReviewBox" hidden for="taskReview">合并确认连续键盘输入<input type="checkbox" id="taskReview"></label>
         <label class="setting" id="fastBox" hidden for="fastClicks">允许普通单击免确认<input type="checkbox" id="fastClicks"></label>
         <label class="setting" id="verifyGoalBox" hidden for="verifyGoal">用决策模型核对任务结果<input type="checkbox" id="verifyGoal"></label>
         <label id="preferences" for="instructions">自定义模型指令

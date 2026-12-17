@@ -19,15 +19,45 @@ const translations = {
   语音与操作选项: 'Speech and action options',
   语音分步执行: 'Act as you speak',
   '边说边执行，点击需确认。': 'Steps can run as you speak. Clicks need approval.',
+  合并确认连续键盘输入: 'Group keyboard approvals',
+  允许连续输入: 'Allow typing',
+  '允许本条指令在当前应用连续输入文字和使用导航键。点击、提交和提示复核的动作需另行确认。':
+    'Allow consecutive typing and navigation keys in this app for this request. Approve clicks, submissions and flagged actions separately.',
+  '单脑文字任务可合并确认连续键盘输入。点击仍需逐次确认。':
+    'Typed Single requests can group keyboard approvals. Each click still needs approval.',
+  '核对后确认点击。': 'Review clicks before approving them.',
   返回首页: 'Home',
   更多设置: 'More settings',
   '边说边操作，随时接管桌面。': 'Control your desktop as you speak. Take over anytime.',
   'DeepSeek API 密钥': 'DeepSeek API key',
+  推荐: 'Recommended',
+  '手动输入模型 ID': 'Enter model ID',
+  '粘贴 OpenAI Platform 上创建的密钥本身（通常以 sk- 开头）。':
+    'Paste the key itself from the OpenAI Platform (usually starts with sk-).',
+  '创建 OpenAI API 密钥': 'Create an OpenAI API key',
+  '测试只发送内置图片和固定短文本，可能产生 API 费用。':
+    'Sends a built-in test image and a fixed text prompt. API charges may apply.',
+  '图片测试通过。点“应用连接”继续。': 'Image test passed. Click Use connection to continue.',
+  '服务商拒绝了这个密钥。请重新粘贴有效的 API 密钥。':
+    'The provider rejected this key. Paste a valid API key.',
+  '这个密钥没有调用权限。请检查项目和密钥权限。':
+    'This key lacks access. Check your project and key permissions.',
+  '粘贴 DeepSeek 开放平台创建的 API 密钥。': 'Paste the API key you created on the DeepSeek Platform.',
+  '默认使用 DeepSeek V4.1 Flash。粘贴 DeepSeek 开放平台创建的 API 密钥。':
+    'Uses DeepSeek V4.1 Flash. Paste the API key you created on the DeepSeek Platform.',
+  '创建 DeepSeek API 密钥': 'Create a DeepSeek API key',
+  '图片测试通过。可以开启桌面控制。': 'Image test passed. You can now start desktop control.',
+  '当前项目无法调用 DeepSeek V4.1 Flash。请在 DeepSeek 开放平台核对模型权限。':
+    'Your project cannot access DeepSeek V4.1 Flash. Check model access on the DeepSeek Platform.',
+  '这个模型不存在或当前项目无权使用。请选择其他模型，或核对模型 ID。':
+    'This model is unavailable to your project or does not exist. Choose another model or check the model ID.',
+  '服务商拒绝了测试请求。请确认模型支持图片输入和 JSON 输出。':
+    'The provider rejected the test. Check that your model supports image input and JSON output.',
   '粘贴 API 密钥': 'Paste your API key',
   使用系统加密存储记住密钥: 'Remember key in encrypted system storage',
   已配置: 'Configured',
   连接已锁定: 'Connection locked',
-  请在更多设置中选择视觉模型: 'Choose a vision model in More settings',
+  请选择视觉模型: 'Choose a vision model',
   执行模式: 'Execution mode',
   单脑: 'Single',
   双脑: 'Dual',
@@ -43,6 +73,7 @@ const translations = {
   '当前连接使用明文 HTTP。': ' This connection uses unencrypted HTTP.',
   允许截图并开启桌面控制: 'Allow screenshots and desktop control',
   进入练习画布: 'Open practice canvas',
+  '无需 API 密钥或桌面权限。': 'No API key or desktop permissions needed.',
   切换执行模式: 'Change execution mode',
   暂停执行: 'Pause',
   边说边规划: 'Plan as you speak',
@@ -106,9 +137,9 @@ const translations = {
   'Ollama（本地免密）': 'Ollama (Local · No key)',
   'LM Studio（本地免密）': 'LM Studio (Local · No key)',
   兼容视觉模型: 'Compatible Vision',
-  '可选（本机无需密钥）': 'Optional (no key needed locally)',
-  '仅向本机模型服务发送固定短文本，无需密钥。':
-    'Sends a short text probe to your local server with no API key.',
+  '可选（本机或内网无需密钥）': 'Optional (no key needed on local or private networks)',
+  '请使用本机地址或内网 IP。测试会发送固定短文本和已填写的密钥。HTTP 为明文传输。':
+    'Use localhost or a private IP address. The test sends fixed text and any key you enter. HTTP is unencrypted.',
   环境与权限自检: 'System & permission check',
   重新检查: 'Re-check',
   '正在检查环境…': 'Checking environment…',
@@ -124,7 +155,8 @@ const translations = {
   '语音控制仍在测试中，桌面单击需要确认。': 'Voice control is experimental. Desktop clicks require approval.',
   '可能产生 API 费用。连接失败时不会切换到其他服务。':
     'API charges may apply. A failed connection never switches to another provider.',
-  兼容服务: 'Compatible service',
+  自定义服务: 'Custom endpoint',
+  'API 协议': 'API protocol',
   服务地址: 'Base URL',
   主模型: 'Model ID',
   备选模型: 'Alternate ID',
@@ -149,17 +181,21 @@ const translations = {
   '请等待上一次测试完成。': 'Wait for the previous test to finish.',
   '测试会给主模型发送固定短文本，不含画面或声音。可能产生费用。':
     'Sends a fixed text prompt to the primary model without images or audio. Charges may apply.',
-  '请先核对服务地址，测试会将密钥发给该服务。':
-    'Verify the base URL first. The test sends your key to that service.',
+  '请先核对服务地址，测试会将密钥发给该服务。HTTP 为明文传输。':
+    'Verify the base URL first. The test sends your key to that service. HTTP is unencrypted.',
   '关闭设置，点击麦克风开始说话。再次点击波形可停止收音。':
     'Close Settings and click the microphone to speak. Click the waveform to stop listening.',
   '正在下载并校验语音包…': 'Downloading and verifying the speech pack…',
   本地快捷指令: 'Local shortcuts',
+  正在打开网址: 'Opening web address',
+  已将网址交给浏览器: 'Address sent to the browser',
+  '无法打开 Microsoft Edge，请检查是否已安装': 'Could not open Microsoft Edge. Check that it is installed.',
+  无法打开默认浏览器: 'Could not open the default browser.',
   离线语音: 'Offline speech',
   下载语音包: 'Download speech pack',
   请先退出桌面控制: 'Exit desktop control first.',
   请检查语音包路径: 'Check the speech pack path.',
-  '下载失败，请检查网络、curl 和 tar 后重试': 'Check your connection, curl and tar, then retry.',
+  '下载失败，请检查网络或镜像后重试': 'Check your connection or mirror, then retry.',
   'Windows 未接受输入，请检查窗口和权限': 'Windows refused input. Check window permissions.',
   '检测到手动按键，已取消输入': 'Keyboard input detected. Automatic input canceled.',
   'Mac 未接受输入，请检查窗口和权限': 'macOS refused input. Check window permissions.',
@@ -308,11 +344,36 @@ const translations = {
 }
 const setupErrors = {
   'Choose a provider.': '请选择服务商',
+  'Choose an API protocol.': '请选择 API 协议',
   'Enter a valid API key.': '请输入有效的 API 密钥',
   'Enter a valid model ID.': '请检查模型名称',
-  'Use an HTTPS base URL or local HTTP.': '请使用 HTTPS 服务地址。HTTP 仅限本机。',
+  'Use an HTTPS base URL or HTTP with localhost or a private IP address.': '请使用 HTTPS 服务地址。HTTP 仅限本机或内网 IP 地址。',
   'Secure storage is unavailable.': '系统加密存储不可用',
   'Could not update the saved connection.': '无法更新已保存的连接',
+}
+
+const probeMessages = {
+  text: '主模型已回复。点“应用连接”继续。',
+  vision: '图片测试通过。点“应用连接”继续。',
+  key: '服务商拒绝了这个密钥。请重新粘贴有效的 API 密钥。',
+  permission: '这个密钥没有调用权限。请检查项目和密钥权限。',
+  unavailableModel: '这个模型不存在或当前项目无权使用。请选择其他模型，或核对模型 ID。',
+  visionRequest: '服务商拒绝了测试请求。请确认模型支持图片输入和 JSON 输出。',
+  access: '请核对密钥和模型访问权限。',
+  quota: '请检查余额、配额和请求频率，稍后重试。',
+  service: '服务暂不可用，请稍后重试。',
+  model: '请求未通过，请核对主模型和接口地址。',
+  invalid: '服务未返回有效回复，请核对接口兼容性和模型。',
+  timeout: '连接超时，请检查网络后重试。',
+  network: '无法连接，请检查网络和服务地址。',
+  busy: '请等待上一次测试完成。',
+}
+
+export function probeMessage(code, provider) {
+  if (provider === 'deepseek' && code === 'unavailableModel') {
+    return t('当前项目无法调用 DeepSeek V4.1 Flash。请在 DeepSeek 开放平台核对模型权限。')
+  }
+  return t(probeMessages[code] ?? probeMessages.network)
 }
 
 export function connectionMessage(message) {

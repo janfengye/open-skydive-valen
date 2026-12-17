@@ -144,6 +144,12 @@ export class VoiceFlow {
     return !!(this.ended && this.finalText && this.sequence === false && !this.started && !this.closed)
   }
 
+  // Only extend a recognized repair, never an arbitrary dictated suffix.
+  awaitingReplacement(text) {
+    const phrase = strip(text)
+    return /(?:改成|改为|换成|换为)$/.test(phrase) && !!amendSpeech(phrase).pending
+  }
+
   canStart(unit) {
     if (!unit || (this.config.guide && unit.gesture !== 'mark')) return false
     // A partial addressee decision may only lead to a human-reviewed click.

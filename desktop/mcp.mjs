@@ -8,15 +8,15 @@ import { extname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import manifest from '../package.json' with { type: 'json' }
 import { action, describe } from '../src/actions.mjs'
 import { planLocal } from '../src/local.mjs'
 import { overlayActions } from './bridge.mjs'
 import { createOcrReader, resolveLabel } from './ocr.mjs'
-import { askValen, locateWithValen } from './valen-decision.mjs'
+import { askValen, DEFAULT_VALEN_MODEL, DEFAULT_VALEN_URL, locateWithValen } from './valen-decision.mjs'
 
 const exec = promisify(execFile)
 const PROTOCOL = '2024-11-05'
-const VERSION = '0.4.0'
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 const MIME_BY_EXT = {
@@ -45,17 +45,38 @@ async function readImageFile(filePath) {
   return `data:${mime};base64,${buf.toString('base64')}`
 }
 
-export async function captureNative(signal) {
-  const file = join(tmpdir(), `open-skydive-mcp-${randomUUID()}.jpg`)
+const WIN_DPI_TYPE = [
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'public static class SkyDpi {',
+  '  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);',
+  '  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();',
+  '  public static void Enable() {',
+  '    try { if (SetProcessDpiAwarenessContext((IntPtr)(-4))) return; } catch {}',
+  '    try { SetProcessDPIAware(); } catch {}',
+  '  }',
+  '}',
+].join(' ')
+
+export async function captureNative(
+  signal,
+  {
+    platform = process.platform,
+    exec: run = exec,
+    read = readFile,
+    remove = unlink,
+    file = join(tmpdir(), `open-skydive-mcp-${randomUUID()}.jpg`),
+  } = {},
+) {
   try {
-    if (process.platform === 'darwin') {
-      await exec('screencapture', ['-x', '-t', 'jpg', file], { signal, timeout: 10000 })
-      const buf = await readFile(file)
+    if (platform === 'darwin') {
+      await run('screencapture', ['-x', '-t', 'jpg', file], { signal, timeout: 10000 })
+      const buf = await read(file, { signal })
       return `data:image/jpeg;base64,${buf.toString('base64')}`
     }
-    if (process.platform === 'linux') {
+    if (platform === 'linux') {
       try {
-        const { stdout } = await exec('import', ['-window', 'root', 'jpg:-'], {
+        const { stdout } = await run('import', ['-window', 'root', 'jpg:-'], {
           signal,
           timeout: 10000,
           encoding: 'buffer',
@@ -63,14 +84,16 @@ export async function captureNative(signal) {
         })
         return `data:image/jpeg;base64,${stdout.toString('base64')}`
       } catch {
-        await exec('scrot', ['-o', file], { signal, timeout: 10000 })
-        const buf = await readFile(file)
+        await run('scrot', ['-o', file], { signal, timeout: 10000 })
+        const buf = await read(file, { signal })
         return `data:image/jpeg;base64,${buf.toString('base64')}`
       }
     }
-    if (process.platform === 'win32') {
+    if (platform === 'win32') {
       const escaped = file.replace(/'/g, "''")
       const ps = [
+        `Add-Type -TypeDefinition '${WIN_DPI_TYPE}';`,
+        '[SkyDpi]::Enable();',
         'Add-Type -AssemblyName System.Windows.Forms,System.Drawing;',
         '$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds;',
         '$bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height);',
@@ -79,21 +102,25 @@ export async function captureNative(signal) {
         `$bmp.Save('${escaped}',[System.Drawing.Imaging.ImageFormat]::Jpeg);`,
         '$g.Dispose();$bmp.Dispose();',
       ].join(' ')
-      await exec('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      await run('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], {
         signal,
         timeout: 10000,
+        windowsHide: true,
       })
-      const buf = await readFile(file)
+      const buf = await read(file, { signal })
       return `data:image/jpeg;base64,${buf.toString('base64')}`
     }
-    throw Error(`Unsupported platform for native capture: ${process.platform}`)
+    throw Error(`Unsupported platform for native capture: ${platform}`)
   } finally {
-    await unlink(file).catch(() => {})
+    await remove(file).catch(() => {})
   }
 }
 
-function bridgeUrlFromEnv() {
-  const raw = process.env.SKYDIVE_MCP_PORT?.trim()
+const BRIDGE_TIMEOUT_MS = 10000
+const BRIDGE_STOP_TIMEOUT_MS = 5000
+
+function bridgeUrlFromEnv(env = process.env) {
+  const raw = String(env?.SKYDIVE_MCP_PORT ?? '').trim()
   if (!raw) return ''
   const port = Number(raw)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -103,9 +130,12 @@ function bridgeUrlFromEnv() {
 }
 
 export function createBridgeClient({
-  url = bridgeUrlFromEnv(),
-  token = process.env.SKYDIVE_MCP_TOKEN || '',
+  env = process.env,
+  url = bridgeUrlFromEnv(env),
+  token = env?.SKYDIVE_MCP_TOKEN || '',
   fetcher = fetch,
+  timeoutMs = BRIDGE_TIMEOUT_MS,
+  stopTimeoutMs = BRIDGE_STOP_TIMEOUT_MS,
 } = {}) {
   if (!url) return null
   const base = new URL(url)
@@ -117,16 +147,27 @@ export function createBridgeClient({
   }
   const cleanToken = String(token || '').trim()
   if (!cleanToken) throw Error('Bridge token is required when bridge URL is set')
+  const defaultTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : BRIDGE_TIMEOUT_MS
+  const stopTimeout = Number.isFinite(stopTimeoutMs) && stopTimeoutMs > 0 ? stopTimeoutMs : BRIDGE_STOP_TIMEOUT_MS
   const origin = base.origin
-  async function call(method, path, body, signal) {
+  async function call(method, path, body, signal, timeout = defaultTimeout) {
     const headers = { authorization: `Bearer ${cleanToken}` }
-    const init = { method, headers, signal }
+    const limit = AbortSignal.timeout(timeout)
+    const combined = signal ? AbortSignal.any([signal, limit]) : limit
+    const init = { method, headers, redirect: 'error', signal: combined }
     if (body !== undefined) {
       headers['content-type'] = 'application/json'
       init.body = JSON.stringify(body)
     }
     const res = await fetcher(origin + path, init)
-    const data = await res.json().catch(() => ({}))
+    let data = {}
+    try {
+      data = await res.json()
+    } catch {
+      signal?.throwIfAborted()
+      if (limit.aborted) throw limit.reason
+      data = {}
+    }
     if (!res.ok) throw Error(data.error || `Desktop bridge returned HTTP ${res.status}`)
     return data
   }
@@ -136,7 +177,7 @@ export function createBridgeClient({
     annotate: (actions, signal) => call('POST', '/v1/annotate', { actions }, signal),
     act: (actions, goal, signal) => call('POST', '/v1/act', { actions, goal }, signal),
     submit: (command, signal) => call('POST', '/v1/act', { command }, signal),
-    stop: (clear, signal) => call('POST', '/v1/stop', { clear }, signal),
+    stop: (clear, signal) => call('POST', '/v1/stop', { clear }, signal, stopTimeout),
   }
 }
 
@@ -252,6 +293,19 @@ export const TOOLS = [
 
 const TOOL_NAMES = new Set(TOOLS.map((t) => t.name))
 
+const VALID_COLORS = new Set(['blue', 'red', 'green', 'amber', 'white', 'black'])
+const LOCATE_GESTURES = new Set(['click', 'doubleClick', 'rightClick', 'mark'])
+const OCR_LANG_PATTERN = /^[a-zA-Z0-9_+]{2,60}$/
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function validateOcrLang(lang) {
+  if (typeof lang !== 'string' || !OCR_LANG_PATTERN.test(lang)) throw Error('Invalid OCR language')
+  return lang
+}
+
 function cleanLabel(text) {
   return String(text || '')
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
@@ -262,11 +316,25 @@ function cleanLabel(text) {
 export function createMcpServer({
   capture = captureNative,
   ocr = createOcrReader(),
-  bridge = createBridgeClient(),
-  valen = { ask: askValen, locate: locateWithValen },
   env = process.env,
+  bridge = createBridgeClient({ env }),
+  valen = { ask: askValen, locate: locateWithValen },
 } = {}) {
   let pending = new AbortController()
+
+  function abortPending(reason) {
+    const previous = pending
+    pending = new AbortController()
+    previous.abort(reason)
+  }
+
+  function valenConfig(model) {
+    return {
+      model: model?.trim() || env?.VALEN_MODEL?.trim() || DEFAULT_VALEN_MODEL,
+      baseUrl: env?.VALEN_API_URL?.trim() || DEFAULT_VALEN_URL,
+      apiKey: typeof env?.VALEN_API_KEY === 'string' ? env.VALEN_API_KEY : '',
+    }
+  }
 
   async function getImage(args = {}, signal) {
     if (args.image_url !== undefined) {
@@ -279,21 +347,25 @@ export function createMcpServer({
   }
 
   async function runTool(name, args = {}, signal) {
+    if (!isPlainObject(args)) throw Error('arguments must be an object')
     for (const key of ['live', 'annotate', 'include_screen', 'include_ocr', 'clear']) {
       if (args[key] !== undefined && typeof args[key] !== 'boolean') throw Error(key + ' must be a boolean')
     }
+    if (args.ocr_lang !== undefined) validateOcrLang(args.ocr_lang)
     if (name !== 'skydive_stop') {
       signal = signal ? AbortSignal.any([pending.signal, signal]) : pending.signal
       signal.throwIfAborted()
     }
     if (name === 'skydive_observe') {
+      const ocrLang = args.include_ocr
+        ? validateOcrLang(args.ocr_lang ?? (env?.SKYDIVE_OCR_LANG || 'eng'))
+        : undefined
       const dataUrl = await getImage(args, signal)
       signal.throwIfAborted()
       const { mimeType, data } = splitDataUrl(dataUrl)
       const meta = { source: args.image_url || args.image_path ? 'input' : bridge ? 'bridge' : 'native', mimeType }
       if (args.include_ocr) {
-        const lang = args.ocr_lang || env.SKYDIVE_OCR_LANG || 'eng'
-        meta.ocr = await ocr.scan(dataUrl, signal, lang)
+        meta.ocr = await ocr.scan(dataUrl, signal, ocrLang)
       }
       return {
         content: [
@@ -304,14 +376,24 @@ export function createMcpServer({
     }
 
     if (name === 'skydive_locate') {
+      if (typeof args.target !== 'string' || !args.target.trim()) {
+        throw Error('target must be a non-empty string')
+      }
+      if (args.color !== undefined && (typeof args.color !== 'string' || !VALID_COLORS.has(args.color))) {
+        throw Error('color must be one of: blue, red, green, amber, white, black')
+      }
+      if (args.label !== undefined && typeof args.label !== 'string') {
+        throw Error('label must be a string')
+      }
+      if (args.model !== undefined && (typeof args.model !== 'string' || !args.model.trim())) {
+        throw Error('model must be a non-empty string')
+      }
       const dataUrl = await getImage(args, signal)
       signal.throwIfAborted()
       const result = await valen.locate({
         image: dataUrl,
         target: args.target,
-        model: args.model || env.VALEN_MODEL,
-        baseUrl: env.VALEN_API_URL,
-        apiKey: env.VALEN_API_KEY,
+        ...valenConfig(args.model),
         signal,
       })
       signal.throwIfAborted()
@@ -339,16 +421,40 @@ export function createMcpServer({
     }
 
     if (name === 'skydive_decide') {
+      if (
+        !Array.isArray(args.questions) ||
+        !args.questions.length ||
+        args.questions.length > 8 ||
+        args.questions.some((q) => !isPlainObject(q))
+      ) {
+        throw Error('questions must be an array of 1 to 8 objects')
+      }
+      if (args.text !== undefined && typeof args.text !== 'string') {
+        throw Error('text must be a string')
+      }
+      if (
+        args.temperature !== undefined &&
+        (typeof args.temperature !== 'number' ||
+          !Number.isFinite(args.temperature) ||
+          args.temperature < 0 ||
+          args.temperature > 2)
+      ) {
+        throw Error('temperature must be a finite number between 0 and 2')
+      }
+      if (args.model !== undefined && (typeof args.model !== 'string' || !args.model.trim())) {
+        throw Error('model must be a non-empty string')
+      }
       const attach = args.image_url !== undefined || args.image_path !== undefined || (args.include_screen ?? args.text === undefined)
+      if (!attach && !args.text?.trim()) {
+        throw Error('skydive_decide requires an image or non-empty text')
+      }
       const dataUrl = attach ? await getImage(args, signal) : undefined
       signal.throwIfAborted()
       const result = await valen.ask({
         image: dataUrl,
         text: args.text,
         questions: args.questions,
-        model: args.model || env.VALEN_MODEL,
-        baseUrl: env.VALEN_API_URL,
-        apiKey: env.VALEN_API_KEY,
+        ...valenConfig(args.model),
         temperature: args.temperature,
         signal,
       })
@@ -397,6 +503,12 @@ export function createMcpServer({
       if (args.actions !== undefined && args.command !== undefined) {
         throw Error('Provide either actions or command, not both')
       }
+      if (args.goal !== undefined && typeof args.goal !== 'string') {
+        throw Error('goal must be a string')
+      }
+      if (args.command !== undefined && (typeof args.command !== 'string' || !args.command.trim())) {
+        throw Error('command must be a non-empty string')
+      }
       const live = args.live === true
       const cmd = !args.actions && typeof args.command === 'string' ? args.command.trim() : ''
       if (live && cmd) {
@@ -421,20 +533,34 @@ export function createMcpServer({
       if (!Array.isArray(raw) || !raw.length || raw.length > 8) {
         throw Error('Provide 1 to 8 actions or a valid local command')
       }
-      const resolved = []
-      let labels = null
+      let needsOcr = false
       for (const item of raw) {
         if (item?.name === 'locate') {
           if (live) throw Error('Use command (not raw locate actions) for live OCR label clicks')
-          if (!labels) {
-            const dataUrl = await getImage(args, signal)
-            labels = await ocr.scan(dataUrl, signal, args.ocr_lang || env.SKYDIVE_OCR_LANG || 'eng')
+          if (typeof item.label !== 'string' || !item.label.trim()) {
+            throw Error('locate action requires a non-empty string label')
           }
-          resolved.push(action(resolveLabel(item, labels)))
+          if (typeof item.gesture !== 'string' || !LOCATE_GESTURES.has(item.gesture)) {
+            throw Error('locate action gesture must be one of: click, doubleClick, rightClick, mark')
+          }
+          needsOcr = true
         } else {
-          resolved.push(action(item))
+          action(item)
         }
       }
+      const ocrLang = needsOcr
+        ? validateOcrLang(args.ocr_lang ?? (env?.SKYDIVE_OCR_LANG || 'eng'))
+        : undefined
+      let labels = null
+      if (needsOcr) {
+        const dataUrl = await getImage(args, signal)
+        signal.throwIfAborted()
+        labels = await ocr.scan(dataUrl, signal, ocrLang)
+        signal.throwIfAborted()
+      }
+      const resolved = raw.map((item) =>
+        item.name === 'locate' ? action(resolveLabel(item, labels)) : action(item),
+      )
       if (!live) {
         return {
           content: [
@@ -473,9 +599,7 @@ export function createMcpServer({
     }
 
     if (name === 'skydive_stop') {
-      const previous = pending
-      pending = new AbortController()
-      previous.abort(Error('Cancelled by skydive_stop'))
+      abortPending(Error('Cancelled by skydive_stop'))
       if (!bridge) {
         return {
           content: [{ type: 'text', text: JSON.stringify({ mode: 'dry-run', stopped: false }, null, 2) }],
@@ -504,7 +628,7 @@ export function createMcpServer({
           result: {
             protocolVersion: PROTOCOL,
             capabilities: { tools: {} },
-            serverInfo: { name: 'open-skydive', version: VERSION },
+            serverInfo: { name: 'open-skydive', version: manifest.version },
           },
         }
       }
@@ -536,11 +660,60 @@ export function createMcpServer({
 
   function startStdio(input = process.stdin, output = process.stdout) {
     const rl = createInterface({ input, crlfDelay: Infinity })
+    const stdioAbort = new AbortController()
     let queue = Promise.resolve()
+    let closed = false
+    let rlClosed = false
+    let active = 0
+    let writing = 0
+
+    const cleanupListeners = () => {
+      output.off?.('error', onOutputError)
+      output.off?.('close', onOutputClose)
+    }
+    const maybeCleanup = () => {
+      if (rlClosed && active === 0 && writing === 0 && !closed) cleanupListeners()
+    }
+    const shutdown = (reason, detach = false) => {
+      if (detach) cleanupListeners()
+      if (closed) return
+      closed = true
+      const err = reason instanceof Error ? reason : Error('Stdio output closed')
+      stdioAbort.abort(err)
+      abortPending(err)
+      rl.close()
+    }
+    const onOutputError = (err) => {
+      shutdown(err, false)
+    }
+    const onOutputClose = () => {
+      shutdown(Error('Stdio output closed'), true)
+    }
+    output.on?.('error', onOutputError)
+    output.on?.('close', onOutputClose)
+    rl.once('close', () => {
+      rlClosed = true
+      maybeCleanup()
+    })
+
     const emit = (obj) => {
-      if (!output.destroyed && output.writable) output.write(JSON.stringify(obj) + '\n')
+      if (closed || output.destroyed || output.writableEnded || !output.writable) return
+      // EOF can arrive while a reply is still buffered. On failure the
+      // write callback runs before 'error', so keep listening until 'close'.
+      writing++
+      try {
+        output.write(JSON.stringify(obj) + '\n', (err) => {
+          writing--
+          if (err) shutdown(err)
+          else maybeCleanup()
+        })
+      } catch (err) {
+        writing--
+        shutdown(err)
+      }
     }
     rl.on('line', (line) => {
+      if (closed) return
       const trimmed = line.trim()
       if (!trimmed) return
       let parsed
@@ -556,9 +729,15 @@ export function createMcpServer({
         (parsed?.method === 'tools/call' && parsed?.params?.name === 'skydive_stop')
       // Bind queued calls to their original stop signal before they start.
       const signal = pending.signal
+      active++
       const run = async () => {
-        const reply = await handleMessage(parsed, immediate ? undefined : signal)
-        if (reply) emit(reply)
+        try {
+          const reply = await handleMessage(parsed, immediate ? stdioAbort.signal : signal)
+          if (reply) emit(reply)
+        } finally {
+          active--
+          maybeCleanup()
+        }
       }
       if (immediate) {
         const response = run().catch(() => {})

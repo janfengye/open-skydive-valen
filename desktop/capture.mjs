@@ -220,6 +220,46 @@ export async function revalidateAction({ planned, action, capture, review, signa
     (!verifyTarget || inspectTarget(current.evidence, latest.evidence, action))
 }
 
+// Cap physical capture edge so 5K/8K displays stay bounded in memory while
+// preserving full physical pixels for HiDPI displays up to 4K and crops up to 1440x960.
+const MAX_CAPTURE_EDGE = 3840
+
+function captureThumbnailSize(display) {
+  const base = display?.size ?? display?.bounds
+  const width = base?.width
+  const height = base?.height
+  if (!(Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0)) return display?.size
+  const scale = Number.isFinite(display.scaleFactor) && display.scaleFactor > 1 ? display.scaleFactor : 1
+  const physicalWidth = width * scale
+  const physicalHeight = height * scale
+  const fit = Math.min(1, MAX_CAPTURE_EDGE / physicalWidth, MAX_CAPTURE_EDGE / physicalHeight)
+  return {
+    width: Math.max(1, Math.round(physicalWidth * fit)),
+    height: Math.max(1, Math.round(physicalHeight * fit)),
+  }
+}
+
+function selectDisplaySource(sources, display, getDisplays) {
+  if (display.id == null) return null
+  const id = String(display.id)
+  const matches = sources.filter((s) => s?.display_id === id)
+  if (matches.length) return matches.length === 1 ? matches[0] : null
+
+  // Screen and capture sources can arrive in different orders. Only infer
+  // the primary by elimination when every other display is uniquely matched.
+  const unidentified = sources.filter((s) => s && (s.display_id === '' || s.display_id == null))
+  if (unidentified.length !== 1) return null
+
+  const displays = getDisplays()
+  if (sources.length !== displays.length || displays.some((d) => d?.id == null)) return null
+  const remaining = new Set(displays.map((d) => String(d.id)))
+  if (remaining.size !== displays.length || !remaining.delete(id)) return null
+  for (const source of sources) {
+    if (source !== unidentified[0] && !remaining.delete(source?.display_id)) return null
+  }
+  return remaining.size === 0 ? unidentified[0] : null
+}
+
 // One-shot capture keeps the pointer out of the OCR input on X11. Only the
 // primary display can be selected, even if an OS changes the source order.
 export async function snapshot(platform, control, panel, region, signal, compact = false) {
@@ -228,14 +268,12 @@ export async function snapshot(platform, control, panel, region, signal, compact
   const startBounds = panel.getBounds()
   const sources = await desktopCapturer.getSources({
     types: ['screen'],
-    thumbnailSize: display.size,
+    thumbnailSize: captureThumbnailSize(display),
     fetchWindowIcons: false,
   })
   signal.throwIfAborted()
   control.assertDisplay()
-  const source =
-    sources.find((s) => s.display_id === String(display.id)) ??
-    (sources.length === 1 && screen.getAllDisplays().length === 1 ? sources[0] : null)
+  const source = selectDisplaySource(sources, display, () => screen.getAllDisplays())
   if (!source?.thumbnail || source.thumbnail.isEmpty()) throw Error('无法获取主屏画面，请检查录屏权限')
   const frame = source.thumbnail
   const size = frame.getSize()

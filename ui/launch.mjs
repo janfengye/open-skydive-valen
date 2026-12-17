@@ -1,9 +1,14 @@
-import { en, t, connectionMessage } from './language.mjs'
+import { en, t, connectionMessage, probeMessage } from './language.mjs'
 
 const $ = (id) => document.getElementById(id)
+const providerButtons = { launchDeepSeek: 'deepseek', launchOpenAI: 'openai', launchCustom: 'proxy' }
 
 export function preferredBrain() {
   return localStorage.getItem('brain') === 'dual' ? 'dual' : 'single'
+}
+
+export function preferredTaskReview() {
+  return localStorage.getItem('groupKeyboardApproval') === 'on'
 }
 
 export function dualDisclosure(fast) {
@@ -28,6 +33,7 @@ export function createLaunch({ call, connected, settings, practice }) {
     $('brainSingle').setAttribute('aria-pressed', String(!dual))
     $('brainDual').setAttribute('aria-pressed', String(dual))
     $('brainHint').textContent = dual ? dualDisclosure(caps?.fastDecider) : t('一个视觉模型直接定位目标，响应更快。')
+    update()
   }
   $('brainSingle').onclick = () => setBrain('single')
   $('brainDual').onclick = () => setBrain('dual')
@@ -52,18 +58,26 @@ export function createLaunch({ call, connected, settings, practice }) {
         ? slot === 'deepseek'
           ? t('DeepSeek 视觉')
           : model.model
-        : t('请在更多设置中选择视觉模型')
+        : t('请选择视觉模型')
     const endpoint = ['primary', 'alternate'].includes(slot) ? caps.endpoint : model?.endpoint
     const recipient = slot && slot !== 'deepseek' ? endpoint : 'DeepSeek'
     $('launchDisclosure').hidden = !ready && !needsKey
     $('launchDisclosure').textContent = en
-      ? `Audio stays local. ${recipient} receives partial transcripts, commands, recent actions and main screen images. API fees may apply. Steps can run as you speak. Approve clicks. Press Esc twice to exit.`
-      : `语音在本机识别。${recipient} 接收转写片段、指令、近期操作和主屏截图，可能计费。边说边执行，点击需确认。双按 Esc 退出。`
+      ? `Audio stays local. ${recipient} receives partial transcripts, commands, recent actions and main screen images. API fees may apply. Steps can run as you speak. Press Esc twice to exit.`
+      : `语音在本机识别。${recipient} 接收转写片段、指令、近期操作和主屏截图，可能计费。边说边执行。双按 Esc 退出。`
+    const reviewNote = brain === 'single' && preferredTaskReview()
+      ? '单脑文字任务可合并确认连续键盘输入。点击仍需逐次确认。'
+      : '核对后确认点击。'
+    $('launchDisclosure').textContent += ' ' + t(reviewNote)
     if (endpoint?.startsWith('http:')) $('launchDisclosure').textContent += t('当前连接使用明文 HTTP。')
     $('launchPrelocateRow').hidden = !needsKey && !(ready && slot === 'deepseek')
-    $('launchStart').disabled = busy || (!ready && !(needsKey && $('launchKey').value.trim()))
+    const hasKey = !!$('launchKey').value.trim()
+    $('launchStart').disabled = busy || (!ready && !(needsKey && hasKey))
+    $('launchTest').disabled = busy || !hasKey
     for (const id of [
       'launchKey',
+      ...Object.keys(providerButtons),
+      'launchDeepSeekKeys',
       'launchPersist',
       'launchUnlock',
       'brainSingle',
@@ -87,6 +101,11 @@ export function createLaunch({ call, connected, settings, practice }) {
     $('launchVoiceState').dataset.ready = String(!!caps.voice)
   }
 
+  function resetTest() {
+    $('launchTestResult').hidden = true
+    $('launchTestResult').textContent = ''
+  }
+
   function show(visible) {
     document.body.classList.toggle('starting', visible)
     $('launchSettings').hidden = $('launch').hidden = !visible
@@ -94,10 +113,8 @@ export function createLaunch({ call, connected, settings, practice }) {
     $('launchKey').value = ''
     $('launchPersist').checked = $('launchPrelocate').checked = false
     $('launchError').hidden = true
-    if (visible) {
-      setBrain(preferredBrain())
-      update()
-    }
+    resetTest()
+    if (visible) setBrain(preferredBrain())
   }
 
   async function begin(unlock) {
@@ -134,6 +151,7 @@ export function createLaunch({ call, connected, settings, practice }) {
         prelocate: modelSlot === 'deepseek' && prelocate,
         quick: true,
         fastClicks: false,
+        taskReview: brain === 'single' && preferredTaskReview(),
         countdown: false,
       })
     } catch (e) {
@@ -146,7 +164,38 @@ export function createLaunch({ call, connected, settings, practice }) {
   }
   $('launchKey').oninput = () => {
     $('launchError').hidden = true
-    $('launchStart').disabled = busy || !$('launchKey').value.trim()
+    resetTest()
+    update()
+  }
+  $('launchDeepSeekKeys').onclick = async () => {
+    try {
+      await call('openApiKeys', 'deepseek')
+    } catch (e) {
+      $('launchError').textContent = connectionMessage(e.message)
+      $('launchError').hidden = false
+    }
+  }
+  $('launchTest').onclick = async () => {
+    const token = $('launchKey').value.trim()
+    if (busy || !token) return
+    busy = true
+    $('launchError').hidden = true
+    const result = $('launchTestResult')
+    result.dataset.error = 'no'
+    result.textContent = t('正在测试连接…')
+    result.hidden = false
+    update()
+    try {
+      const code = await call('testConnection', { provider: 'deepseek', token })
+      result.dataset.error = code === 'vision' ? 'no' : 'yes'
+      result.textContent = code === 'vision' ? t('图片测试通过。可以开启桌面控制。') : probeMessage(code, 'deepseek')
+    } catch (e) {
+      result.dataset.error = 'yes'
+      result.textContent = connectionMessage(e.message)
+    } finally {
+      busy = false
+      update()
+    }
   }
   $('launchUnlock').onclick = () => begin(true)
   $('launchStart').onclick = () => begin(false)
@@ -154,12 +203,17 @@ export function createLaunch({ call, connected, settings, practice }) {
     show(false)
     practice()
   }
-  $('launchSettings').onclick = () => {
+  function openSettings(slot, provider) {
     $('launchKey').value = ''
     $('launchPrelocate').checked = false
+    resetTest()
     update()
-    settings($('launchReady').hidden ? null : caps.defaultVisionSlot, brain)
+    settings(slot, brain, provider)
   }
+  for (const [id, provider] of Object.entries(providerButtons)) {
+    $(id).onclick = () => openSettings(null, provider)
+  }
+  $('launchSettings').onclick = () => openSettings($('launchReady').hidden ? null : caps.defaultVisionSlot)
   return {
     show,
     refresh(next, voiceState) {

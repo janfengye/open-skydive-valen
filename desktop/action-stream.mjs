@@ -1,4 +1,4 @@
-import { modelAction, visibleOnly } from '../src/actions.mjs'
+import { axTarget, modelAction, visibleOnly } from '../src/actions.mjs'
 
 function invalid() {
   throw Error('模型流式响应无效')
@@ -6,7 +6,7 @@ function invalid() {
 
 // Scan the canonical {"actions":[...]} envelope once. Only a closed object
 // is a preview candidate. parseResult still validates the entire final plan.
-function candidates(signal, notify, controls) {
+function candidates(signal, notify, controls, ax) {
   let text = '',
     start = 0,
     end = 0,
@@ -41,12 +41,13 @@ function candidates(signal, notify, controls) {
         depth--
         if (depth !== 1) continue
         end = i + 1
-        const candidate = modelAction(JSON.parse(text.slice(start, end)), controls)
+        const candidate = modelAction(JSON.parse(text.slice(start, end)), controls, ax)
         if (!visibleOnly.has(candidate.name)) {
           // Without transport sequence numbers a repeated input is ambiguous.
           // Never merge arbitrary equal text deltas (e.g. digits in a label).
           const { review, expectedEffect, ...input } = candidate
-          const key = JSON.stringify(input)
+          const axRef = candidate[axTarget]
+          const key = JSON.stringify(axRef ? { ...input, axId: axRef.id } : input)
           if (inputs.has(key)) invalid()
           inputs.add(key)
         }
@@ -179,8 +180,8 @@ function anthropic(plan) {
   }
 }
 
-function completion(signal, notify, { protocol, resolveTag, controls }) {
-  const plan = resolveTag ? singleTag(signal, notify, resolveTag) : candidates(signal, notify, controls)
+function completion(signal, notify, { protocol, resolveTag, controls, ax }) {
+  const plan = resolveTag ? singleTag(signal, notify, resolveTag) : candidates(signal, notify, controls, ax)
   const handle =
     protocol === 'responses' ? responses(plan) : protocol === 'anthropic' ? anthropic(plan) : null
   const delivered = new Map()
@@ -316,6 +317,9 @@ export async function discardErrorBody(response) {
 // All native vision providers share one opt-in, cancellation and retry policy.
 // A speculative lookup or independent reviewer never owns a session channel.
 export async function requestPlan(task, signal, send, { protocol, resolveTag, prepare, buffered } = {}) {
+  // A short ID is meaningful only in the observation that started this request.
+  // Keep it across streaming, transport fallback and final JSON parsing.
+  const { axContext } = task
   const streaming =
     task.config.speed === 'fast' &&
     typeof task.onStreamAction === 'function' &&
@@ -346,11 +350,11 @@ export async function requestPlan(task, signal, send, { protocol, resolveTag, pr
         return { res }
       }
       const data = stream
-        ? await readCompletion(res, signal, notify, { protocol, resolveTag, controls: task.controls })
+        ? await readCompletion(res, signal, notify, { protocol, resolveTag, controls: task.controls, ax: axContext })
         : await res.json()
       signal.throwIfAborted()
       finish(data?.usage)
-      return { res, data }
+      return { res, data, axContext }
     } catch (error) {
       finish()
       throw error

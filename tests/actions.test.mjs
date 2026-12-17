@@ -1,6 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { action, describe, needsReview, parseResult, toPoint } from '../src/actions.mjs'
+import {
+  action,
+  axTarget,
+  canShareTaskApproval,
+  createAxContext,
+  describe,
+  isAxClick,
+  modelAction,
+  needsReview,
+  parseResult,
+  resolveAxBinding,
+  sameAction,
+  toPoint,
+} from '../src/actions.mjs'
 
 test('draw action validates point tuple structure before indexing', () => {
   assert.deepEqual(
@@ -75,4 +88,162 @@ test('scroll, mark, needsReview, describe and toPoint handle boundary values', (
     x: 600,
     y: 450,
   })
+})
+
+function makeObservation(overrides = {}) {
+  return {
+    observationId: 'obs-1',
+    windowId: 'pid:10:win:1',
+    scope: { area: { x: 100, y: 50, width: 1000, height: 500 } },
+    candidates: [
+      { id: 'c1', role: 'button', name: 'Save', context: 'Profile', x: 200, y: 300, width: 60, height: 30 },
+      { id: 'c2', role: 'button', name: 'Save', context: 'Billing', x: 200, y: 600, width: 60, height: 30 },
+    ],
+    bindings: {
+      c1: { id: 'c1', windowId: 'pid:10:win:1', role: 'button', name: 'Save', context: 'Profile', rawRect: { x: 270, y: 185, width: 60, height: 30 } },
+      c2: { id: 'c2', windowId: 'pid:10:win:1', role: 'button', name: 'Save', context: 'Billing', rawRect: { x: 270, y: 335, width: 60, height: 30 } },
+    },
+    protectedRects: [],
+    ...overrides,
+  }
+}
+
+test('AX context resolves same-name candidates by ID, supports single control, and keeps bindings non-enumerable', () => {
+  const ctx = createAxContext(makeObservation())
+  const [a1] = parseResult(JSON.stringify({ actions: [{ name: 'click', target: 'c1' }] }), null, ctx)
+  const [a2] = parseResult(JSON.stringify({ actions: [{ name: 'click', target: 'c2' }] }), null, ctx)
+
+  assert.equal(a1.x, 200)
+  assert.equal(a1.y, 300)
+  assert.equal(a2.x, 200)
+  assert.equal(a2.y, 600)
+  assert.equal(isAxClick(a1), true)
+  assert.equal(resolveAxBinding(a1, ctx)?.id, 'c1')
+  assert.equal(resolveAxBinding(a2, ctx)?.id, 'c2')
+
+  // Non-enumerable symbol: spread / JSON / keys never copy or leak AX metadata.
+  assert.equal(Object.prototype.propertyIsEnumerable.call(a1, axTarget), false)
+  assert.equal(({ ...a1 })[axTarget], undefined)
+  assert.doesNotMatch(JSON.stringify(a1), /Save|Profile|obs-1|pid:10/)
+
+  // Action reconstruction via action() preserves trusted AX refs.
+  const rebuilt = action(a1)
+  assert.equal(sameAction(a1, rebuilt), true)
+  assert.equal(resolveAxBinding(rebuilt, ctx)?.id, 'c1')
+
+  // Forced review and no shared task approval even when fastClicks is enabled.
+  assert.equal(needsReview(a1, { desktop: true, fastClicks: true }), true)
+  assert.equal(canShareTaskApproval(a1), false)
+
+  // Single-control observation works.
+  const singleCtx = createAxContext(
+    makeObservation({
+      candidates: [{ id: 'c1', role: 'button', name: 'Only', x: 150, y: 250, width: 2, height: 2 }],
+      bindings: {
+        c1: { id: 'c1', windowId: 'pid:10:win:1', role: 'button', name: 'Only', rawRect: { x: 249, y: 174, width: 2, height: 2 } },
+      },
+    }),
+  )
+  const [onlyClick] = parseResult(JSON.stringify({ actions: [{ name: 'click', target: 'c1' }] }), null, singleCtx)
+  assert.equal(resolveAxBinding(onlyClick, singleCtx)?.id, 'c1')
+  // mark clamps tiny display bounds without mutating local binding.rawRect.
+  const [onlyMark] = parseResult(JSON.stringify({ actions: [{ name: 'mark', target: 'c1' }] }), null, singleCtx)
+  assert.equal(isAxClick(onlyMark), false)
+  assert.equal(onlyMark.width, 4)
+  assert.equal(onlyMark.height, 4)
+  assert.deepEqual(singleCtx.bindingFor('c1').rawRect, { x: 249, y: 174, width: 2, height: 2 })
+})
+
+test('AX marks use the observed box even when the model supplies a different size', () => {
+  const ctx = createAxContext(makeObservation())
+  const mark = modelAction({ name: 'mark', target: 'c1', width: 1000, height: 1000 }, null, ctx)
+  assert.deepEqual([mark.x, mark.y, mark.width, mark.height], [200, 300, 60, 30])
+})
+
+test('AX resolution rejects duplicate IDs, undisplayed/disabled/forged targets, conflicting coords and unsupported gestures', () => {
+  // Duplicate candidate IDs (Freefall duplicate-ID pattern) -> neither is trusted.
+  const dupCtx = createAxContext(
+    makeObservation({
+      candidates: [
+        { id: 'c1', role: 'button', name: 'Save', x: 200, y: 300, width: 60, height: 30 },
+        { id: 'c1', role: 'button', name: 'Delete', x: 400, y: 300, width: 60, height: 30 },
+      ],
+    }),
+  )
+  assert.throws(() => modelAction({ name: 'click', target: 'c1' }, null, dupCtx), /未知或已失效/)
+
+  // Undisplayed/capped ID (present in bindings only), prototype keys, disabled candidate, missing/mismatched binding.
+  const ctx = createAxContext(
+    makeObservation({
+      candidates: [
+        { id: 'c1', role: 'button', name: 'Save', x: 200, y: 300, width: 60, height: 30 },
+        { id: 'c3', role: 'button', name: 'Disabled', x: 300, y: 300, width: 60, height: 30, disabled: true },
+        { id: 'c4', role: 'button', name: 'NoBind', x: 400, y: 300, width: 60, height: 30 },
+        { id: 'c5', role: 'button', name: 'WrongWin', x: 500, y: 300, width: 60, height: 30 },
+      ],
+      bindings: {
+        c1: { id: 'c1', windowId: 'pid:10:win:1', rawRect: { x: 270, y: 185, width: 60, height: 30 } },
+        c2: { id: 'c2', windowId: 'pid:10:win:1', rawRect: { x: 270, y: 335, width: 60, height: 30 } },
+        c3: { id: 'c3', windowId: 'pid:10:win:1', rawRect: { x: 370, y: 185, width: 60, height: 30 } },
+        c5: { id: 'c5', windowId: 'pid:10:win:999', rawRect: { x: 570, y: 185, width: 60, height: 30 } },
+      },
+    }),
+  )
+  for (const target of ['c2', 'c3', 'c4', 'c5', 'constructor', 'toString', 'unknown']) {
+    assert.throws(() => modelAction({ name: 'click', target }, null, ctx), /未知或已失效/)
+  }
+
+  // Conflicting coordinates, observationId mismatch, unsupported gestures with target.
+  assert.throws(() => modelAction({ name: 'click', target: 'c1', x: 999, y: 999 }, null, ctx), /冲突/)
+  assert.throws(() => modelAction({ name: 'click', target: 'c1', observationId: 'obs-other' }, null, ctx), /观测标识不匹配/)
+  for (const bad of [
+    { name: 'doubleClick', target: 'c1' },
+    { name: 'rightClick', target: 'c1' },
+    { name: 'drag', target: 'c1', x2: 500, y2: 500 },
+  ]) {
+    assert.throws(() => modelAction(bad, null, ctx), /不支持无障碍目标标识/)
+  }
+
+  // Raw action() never silently strips target or accepts a forged axTarget symbol or forged axContext.
+  assert.throws(() => action({ name: 'click', target: 'c1', x: 200, y: 300 }), /未解析的目标标识/)
+  assert.throws(() => action({ name: 'click', x: 200, y: 300, [axTarget]: { observationId: 'obs-1', id: 'c1' } }), /绑定无效/)
+  assert.throws(
+    () =>
+      modelAction({ name: 'click', target: 'c1' }, null, {
+        observationId: 'obs-forged',
+        lookup: () => ({ candidate: { x: 200, y: 300 }, token: { observationId: 'obs-forged', id: 'c1' } }),
+      }),
+    /无效的无障碍观测上下文/,
+  )
+
+  // Self-reported JSON fields never create AX binding authority.
+  const plain = modelAction({ name: 'click', x: 200, y: 300, windowId: 'pid:10:win:1', approved: true }, null, ctx)
+  assert.equal(isAxClick(plain), false)
+  assert.equal(plain[axTarget], undefined)
+
+  // sameAction distinguishes same-coords different ID, different frame, and degraded coordinates.
+  const ctxSameCoords = createAxContext(
+    makeObservation({
+      observationId: 'obs-2',
+      candidates: [
+        { id: 'c1', role: 'button', name: 'Save', x: 200, y: 300, width: 60, height: 30 },
+        { id: 'c2', role: 'button', name: 'Other', x: 200, y: 300, width: 60, height: 30 },
+      ],
+      bindings: {
+        c1: { id: 'c1', windowId: 'pid:10:win:1', rawRect: { x: 270, y: 185, width: 60, height: 30 } },
+        c2: { id: 'c2', windowId: 'pid:10:win:1', rawRect: { x: 270, y: 185, width: 60, height: 30 } },
+      },
+    }),
+  )
+  const c1Frame1 = modelAction({ name: 'click', target: 'c1' }, null, ctx)
+  const c1Frame2 = modelAction({ name: 'click', target: 'c1' }, null, ctxSameCoords)
+  const c2Frame2 = modelAction({ name: 'click', target: 'c2' }, null, ctxSameCoords)
+  assert.equal(sameAction(c1Frame2, c2Frame2), false)
+  assert.equal(sameAction(c1Frame1, c1Frame2), false)
+  assert.equal(sameAction(c1Frame1, action({ name: 'click', x: 200, y: 300 })), false)
+
+  // Canvas controls & plain coordinates regression without AX context.
+  const canvasClick = modelAction({ name: 'click', target: 'title', x: 1, y: 2 }, { title: { x: 420, y: 180 } })
+  assert.deepEqual(canvasClick, { name: 'click', x: 420, y: 180 })
+  assert.equal(isAxClick(canvasClick), false)
 })

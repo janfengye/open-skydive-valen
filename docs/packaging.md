@@ -1,29 +1,35 @@
 # Desktop packages
 
-## Install Open Skydive 0.4.0
+## Install Open Skydive 0.6.0
 
-Choose a file and its matching checksum under **Assets** on [GitHub Releases](https://github.com/Valen-Team/open-skydive/releases). Check that the release is **v0.4.0**, especially for the portable Linux archive, which has no version in its name. The desktop packages include Electron, the native input driver and the speech recognition runtime. The practice canvas works offline with typed instructions. You can try it without an account, microphone, speech model or separate Node.js installation.
+Download the installer and its matching checksum from [the 0.6.0 release](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.0). The desktop packages bundle Electron, the native input driver and the speech recognition runtime. Launch the app and choose **Open practice canvas** for typed offline exercises. You can start without an API key, microphone, speech model or separate Node.js installation.
 
 | System | Download | Install and launch |
 | --- | --- | --- |
-| Apple silicon Mac | `Open-Skydive-0.4.0-mac-arm64.dmg` or `Open-Skydive-0.4.0-mac-arm64.pkg` | Drag **Open Skydive** from the mounted disk image into **Applications**, or run the package installer. Use one method. |
-| Windows x64 | `Open-Skydive-0.4.0-windows-x64.exe` | Run under your own account. Launch from **Start → Open Skydive**. The installer writes to `%LOCALAPPDATA%\Programs\Open Skydive`. Use **Installed apps** or the Start menu shortcut to uninstall. |
-| Debian or Ubuntu x64 | `open-skydive_0.4.0_amd64.deb` | Open with your package manager. Launch from the applications menu or run `open-skydive`. |
-| Linux x64, portable | `open-skydive-linux-x64.tar.gz` | [Extract and launch](#portable-linux) as your regular desktop user. |
+| Apple silicon Mac | `Open-Skydive-0.6.0-mac-arm64.dmg` or `Open-Skydive-0.6.0-mac-arm64.pkg` | Use the DMG for the [first launch steps](#macos-first-launch). The unsigned PKG is an alternative for managed or test installations. |
+| Windows x64 | `Open-Skydive-0.6.0-windows-x64.exe` | Run under your own account. Launch from **Start → Open Skydive**. The installer writes to `%LOCALAPPDATA%\Programs\Open Skydive`. Uninstall through **Installed apps** or the Start menu shortcut. Windows SmartScreen may flag the unsigned installer. |
+| Debian or Ubuntu x64 | `open-skydive_0.6.0_amd64.deb` | Open with your package manager, or run `sudo apt install ./open-skydive_0.6.0_amd64.deb` from the download directory. Launch from the applications menu or run `open-skydive`. |
+| Linux x64, portable | `open-skydive-linux-x64.tar.gz` | [Extract and launch](#portable-linux) as your regular desktop user. Use the archive and checksum from the same release. |
 
-**Before opening a download**, get the matching `.sha256` file from the same release. Run the appropriate check in the download directory. Stop if the digest differs. A match detects corruption and mismatched files. It cannot establish the publisher's identity.
+**Verify the download** in the download directory. Stop if the digest differs. A checksum detects a corrupted or mismatched file.
 
-- On macOS, run `shasum -a 256 -c Open-Skydive-0.4.0-mac-arm64.pkg.sha256`. For the disk image, substitute `.dmg.sha256` for `.pkg.sha256`.
-- In Windows PowerShell, compare the hash from `Get-FileHash .\Open-Skydive-0.4.0-windows-x64.exe -Algorithm SHA256` with the first field from `Get-Content .\Open-Skydive-0.4.0-windows-x64.exe.sha256`.
-- On Linux, run `sha256sum -c open-skydive_0.4.0_amd64.deb.sha256` or use the portable command below.
+- On macOS, run `shasum -a 256 -c Open-Skydive-0.6.0-mac-arm64.dmg.sha256`. For the package installer, use its `.pkg.sha256` file.
+- In Windows PowerShell, compare the hash from `Get-FileHash .\Open-Skydive-0.6.0-windows-x64.exe -Algorithm SHA256` with the first field from `Get-Content .\Open-Skydive-0.6.0-windows-x64.exe.sha256`.
+- On Linux, run `sha256sum -c open-skydive_0.6.0_amd64.deb.sha256` or use the portable command below.
 
-The Mac app has an ad hoc signature. It has no Developer ID signature or notarization. The installers and Linux archive are unsigned. Keep OS security protections enabled if a download is blocked. The standalone `open-skydive.html` offers a local practice canvas in a browser.
+<a id="macos-first-launch"></a>
+
+### macOS first launch · macOS 首次打开
+
+The Mac app has an ad hoc signature and has not been notarized by Apple. Open the DMG, drag **Open Skydive** into **Applications**, then try opening it from **Applications**. If Gatekeeper blocks it and you have verified the download from this project's release, go to **System Settings → Privacy & Security → Open Anyway** and confirm. This applies to Open Skydive. On Macs without that option, use the [browser practice canvas](https://valen-team.github.io/open-skydive/demo/) or ask your administrator. [Apple's instructions](https://support.apple.com/en-us/102445)
+
+Mac 应用只有临时签名，未经 Apple 公证。打开 DMG，把 **Open Skydive** 拖入「应用程序」，再从「应用程序」打开。若系统拦截，确认文件来自本项目 Release 且校验和一致后，前往 **系统设置 → 隐私与安全性 → 仍要打开**，确认对这个应用放行。若系统未提供该选项，可以使用[在线练习画布](https://valen-team.github.io/open-skydive/demo/)，或联系管理员。[Apple 操作说明](https://support.apple.com/zh-cn/102445)
 
 After launch, follow [your first session](getting-started.md) or the [Chinese guide](getting-started.zh-CN.md) for offline speech, model connections and your first desktop action.
 
-### What we checked for 0.4.0
+### Installer checks
 
-We verified the Mac disk image and ran the app extracted from the PKG using a test profile. Both Linux packages ran on an isolated X11 display. Those tests covered the setup flow, practice canvas, annotations and Moon Beat. We checked the Windows archive and x64 binaries without running the installer on Windows. These checks did not install anything system-wide or verify native control on a Mac or Windows desktop.
+The [installer workflow](../.github/workflows/installers.yml) checks package hashes, launches the app from the Mac DMG and installed PKG, installs and uninstalls the Windows EXE, and checks the Debian package on Ubuntu with Chromium sandboxing enabled. It also exercises the portable Linux app in an isolated X11 session. The workflow uses the practice canvas to verify first launch and command handling. Native desktop control and normal macOS Gatekeeper approval are outside these checks.
 
 ## Portable Linux
 
@@ -36,19 +42,25 @@ cd open-skydive-linux-x64
 ./open-skydive
 ```
 
-Keep the extracted files together. If your distribution blocks sandbox creation, check its user namespace and sandbox policy. The portable archive does not install libraries or alter system permissions.
+Keep the extracted files together. If your distribution blocks the user-namespace sandbox, install the DEB on Debian or Ubuntu. The DEB sets up Chromium’s sandbox helper for those systems. The portable archive leaves system permissions to your distribution.
 
 ## Desktop features
 
 - **Linux input** requires X11, libX11 and libXtst. Use the canvas on Wayland. Linux input has been exercised on an isolated X11 display.
 - **Mac input** requires Accessibility permission. Screen capture needs Screen Recording access. Only grant microphone access if using speech.
-- **Windows input** has automated tests with simulated events. Live Windows installation and input are unverified. Treat Mac and Windows control as experimental. Start in **Guide only** with a test document.
+- **Windows input** has automated tests with simulated events. Treat live desktop control on Mac and Windows as experimental. Start in **Guide only** with a test document.
 - **Optional local OCR** requires Tesseract on the application's PATH and the corresponding language data. For English and Simplified Chinese, install both language packs and set `SKYDIVE_OCR_LANG=eng+chi_sim` before launch.
-- **Remote models** are optional. The current source opens with a DeepSeek Vision key field and a choice of Single or Dual. For other providers, use **More settings → Model connection**. From the practice canvas, choose **Settings → Model connection**. When available, system encryption can remember the key. For launch-time variables see [the configuration example](../.env.example). Remove any saved connection in the app before uninstalling if you want to clear it. The Windows uninstaller leaves user data and downloaded speech files in place.
+- **Remote models** are optional. At launch, choose **DeepSeek**, **OpenAI** or **Custom endpoint**. Test the connection before sharing your screen. A custom endpoint can use Responses or Chat Completions. For other providers, use **More settings → Model connection**. From the practice canvas, choose **Settings → Model connection**. When available, system encryption can remember the key. For launch-time variables see [the configuration example](../.env.example). Remove any saved connection in the app before uninstalling if you want to clear it. The Windows uninstaller leaves user data and downloaded speech files in place.
 
 ## Optional speech pack
 
-Leave desktop control, then choose **Settings → Download speech pack**. The installer uses the bundled Electron runtime, `curl` and `tar` with bzip2 support. It fetches the English and Mandarin model (about 134 MB) and verifies its pinned SHA-256 before extraction. On Linux, install `curl`, `tar` and `bzip2` if missing. On Windows, check that `curl.exe` and `tar.exe` are on PATH.
+Leave desktop control, then choose **Settings → Download speech pack**. The installer downloads the English and Mandarin model (about 134 MB) directly from GitHub by default. It checks the pinned SHA-256 before extracting the archive. Linux requires `tar` and `bzip2`. On Windows the installer prefers the system `tar.exe`.
+
+If GitHub is slow, set one of these environment variables before launching the app. Source builds also read them from the project’s `.env` file.
+
+- `SKYDIVE_GITHUB_MIRRORS=auto` probes GitHub and the [built-in third-party mirrors](../tools/voice-download.mjs) in parallel when you start the download. The mirrors receive your IP address and the public model URL. GitHub is preferred at 1 MiB/s or faster. Otherwise the installer tries the fastest responding mirror first. A failed download or checksum mismatch moves to the next available source.
+- `SKYDIVE_GITHUB_MIRRORS` also accepts a comma-separated list of trusted HTTPS prefixes instead of the built-in list.
+- `SKYDIVE_VOICE_URL` sets a single HTTPS archive URL and takes precedence over mirror selection.
 
 You can also use a launcher under the same account that runs Open Skydive. Restart the app after installing from a launcher.
 

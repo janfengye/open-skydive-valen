@@ -1,10 +1,10 @@
 # Use Open Skydive from other agents (MCP)
 
-The Open Skydive source tree includes a zero-dependency stdio [Model Context Protocol](https://modelcontextprotocol.io/) server (`desktop/mcp.mjs`) so coding agents such as **Claude Code**, **Codex** and **Cursor** can observe the screen, locate any UI element or icon via **Valen-Decision** (free API, no key required), ask structured screen questions, draw live annotations, and trigger desktop actions through Open Skydive's approval gate.
+The Open Skydive source tree includes a zero-dependency stdio [Model Context Protocol](https://modelcontextprotocol.io/) server (`desktop/mcp.mjs`) so coding agents such as **Claude Code**, **Codex**, **Cursor** and **OpenCode** can observe the screen, locate any UI element or icon via **Valen-Decision** (free API, no key required), ask structured screen questions, draw live annotations, and trigger desktop actions through Open Skydive's approval gate.
 
 ## Quick setup (standalone, zero API key)
 
-Use a checkout containing `desktop/mcp.mjs` and Node.js 22.12+. The v0.4.0 installers predate the bridge. On Linux, standalone capture uses X11 with ImageMagick's `import` or `scrot`. For OCR, install Tesseract and the language data you need.
+Use a checkout containing `desktop/mcp.mjs` and Node.js 22.12+. The 0.6.0 desktop app includes the optional bridge. Run the standalone MCP server from the source tree. On Linux, standalone capture uses X11 with ImageMagick's `import` or `scrot`. For OCR, install Tesseract and the language data you need.
 
 **Screen sharing.** Standalone capture can read the entire display. Observation returns the image to the connected MCP client. Locate and visual decision requests send the image and prompts to the configured Valen endpoint, which defaults to a hosted service. For a text-only decision, provide `text` and omit image inputs and screen capture. Set `include_screen: true` to attach the screen to a text prompt. Use a local endpoint for private material.
 
@@ -34,6 +34,37 @@ args = ["/path/to/open-skydive/desktop/mcp.mjs"]
   }
 }
 ```
+
+### OpenCode
+
+Check your version with `opencode --version` before choosing a setup method.
+
+- **OpenCode 2** saves the server in the current project by default. To enable Open Skydive across all projects, insert `--global` before `--`.
+- **OpenCode 1.19.6** writes to your user configuration. To limit access to one project, use the manual setup below.
+
+Run the command from the project where you want to use Open Skydive. In both examples, replace `/path/to/open-skydive` with the absolute path to your checkout.
+
+```sh
+opencode mcp add open-skydive -- node /path/to/open-skydive/desktop/mcp.mjs
+```
+
+For manual setup, merge this entry into the project's `opencode.json` or `opencode.jsonc`.
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "open-skydive": {
+        "type": "local",
+        "command": ["node", "/path/to/open-skydive/desktop/mcp.mjs"]
+      }
+    }
+  }
+}
+```
+
+After either setup method, run `opencode mcp list` from the same project. Look for `open-skydive` marked `connected`. If OpenCode 2 initially reports `No MCP servers configured`, wait a moment and run the command again.
 
 ## Tools
 

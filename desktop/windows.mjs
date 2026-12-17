@@ -1,6 +1,14 @@
 import { createRequire } from 'node:module'
 import { delay, keys } from '../src/actions.mjs'
 
+const GUI_THREAD_INFO_SIZE = 72 // Win64 GUITHREADINFO
+
+export function readGuiFocus(guiThread, gui = Buffer.alloc(GUI_THREAD_INFO_SIZE)) {
+  gui.fill(0)
+  gui.writeUInt32LE(GUI_THREAD_INFO_SIZE, 0)
+  return guiThread(0, gui) ? gui.readBigUInt64LE(16) : null
+}
+
 // Bind only when opening desktop control on Windows. The practice canvas and
 // other operating systems never load user32 or look up any of these symbols.
 function user32() {
@@ -11,8 +19,7 @@ function user32() {
   const owner = lib.func('uint32_t GetWindowThreadProcessId(uintptr_t, _Out_ uint32_t *)')
   const lastInput = lib.func('int GetLastInputInfo(void *)')
   const guiThread = lib.func('int GetGUIThreadInfo(uint32_t, void *)')
-  const gui = Buffer.alloc(72) // Win64 GUITHREADINFO
-  gui.writeUInt32LE(gui.length)
+  const gui = Buffer.alloc(GUI_THREAD_INFO_SIZE)
   const info = Buffer.alloc(8)
   info.writeUInt32LE(info.length)
   return {
@@ -26,7 +33,7 @@ function user32() {
       return owner(hwnd, pid) ? pid[0] : 0
     },
     focus() {
-      return guiThread(0, gui) ? gui.readBigUInt64LE(16) : null
+      return readGuiFocus(guiThread, gui)
     },
     lastInput() {
       if (!lastInput(info)) throw Error('无法监测本机输入，已停止控制')
@@ -99,7 +106,9 @@ export function openWindows({ screen }, _display, api = user32()) {
   const foreground = () => (closed ? null : windowId(api.current()))
   const guardFocus = (target, child) => {
     available()
-    if (!target || !child || foreground() !== target || api.focus() !== child)
+    // GetGUIThreadInfo returns hwndFocus === 0n on success for UWP/WinUI/Terminal
+    // and top-level windows without a child focus handle; null means the call failed.
+    if (!target || child == null || foreground() !== target || api.focus() !== child)
       throw Error('无法确认目标窗口，已取消输入')
   }
 

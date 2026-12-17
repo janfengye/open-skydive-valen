@@ -2,7 +2,7 @@
 // on Windows. No test reads the real keyboard, moves a cursor or opens a window.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { openWindows } from '../desktop/windows.mjs'
+import { openWindows, readGuiFocus } from '../desktop/windows.mjs'
 import { keys } from '../src/actions.mjs'
 
 function fixture() {
@@ -207,4 +207,104 @@ test('Windows checks external approval callback before each text batch even when
   assert.equal(checks, 2)
   assert.equal(env.batches.length, 1)
   assert.equal(env.batches[0].length, 24)
+})
+
+test('Windows allows zero hwndFocus for key and type while still aborting focus changes', async () => {
+  const { env, driver } = fixture()
+  env.focused = 0n
+  let checks = 0
+  driver.key('enter')
+  assert.deepEqual(env.batches[0], [
+    [13, 0, 0],
+    [13, 0, 2],
+  ])
+  await driver.type('123456789012ok', new AbortController().signal, () => {
+    checks++
+  })
+  assert.equal(checks, 2)
+  assert.equal(env.batches.length, 3)
+
+  for (const next of [101n, null]) {
+    const { env: e, driver: d } = fixture()
+    e.focused = 0n
+    const pending = d.type('x'.repeat(40), new AbortController().signal)
+    e.focused = next
+    await assert.rejects(pending, /无法确认目标窗口，已取消输入/)
+    assert.equal(e.batches.length, 1)
+  }
+
+  const { env: e2, driver: d2 } = fixture()
+  e2.focused = 0n
+  const pendingFg = d2.type('x'.repeat(40), new AbortController().signal)
+  e2.active++
+  await assert.rejects(pendingFg, /无法确认目标窗口，已取消输入/)
+  assert.equal(e2.batches.length, 1)
+
+  const { env: e3, driver: d3 } = fixture()
+  const pendingLost = d3.type('x'.repeat(40), new AbortController().signal)
+  e3.focused = 0n
+  await assert.rejects(pendingLost, /无法确认目标窗口，已取消输入/)
+  assert.equal(e3.batches.length, 1)
+})
+
+for (const [change, expected] of [
+  ['voice takeover', /voice takeover/],
+  ['owner PID change', /无法确认目标窗口，已取消输入/],
+  ['abort', { name: 'AbortError' }],
+]) {
+  test(`Windows stops after the first batch on ${change} with zero hwndFocus`, async () => {
+    const { driver, env } = fixture()
+    env.focused = 0n
+    const controller = new AbortController()
+    let revoked = false
+    const pending = driver.type('123456789012' + 'x'.repeat(40), controller.signal, () => {
+      if (revoked) throw Error('voice takeover')
+    })
+    assert.equal(env.batches.length, 1)
+    assert.equal(env.batches[0].length, 24)
+    if (change === 'voice takeover') revoked = true
+    else if (change === 'owner PID change') env.pid++
+    else controller.abort()
+    await assert.rejects(pending, expected)
+    assert.equal(env.batches.length, 1)
+  })
+}
+
+test('Windows still rejects key and type when GetGUIThreadInfo fails (focus === null)', async () => {
+  const { env, driver } = fixture()
+  env.focused = null
+  assert.throws(() => driver.key('enter'), /无法确认目标窗口，已取消输入/)
+  await assert.rejects(driver.type('sample', new AbortController().signal), /无法确认目标窗口，已取消输入/)
+  assert.deepEqual(env.batches, [])
+})
+
+test('readGuiFocus resets the reused GUITHREADINFO buffer and cbSize before each call', () => {
+  const gui = Buffer.alloc(72, 0xff)
+  const seen = []
+  const first = readGuiFocus((threadId, buf) => {
+    seen.push({ threadId, cbSize: buf.readUInt32LE(0), zeroed: buf.subarray(4).every((b) => b === 0) })
+    buf.writeBigUInt64LE(42n, 8)
+    buf.writeBigUInt64LE(101n, 16)
+    buf[71] = 0xab
+    return 1
+  }, gui)
+  assert.equal(first, 101n)
+
+  const second = readGuiFocus((threadId, buf) => {
+    seen.push({ threadId, cbSize: buf.readUInt32LE(0), zeroed: buf.subarray(4).every((b) => b === 0) })
+    return 1
+  }, gui)
+  assert.equal(second, 0n)
+
+  gui.writeBigUInt64LE(999n, 16)
+  const failed = readGuiFocus((threadId, buf) => {
+    seen.push({ threadId, cbSize: buf.readUInt32LE(0), zeroed: buf.subarray(4).every((b) => b === 0) })
+    return 0
+  }, gui)
+  assert.equal(failed, null)
+  assert.deepEqual(seen, [
+    { threadId: 0, cbSize: 72, zeroed: true },
+    { threadId: 0, cbSize: 72, zeroed: true },
+    { threadId: 0, cbSize: 72, zeroed: true },
+  ])
 })

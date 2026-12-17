@@ -34,7 +34,7 @@ export async function planAnthropic(provider, task, image, signal, send = fetch)
   }
   const timeout = AbortSignal.timeout(45000)
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
-  let res, data
+  let res, data, axContext
   try {
     const request = (options) =>
       send(ANTHROPIC_URL, {
@@ -48,7 +48,7 @@ export async function planAnthropic(provider, task, image, signal, send = fetch)
         redirect: 'error',
         signal: combined,
       })
-    ;({ res, data } = await requestPlan(task, combined, request, { protocol: 'anthropic' }))
+    ;({ res, data, axContext } = await requestPlan(task, combined, request, { protocol: 'anthropic' }))
   } catch (e) {
     signal?.throwIfAborted()
     throw Error(e.name === 'TimeoutError' ? 'Anthropic 45 秒内没有响应' : 'Anthropic 连接失败或响应无效')
@@ -65,5 +65,5 @@ export async function planAnthropic(provider, task, image, signal, send = fetch)
         .join('')
     : ''
   if (!text.trim()) throw Error('Anthropic 没有完成响应，已停止')
-  return parseResult(text, task.controls)
+  return parseResult(text, task.controls, axContext)
 }

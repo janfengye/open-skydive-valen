@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Session } from '../src/session.mjs'
-import { action, parseResult, toPoint, needsReview, delay, ocrTarget } from '../src/actions.mjs'
+import { action, axTarget, createAxContext, delay, isAxClick, modelAction, needsReview, ocrTarget, parseResult, toPoint } from '../src/actions.mjs'
+import { StalePlan } from '../src/planning-turn.mjs'
 import { planLocal } from '../src/local.mjs'
 
 const click = { name: 'click', x: 30, y: 40 }
@@ -13,6 +14,49 @@ function harness(extra = {}, config = {}) {
   session.config = { ...session.config, ...config }
   return { session, actions, states }
 }
+
+test('an explicit Edge URL replaces the old approval and opens once without a model or pointer input', async () => {
+  const opened = []
+  const { session, actions, states } = harness(
+    { openAddress: async (address) => opened.push(address) },
+    { desktop: true, mode: 'vision', countdown: false },
+  )
+  const previous = session.submitActions([click])
+  assert.equal(session.state.phase, 'review')
+  const oldId = session.state.id
+  const oldStates = states.length
+  await session.submit('在edge浏览器打开www.baidu.com')
+  session.review(oldId, true)
+  await previous
+  assert.deepEqual(opened, [{ url: 'https://www.baidu.com/', edge: true }])
+  assert.deepEqual(actions, [])
+  assert.deepEqual(states.slice(oldStates).map(({ phase }) => phase), ['running', 'done'])
+  assert.equal(session.state.report.requests.length, 0)
+  assert.deepEqual(session.memory, [])
+})
+
+test('a withdrawn address never reaches the browser or the planner, including typed vision requests', async () => {
+  const calls = []
+  const { session } = harness(
+    {
+      openAddress: async () => calls.push('browser'),
+      plan: async () => {
+        calls.push('plan')
+        return [done]
+      },
+    },
+    { mode: 'vision', desktop: true, incremental: false },
+  )
+  for (const voice of [false, true]) {
+    for (const text of ['打开 https://example.com/a，先别打开', '在 Edge 打开www.example.com取消', 'open https://example.com then cancel']) {
+      await session.submit(text, { voice })
+      assert.equal(session.state.phase, 'idle')
+    }
+  }
+  assert.deepEqual(calls, [])
+  await session.submit('打开 https://example.com/a，如果登录了再打开')
+  assert.deepEqual(calls, ['plan'])
+})
 
 test('MCP commands stay local, require review and cannot resume after takeover', async () => {
   let plans = 0
@@ -434,6 +478,134 @@ test('an explicit model wait is not followed by another fixed observation delay'
 })
 
 const tick = () => new Promise((resolve) => setImmediate(resolve))
+const taskReviewConfig = {
+  desktop: true,
+  mode: 'vision',
+  continuous: true,
+  taskReview: true,
+  speed: 'fast',
+}
+
+test('only consecutive keyboard edits share approval, even if an unflagged click keeps focus', async () => {
+  const select = { name: 'key', key: 'primary+a' }
+  const type = { name: 'type', text: 'trail map' }
+  const tab = { name: 'key', key: 'tab' }
+  const other = { ...click, x: 210 }
+  const second = { name: 'type', text: 'evening' }
+  const enter = { name: 'key', key: 'enter' }
+  const flagged = { name: 'type', text: 'address', review: 'Check this target' }
+  const plans = [[click, select, type], [tab], [other, second], [flagged], [enter], [done]]
+  const rechecked = []
+  const { session, actions, states } = harness({
+    focusToken: () => 'browser',
+    async plan(task) {
+      await task.observeAfterInput(async () => String(task.rounds), String)
+      task.recordEvidence({ id: task.rounds })
+      return plans[task.rounds - 1]
+    },
+    recheck: async (frame, a) => rechecked.push([frame.id, a.x]),
+  }, { ...taskReviewConfig, continuous: false, countdown: true })
+  const reviewAfter = async (count) => {
+    for (let i = 0; i < 100 && states.filter((s) => s.phase === 'review').length < count; i++)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    assert.equal(session.state.phase, 'review', session.state.text)
+    assert.equal(states.filter((s) => s.phase === 'review').length, count)
+    assert.equal(session.state.countdownMs, 0)
+  }
+  const work = session.submit('Filter the trails, open the routes tab, then apply the selection')
+  try {
+    await reviewAfter(1)
+    assert.equal(session.state.taskReview, undefined)
+    assert.deepEqual(actions, [])
+    session.review(session.state.id, true)
+    await reviewAfter(2)
+    assert.equal(session.state.taskReview, true)
+    assert.deepEqual(actions, [click])
+    session.review(session.state.id, true)
+    await reviewAfter(3)
+    assert.equal(session.state.taskReview, undefined)
+    assert.deepEqual(actions, [click, select, type, tab])
+    session.review(session.state.id, true)
+    await reviewAfter(4)
+    assert.equal(session.state.taskReview, true)
+    assert.deepEqual(actions, [click, select, type, tab, other])
+    session.review(session.state.id, true)
+    await reviewAfter(5)
+    assert.equal(session.state.review, flagged.review)
+    assert.equal(session.state.taskReview, undefined)
+    session.review(session.state.id, true)
+    await reviewAfter(6)
+    assert.equal(session.state.taskReview, undefined)
+    assert.deepEqual(actions, [click, select, type, tab, other, second, flagged])
+    session.review(session.state.id, true)
+    await work
+    assert.deepEqual(actions, [click, select, type, tab, other, second, flagged, enter])
+    assert.deepEqual(rechecked, [[1, click.x], [3, other.x]])
+    assert.equal(session.state.phase, 'done')
+  } finally {
+    session.stop()
+    await work
+  }
+})
+
+test('a different focus owner or takeover requires fresh task approval', async () => {
+  let focus = 'first-window'
+  const tab = { name: 'key', key: 'tab' }
+  const typed = { name: 'type', text: 'sample' }
+  const { session, actions } = harness({
+    focusToken: () => focus,
+    async plan(task) {
+      await task.observeAfterInput(async () => String(task.rounds), String)
+      return task.history.length ? [typed] : [tab]
+    },
+    perform(a) {
+      actions.push(a)
+      focus = 'second-window'
+    },
+  }, taskReviewConfig)
+  const work = session.submit('Fill the next field')
+  await tick()
+  assert.equal(session.state.taskReview, true)
+  session.review(session.state.id, true)
+  await tick()
+  assert.equal(session.state.taskReview, true)
+  assert.deepEqual(actions, [tab])
+  const staleId = session.state.id
+  session.takeOver()
+  await work
+  const resumed = session.resume()
+  await tick()
+  session.review(staleId, true)
+  assert.equal(session.state.taskReview, true)
+  assert.notEqual(session.state.id, staleId)
+  assert.deepEqual(actions, [tab])
+  session.review(session.state.id, false)
+  await resumed
+  assert.equal(session.state.phase, 'idle')
+})
+
+test('missing focus, speech and disabled grouping retain individual keyboard prompts', async () => {
+  const select = { name: 'key', key: 'primary+a' }
+  const type = { name: 'type', text: 'sample' }
+  for (const [focus, voice, taskReview] of [[null, false, true], ['app', true, true], ['app', false, false]]) {
+    const { session, actions } = harness({
+      focusToken: () => focus,
+      plan: () => [select, type],
+    }, { ...taskReviewConfig, taskReview })
+    const work = session.submit('Fill the next field', { voice })
+    await tick()
+    assert.equal(session.state.phase, 'review')
+    assert.equal(session.state.taskReview, undefined)
+    session.review(session.state.id, true)
+    await tick()
+    assert.deepEqual(actions, [select])
+    assert.equal(session.state.phase, 'review')
+    assert.equal(session.state.taskReview, undefined)
+    session.review(session.state.id, false)
+    await work
+  }
+})
+
 test('continuous approval is bound to fresh evidence until dispatch, including asynchronous takeover', async () => {
   for (const outcome of ['move', 'takeover', 'deny', 'approve']) {
     const evidence = Object.freeze({ width: 64 })
@@ -456,11 +628,12 @@ test('continuous approval is bound to fresh evidence until dispatch, including a
           await gate.promise
         },
       },
-      { desktop: true, mode: 'vision', speed: 'fast', countdown: false, continuous: true },
+      { ...taskReviewConfig, countdown: false },
     )
     const work = session.submit('Click Sunset', { voice: true, flow: {} })
     await tick()
     assert.equal(session.state.phase, 'review')
+    assert.equal(session.state.taskReview, undefined)
     const id = session.state.id
     session.review(id, outcome !== 'deny')
     await tick()
@@ -910,5 +1083,308 @@ test('a missing visual reviewer fails closed before requesting approval or dispa
     assert.match(session.state.text, /视觉核验未完成/)
     assert(!states.some((state) => state.phase === 'review'))
     assert.deepEqual(actions, [])
+  }
+})
+
+function axObs(id = 'obs-1', overrides = {}) {
+  return {
+    observationId: id,
+    windowId: 'pid:42:win:1',
+    scope: { area: { x: 100, y: 50, width: 1000, height: 500 } },
+    candidates: [
+      {
+        id: 'c1',
+        role: 'button',
+        name: 'SENTINEL_NAME_777',
+        context: 'SENTINEL_CTX_888',
+        x: 200,
+        y: 300,
+        width: 80,
+        height: 30,
+      },
+    ],
+    bindings: {
+      c1: {
+        id: 'c1',
+        windowId: 'pid:42:win:1',
+        role: 'button',
+        name: 'SENTINEL_NAME_777',
+        context: 'SENTINEL_CTX_888',
+        nativeId: 'SENTINEL_BIND_999',
+        rawRect: { x: 260, y: 185, width: 80, height: 30 },
+      },
+    },
+    protectedRects: [],
+    ...overrides,
+  }
+}
+
+test('AX click forces manual approval across fastClicks/countdown/taskReview/approvedFocus/low-risk, rejects reuse, and leaks no sentinels', async () => {
+  const previews = []
+  const recorded = []
+  let recordedTask = null
+  const performed = []
+  const { session, states } = harness(
+    {
+      focusToken: () => 'winA',
+      plan(task) {
+        task.observe({ hash: 'h-' + task.rounds })
+        task.recordEvidence({ frame: task.rounds })
+        if (task.rounds === 1) {
+          // Establish approvedFocus = 'winA' via a non-AX text edit under taskReview.
+          return [{ name: 'type', text: 'abc' }]
+        }
+        if (task.rounds === 2) {
+          const ctx = task.recordObservation(axObs('obs-2'))
+          return [modelAction({ name: 'click', target: 'c1' }, null, ctx)]
+        }
+        return [done]
+      },
+      // Return a spread copy with low risk to prove axTarget survives risk assessment and still forces manual review.
+      assessAction: (a) => ({ ...a }),
+      revalidatePlan: () => true,
+      recheck() {},
+      hitTest() {
+        return { ok: true, matched: true }
+      },
+      preview(a) {
+        previews.push({ ...a })
+      },
+      recordAction(a, task) {
+        recorded.push(a)
+        recordedTask = task
+      },
+      perform(a) {
+        performed.push(a)
+      },
+    },
+    {
+      desktop: true,
+      mode: 'vision',
+      fastClicks: true,
+      countdown: true,
+      taskReview: true,
+      fastDecision: true,
+      quick: false,
+    },
+  )
+  const run = session.submit('Save profile')
+  // Round 1 plain click with taskReview: confirm once so approvedFocus = 'winA' is established.
+  await tick()
+  const round1Reviews = () => states.filter((s) => s.phase === 'review')
+  assert.equal(round1Reviews().length, 1)
+  session.review(round1Reviews()[0].id, true)
+  // Wait for round 1 settle delay + round 2 review.
+  for (let i = 0; i < 30 && round1Reviews().length < 2; i++) await new Promise((r) => setTimeout(r, 10))
+
+  // Round 2 AX click MUST still require manual review (no countdown, no taskReview share).
+  const reviews = round1Reviews()
+  assert.equal(reviews.length, 2)
+  assert.equal(reviews[1].countdownMs, 0)
+  assert.equal(reviews[1].taskReview, undefined)
+  assert.equal(performed.length, 1)
+
+  // Old approval ID from round 1 cannot approve round 2.
+  session.review(reviews[0].id, true)
+  await tick()
+  assert.equal(performed.length, 1)
+  assert.equal(session.state.phase, 'review')
+
+  // Approve round 2 once, then send duplicate approval on the same ID -> still only 1 AX click.
+  const round2Id = reviews[1].id
+  session.review(round2Id, true)
+  session.review(round2Id, true)
+  await run
+
+  assert.equal(session.state.phase, 'done')
+  assert.equal(performed.length, 2)
+  assert.equal(isAxClick(performed[1]), true)
+  // recordAction and task.history keep exact object identity for the dispatched AX action.
+  assert.equal(recorded.at(-1), recordedTask.history.at(-1))
+
+  // Sentinel strings in name/context/binding must never appear in publish states, previews, memory, history, or recordAction JSON.
+  const serialized = JSON.stringify({ states, previews, memory: session.memory, history: recordedTask.history, recorded })
+  assert.doesNotMatch(serialized, /SENTINEL_NAME_777|SENTINEL_CTX_888|SENTINEL_BIND_999/)
+})
+
+test('AX click rejection, StalePlan replan, missing evidence/recheck, Guide mode, protectedRects, and submitActions guard', async () => {
+  // 1. User rejects AX approval -> 0 clicks and context invalidated.
+  {
+    let capturedCtx = null
+    const { session, actions } = harness(
+      {
+        focusToken: () => 'winA',
+        plan(task) {
+          task.recordEvidence({ r: 1 })
+          capturedCtx = task.recordObservation(axObs('obs-rej'))
+          return [modelAction({ name: 'click', target: 'c1' }, null, capturedCtx)]
+        },
+        recheck() {},
+      },
+      { desktop: true, mode: 'vision', quick: false },
+    )
+    const run = session.submit('Save')
+    await tick()
+    assert.equal(session.state.phase, 'review')
+    session.review(session.state.id, false)
+    await run
+    assert.equal(actions.length, 0)
+    assert.equal(capturedCtx.active, false)
+  }
+
+  // 2. StalePlan during recheck before move replans with a fresh observation & fresh approval; old approval ID rejected.
+  {
+    let rechecks = 0
+    const { session, actions, states } = harness(
+      {
+        focusToken: () => 'winA',
+        plan(task) {
+          task.observe({ hash: 'h-' + task.rounds })
+          task.recordEvidence({ r: task.rounds })
+          if (task.history.length) return [done]
+          const ctx = task.recordObservation(axObs('obs-replan-' + task.rounds))
+          return [modelAction({ name: 'click', target: 'c1' }, null, ctx)]
+        },
+        recheck() {
+          if (++rechecks === 1) throw new StalePlan('target')
+        },
+      },
+      { desktop: true, mode: 'vision', quick: false },
+    )
+    const reviewIds = () => states.filter((s) => s.phase === 'review').map((s) => s.id)
+    const run = session.submit('Save')
+    await tick()
+    assert.equal(reviewIds().length, 1)
+    session.review(reviewIds()[0], true)
+    await tick()
+    assert.equal(reviewIds().length, 2)
+    assert.notEqual(reviewIds()[0], reviewIds()[1])
+    assert.equal(actions.length, 0)
+    // Old approval ID cannot approve replanned proposal.
+    session.review(reviewIds()[0], true)
+    await tick()
+    assert.equal(actions.length, 0)
+    session.review(reviewIds()[1], true)
+    await run
+    assert.equal(actions.length, 1)
+    assert.equal(session.state.phase, 'done')
+  }
+
+  // 3. Missing evidence or missing host.recheck for AX click fails closed with 0 clicks.
+  for (const variant of ['no-evidence', 'no-recheck']) {
+    const { session, actions } = harness(
+      {
+        focusToken: () => 'winA',
+        plan(task) {
+          if (variant !== 'no-evidence') task.recordEvidence({ r: 1 })
+          const ctx = task.recordObservation(axObs('obs-' + variant))
+          return [modelAction({ name: 'click', target: 'c1' }, null, ctx)]
+        },
+        ...(variant === 'no-recheck' ? {} : { recheck() {} }),
+      },
+      { desktop: true, mode: 'vision', quick: false },
+    )
+    const run = session.submit('Save')
+    await tick()
+    if (session.state.phase === 'review') session.review(session.state.id, true)
+    await run
+    assert.equal(actions.length, 0, variant)
+    assert.equal(session.state.phase, 'error', variant)
+    assert.match(session.state.text, /复检证据/, variant)
+  }
+
+  // 4. Guide mode: mark with AX target succeeds (0 inputs), AX click rejected.
+  {
+    const { session, actions } = harness(
+      {
+        plan(task) {
+          if (task.rounds > 1) return [done]
+          const ctx = task.recordObservation(axObs('obs-guide-mark'))
+          return [modelAction({ name: 'mark', target: 'c1' }, null, ctx), done]
+        },
+      },
+      { desktop: true, mode: 'vision', guide: true, quick: false },
+    )
+    await session.submit('Highlight Save')
+    assert.equal(session.state.phase, 'done')
+    assert.equal(actions.length, 1)
+    assert.equal(actions[0].name, 'mark')
+  }
+  {
+    const { session, actions } = harness(
+      {
+        plan(task) {
+          const ctx = task.recordObservation(axObs('obs-guide-click'))
+          return [modelAction({ name: 'click', target: 'c1' }, null, ctx)]
+        },
+      },
+      { desktop: true, mode: 'vision', guide: true, quick: false },
+    )
+    await session.submit('Click Save')
+    assert.equal(session.state.phase, 'error')
+    assert.equal(actions.length, 0)
+  }
+
+  // 5. Pure-coordinate click hitting protectedRects (even with candidates: []) forces manual approval;
+  //    pure-coordinate click missing protectedRects initially still attaches verifyAx.checkProtected.
+  {
+    let capturedVerifyAx = null
+    const { session, actions, states } = harness(
+      {
+        focusToken: () => 'winA',
+        plan(task) {
+          task.observe({ hash: 'h-' + task.rounds })
+          if (task.rounds === 1) {
+            // Area (100, 50, 1000, 500): (x: 500, y: 500) -> screen ~(600, 300) inside protectedRect.
+            task.recordObservation(
+              axObs('obs-prot-hit', {
+                candidates: [],
+                bindings: {},
+                protectedRects: [{ rawRect: { x: 580, y: 280, width: 40, height: 40 } }],
+              }),
+            )
+            return [{ name: 'click', x: 500, y: 500 }]
+          }
+          if (task.rounds === 2) {
+            task.recordObservation(
+              axObs('obs-prot-miss', {
+                candidates: [],
+                bindings: {},
+                protectedRects: [{ rawRect: { x: 580, y: 280, width: 40, height: 40 } }],
+              }),
+            )
+            return [{ name: 'click', x: 100, y: 100 }]
+          }
+          return [done]
+        },
+        perform(a, _cfg, _sig, _af, _bp, verifyAx) {
+          actions.push(a)
+          if (a.x === 100) capturedVerifyAx = verifyAx
+        },
+      },
+      { desktop: true, mode: 'vision', fastClicks: true, countdown: true, quick: false },
+    )
+    const run = session.submit('Click point')
+    await tick()
+    const reviewStates = states.filter((s) => s.phase === 'review')
+    assert.equal(reviewStates.length, 1)
+    assert.equal(reviewStates[0].countdownMs, 0)
+    session.review(reviewStates[0].id, true)
+    await run
+    assert.equal(actions.length, 2)
+    assert.equal(typeof capturedVerifyAx?.checkProtected, 'function')
+    assert.equal(capturedVerifyAx.checkProtected({ x: 600, y: 300 }), true)
+    assert.equal(capturedVerifyAx.checkProtected({ x: 200, y: 100 }), false)
+  }
+
+  // 6. Session.submitActions() rejects target / observationId / axTarget even with valid x,y.
+  {
+    const { session, actions } = harness({}, { desktop: true, mode: 'vision', quick: false })
+    const ctx = createAxContext(axObs('obs-mcp'))
+    const bound = modelAction({ name: 'click', target: 'c1' }, null, ctx)
+    assert.throws(() => session.submitActions([{ name: 'click', target: 'c1', x: 200, y: 300 }]), /不支持无障碍目标/)
+    assert.throws(() => session.submitActions([{ name: 'click', observationId: 'obs-mcp', x: 200, y: 300 }]), /不支持无障碍目标/)
+    assert.throws(() => session.submitActions([bound]), /不支持无障碍目标/)
+    assert.equal(actions.length, 0)
   }
 })

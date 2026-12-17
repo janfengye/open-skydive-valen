@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { toPoint } from '../src/actions.mjs'
+import { viewport } from '../src/viewport.mjs'
 import { snapshot } from '../desktop/capture.mjs'
 import { textPlan } from '../desktop/text-model.mjs'
+import { withScreenshotCoordinates } from '../desktop/vision.mjs'
 
 test('only the chosen display and crop reach the encoder, with both panel positions masked', async () => {
   const region = { x: 75, y: 45, width: 180, height: 125 }
@@ -93,5 +96,305 @@ test('the text provider receives only the cropped OCR labels, never pixels or co
         choices: [{ message: { content: '{"actions":[{"name":"done","text":"ok"}]}' } }],
       })
     },
+  )
+})
+
+function mockFrame(size, tag = 'frame', { onCrop, onResize } = {}) {
+  const image = (w, h) => ({
+    isEmpty: () => false,
+    getSize: () => ({ width: w, height: h }),
+    crop(bounds) {
+      onCrop?.(bounds)
+      return image(bounds.width, bounds.height)
+    },
+    resize(opts) {
+      onResize?.(opts)
+      return image(opts.width, opts.height)
+    },
+    toBitmap: () => Buffer.alloc(w * h * 4, 66),
+    tag,
+  })
+  return image(size.width, size.height)
+}
+
+test('snapshot requests scaled HiDPI thumbnailSize and preserves full physical pixels in crops', async () => {
+  const cases = [
+    {
+      name: '150% 1080p crop',
+      display: {
+        id: 1,
+        scaleFactor: 1.5,
+        bounds: { x: 0, y: 0, width: 1280, height: 720 },
+        size: { width: 1280, height: 720 },
+      },
+      region: { x: 100, y: 80, width: 400, height: 300 },
+      expectedThumb: { width: 1920, height: 1080 },
+      expectedCrop: { x: 150, y: 120, width: 600, height: 450 },
+      expectedOutput: { width: 600, height: 450 },
+    },
+    {
+      name: '200% 4K crop at 1440x960 ceiling',
+      display: {
+        id: 2,
+        scaleFactor: 2,
+        bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+        size: { width: 1920, height: 1080 },
+      },
+      region: { x: 200, y: 100, width: 720, height: 480 },
+      expectedThumb: { width: 3840, height: 2160 },
+      expectedCrop: { x: 400, y: 200, width: 1440, height: 960 },
+      expectedOutput: { width: 1440, height: 960 },
+    },
+  ]
+
+  for (const c of cases) {
+    let requestedSize, croppedBounds, resized, encodedSize
+    const panelBounds = { x: c.region.x, y: c.region.y, width: 40, height: 30 }
+    const panel = { getBounds: () => panelBounds }
+    const platform = {
+      desktopCapturer: {
+        async getSources({ thumbnailSize }) {
+          requestedSize = thumbnailSize
+          return [
+            {
+              display_id: String(c.display.id),
+              thumbnail: mockFrame(thumbnailSize, c.name, {
+                onCrop: (b) => {
+                  croppedBounds = b
+                },
+                onResize: (o) => {
+                  resized = o
+                },
+              }),
+            },
+          ]
+        },
+      },
+      nativeImage: {
+        createFromBitmap(pixels, size) {
+          encodedSize = size
+          // Top-left corner inside the masked panel area should be filled with #e4e9ef (BGRA 239,233,228,255).
+          assert.equal(pixels[0], 239)
+          assert.equal(pixels[4 * (size.width - 1 + (size.height - 1) * size.width)], 66)
+          return { toJPEG: () => Buffer.from(c.name) }
+        },
+      },
+      screen: { getAllDisplays: () => [c.display] },
+    }
+    await snapshot(platform, { display: c.display, assertDisplay() {} }, panel, c.region, new AbortController().signal)
+    assert.deepEqual(requestedSize, c.expectedThumb, c.name)
+    assert.deepEqual(croppedBounds, c.expectedCrop, c.name)
+    assert.equal(resized, undefined, `${c.name} should not downsample crops <= 1440x960`)
+    assert.deepEqual(encodedSize, c.expectedOutput, c.name)
+  }
+})
+
+test('snapshot caps huge 8K HiDPI captures uniformly while keeping aspect ratio and PR #52 dimensions accurate', async () => {
+  const display8k = {
+    id: 10,
+    scaleFactor: 2,
+    bounds: { x: 0, y: 0, width: 3840, height: 2160 },
+    size: { width: 3840, height: 2160 },
+  }
+  let requested8k, encoded8k
+  const platform8k = {
+    desktopCapturer: {
+      async getSources({ thumbnailSize }) {
+        requested8k = thumbnailSize
+        return [{ display_id: '10', thumbnail: mockFrame(thumbnailSize) }]
+      },
+    },
+    nativeImage: {
+      createFromBitmap(_pixels, size) {
+        encoded8k = size
+        return { toJPEG: () => Buffer.from('8k') }
+      },
+    },
+    screen: { getAllDisplays: () => [display8k] },
+  }
+  await snapshot(
+    platform8k,
+    { display: display8k, assertDisplay() {} },
+    { getBounds: () => ({ x: 0, y: 0, width: 100, height: 40 }) },
+    null,
+    new AbortController().signal,
+  )
+  assert.deepEqual(requested8k, { width: 3840, height: 2160 })
+  assert.deepEqual(encoded8k, { width: 1440, height: 810 })
+
+  // 175% fractional Windows scaling (1920x1080 physical -> 1097x617 DIP): verify
+  // full-screen and cropped outputs align with PR #52 screenshot coordinate reporting.
+  const display175 = {
+    id: 11,
+    scaleFactor: 1.75,
+    bounds: { x: 0, y: 0, width: 1097, height: 617 },
+    size: { width: 1097, height: 617 },
+  }
+  const region = { x: 100, y: 50, width: 400, height: 300 }
+  const encodedSizes = []
+  let requested175
+  const platform175 = {
+    desktopCapturer: {
+      async getSources({ thumbnailSize }) {
+        requested175 = thumbnailSize
+        return [{ display_id: '11', thumbnail: mockFrame(thumbnailSize) }]
+      },
+    },
+    nativeImage: {
+      createFromBitmap(_pixels, size) {
+        encodedSizes.push(size)
+        return { toJPEG: () => Buffer.from(`${size.width}x${size.height}`) }
+      },
+    },
+    screen: { getAllDisplays: () => [display175] },
+  }
+  const panel = { getBounds: () => ({ x: 0, y: 0, width: 80, height: 40 }) }
+  await snapshot(platform175, { display: display175, assertDisplay() {} }, panel, null, new AbortController().signal)
+  await snapshot(platform175, { display: display175, assertDisplay() {} }, panel, region, new AbortController().signal)
+
+  assert.deepEqual(requested175, { width: 1920, height: 1080 })
+  assert.deepEqual(encodedSizes[0], { width: 1440, height: 810 })
+  assert.deepEqual(encodedSizes[1], { width: 699, height: 524 })
+  assert.match(
+    withScreenshotCoordinates('base', encodedSizes[0]),
+    /1440 pixels wide and 810 pixels tall/,
+  )
+  assert.match(
+    withScreenshotCoordinates('base', encodedSizes[1]),
+    /699 pixels wide and 524 pixels tall/,
+  )
+  const cropRect = viewport(display175.bounds, region)
+  assert.deepEqual(toPoint({ x: 500, y: 500 }, cropRect), { x: 300, y: 200 })
+})
+
+test('snapshot safely handles empty Windows multi-display display_id while rejecting mismatched non-empty display_id', async () => {
+  const primary = {
+    id: 42,
+    scaleFactor: 1.5,
+    bounds: { x: 0, y: 0, width: 1280, height: 720 },
+    size: { width: 1280, height: 720 },
+  }
+  const secondary = {
+    id: 7,
+    scaleFactor: 1,
+    bounds: { x: 1280, y: 0, width: 1920, height: 1080 },
+    size: { width: 1920, height: 1080 },
+  }
+  const region = { x: 100, y: 80, width: 400, height: 300 }
+  const panel = { getBounds: () => ({ x: 0, y: 0, width: 80, height: 40 }) }
+  const run = async (sources, displays) => {
+    let picked = null
+    const tagged = (size, name) =>
+      mockFrame(size, name, {
+        onCrop() {
+          picked = name
+        },
+      })
+    const platform = {
+      desktopCapturer: {
+        async getSources({ thumbnailSize }) {
+          return sources(thumbnailSize, tagged)
+        },
+      },
+      nativeImage: {
+        createFromBitmap: () => ({ toJPEG: () => Buffer.from(picked ?? 'none') }),
+      },
+      screen: { getAllDisplays: () => displays },
+    }
+    const result = await snapshot(
+      platform,
+      { display: primary, assertDisplay() {} },
+      panel,
+      region,
+      new AbortController().signal,
+    )
+    return { result, picked }
+  }
+
+  // Single display with empty display_id -> selects the sole source.
+  const singleEmpty = await run(
+    (size, tagged) => [{ id: 'screen:0:0', display_id: '', thumbnail: tagged(size, 'single-empty') }],
+    [primary],
+  )
+  assert.equal(singleEmpty.picked, 'single-empty')
+
+  // The two physical displays have the same dimensions. Enumeration order
+  // cannot disambiguate them, even if their source IDs look sequential.
+  for (const displays of [[primary, secondary], [secondary, primary]]) {
+    await assert.rejects(
+      run(
+        (size, tagged) => [
+          { id: 'screen:0:0', display_id: '', thumbnail: tagged(size, 'secondary') },
+          { id: 'screen:1:0', display_id: '', thumbnail: tagged(size, 'primary') },
+        ],
+        displays,
+      ),
+      /主屏/,
+    )
+  }
+
+  // Duplicate claims on the requested display are also ambiguous.
+  await assert.rejects(
+    run(
+      (size, tagged) => [
+        { display_id: '42', thumbnail: tagged(size, 'duplicate') },
+        { display_id: '42', thumbnail: tagged(size, 'primary') },
+      ],
+      [primary, secondary],
+    ),
+    /主屏/,
+  )
+
+  // Unambiguous elimination: secondary has matching non-empty display_id, primary has empty display_id.
+  const eliminated = await run(
+    (size, tagged) => [
+      { id: 'screen:0:0', display_id: '7', thumbnail: tagged(size, 'secondary-id') },
+      { id: 'screen:1:0', display_id: '', thumbnail: tagged(size, 'primary-empty') },
+    ],
+    [primary, secondary],
+  )
+  assert.equal(eliminated.picked, 'primary-empty')
+
+  // Strict rejection: non-empty mismatched display_id must fail on both multi-display and single-display setups.
+  await assert.rejects(
+    run(
+      (size, tagged) => [
+        { display_id: '7', thumbnail: tagged(size, 'wrong-7') },
+        { display_id: '8', thumbnail: tagged(size, 'wrong-8') },
+      ],
+      [primary, secondary],
+    ),
+    /主屏/,
+  )
+  await assert.rejects(
+    run((size, tagged) => [{ display_id: '7', thumbnail: tagged(size, 'wrong-single') }], [primary]),
+    /主屏/,
+  )
+
+  // Ambiguous empty display_id cases must also fail rather than guessing the wrong screen.
+  await assert.rejects(
+    run((size, tagged) => [{ display_id: '', thumbnail: tagged(size, 'only-one') }], [primary, secondary]),
+    /主屏/,
+  )
+  await assert.rejects(
+    run(
+      (size, tagged) => [
+        { display_id: '999', thumbnail: tagged(size, 'unknown-id') },
+        { display_id: '', thumbnail: tagged(size, 'ambiguous-empty') },
+      ],
+      [primary, secondary],
+    ),
+    /主屏/,
+  )
+  // Exact display_id match with missing thumbnail must never fall back to an empty-display_id source.
+  await assert.rejects(
+    run(
+      (size, tagged) => [
+        { display_id: '42', thumbnail: null },
+        { display_id: '', thumbnail: tagged(size, 'other-empty') },
+      ],
+      [primary, secondary],
+    ),
+    /主屏/,
   )
 })

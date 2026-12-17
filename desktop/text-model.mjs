@@ -324,15 +324,19 @@ export function resolveTextActions(raw, targets, unchangedPalette, labels, task)
       const { x, y } = resolveLabel({ label: event.label, gesture: 'click' }, labels)
       Object.assign(event, { x, y })
     }
-    actions.push(event)
-    if (!event?.target) continue
+    if (!event?.target) {
+      actions.push(event)
+      continue
+    }
     if (!Object.hasOwn(targets, event.target)) throw Error('Unknown control in model output')
     const { x, y, width, height } = targets[event.target]
-    Object.assign(event, { x, y })
-    if (event.name === 'mark') {
-      event.width = Math.min(1000, width + 20)
-      event.height = Math.min(1000, height + 25)
+    const { target: _t, ...resolved } = event
+    Object.assign(resolved, { x, y })
+    if (resolved.name === 'mark') {
+      resolved.width = Math.min(1000, width + 20)
+      resolved.height = Math.min(1000, height + 25)
     }
+    actions.push(resolved)
   }
   const plan = parseResult(JSON.stringify({ actions }))
   const [first, next] = obj.actions

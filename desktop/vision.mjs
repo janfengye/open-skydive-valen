@@ -24,6 +24,17 @@ export const reviewerInstructions = [
   'For an absent, ambiguous or unsafe target, return {"actions":[{"name":"done","text":"uncertain"}]}. Never perform an action. Do not locate targets for secrets, purchases, destructive actions, downloads or messages.',
 ].join(' ')
 
+export function withScreenshotCoordinates(prompt, size) {
+  if (!size) return prompt
+  const { width, height } = size
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 2 || height < 2) return prompt
+  return prompt +
+    `\nThe screenshot is ${width} pixels wide and ${height} pixels tall. ` +
+    'Find the center of the control on the latest screenshot. Express its x and y in thousandths of the image width ' +
+    'and height separately, using the top-left of the image as the origin. Do not return raw pixel coordinates. ' +
+    'Recheck that the point lies inside the control.'
+}
+
 export function requestText(task) {
   if (task.reviewing)
     return JSON.stringify({
@@ -69,7 +80,7 @@ export async function infer(config, task, image, signal, send = fetch) {
     ],
   }
   const combined = AbortSignal.any([signal, AbortSignal.timeout(45000)])
-  let res, data
+  let res, data, axContext
   try {
     const request = (options) =>
       send(config.responses, {
@@ -79,7 +90,7 @@ export async function infer(config, task, image, signal, send = fetch) {
         signal: combined,
         redirect: 'error',
       })
-    ;({ res, data } = await requestPlan(task, combined, request, { protocol: 'responses' }))
+    ;({ res, data, axContext } = await requestPlan(task, combined, request, { protocol: 'responses' }))
   } catch (e) {
     signal.throwIfAborted()
     throw Error(e.name === 'TimeoutError' ? '模型 45 秒内没有响应' : '模型连接失败，请检查网络和基础地址')
@@ -91,5 +102,5 @@ export async function infer(config, task, image, signal, send = fetch) {
     .flatMap((o) => o.content)
     .findLast((c) => c?.type === 'output_text' && c.text?.trim())?.text
   if (!result || data.status !== 'completed') throw Error('模型没有完成响应')
-  return parseResult(result, task.controls)
+  return parseResult(result, task.controls, axContext)
 }

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readBoxes, mergeBoxes } from '../desktop/ocr.mjs'
+import { readBoxes, mergeBoxes, recognize, tesseractEnv } from '../desktop/ocr.mjs'
 import { screenRows, resolveTextActions, textPlan } from '../desktop/text-model.mjs'
 
 const sample =
@@ -201,4 +201,122 @@ test('OCR TSV parser ignores malformed rows with non-finite or negative coordina
     '\n5\t1\t4\t1\t3\t1\t10\t10\t20\t12\tNaN\tUnknownConfidence'
   assert.throws(() => readBoxes(sample.replace('800', 'Infinity')), /image dimensions/)
   assert.deepEqual(readBoxes(malformed), [{ text: 'Save note', x: 259, y: 658, width: 99, height: 23 }])
+  assert.deepEqual(readBoxes(sample.replaceAll('\n', '\r\n')), [
+    { text: 'Save note', x: 259, y: 658, width: 99, height: 23 },
+  ])
+})
+
+test('tesseractEnv preserves Windows system variables case-insensitively and keeps POSIX behavior clean', () => {
+  const win = tesseractEnv(
+    {
+      PATH: undefined,
+      Path: 'C:\\Program Files\\Tesseract-OCR',
+      SystemRoot: 'C:\\Windows',
+      windir: 'C:\\Windows',
+      PathExt: '.COM;.EXE',
+      TEMP: 'C:\\Temp',
+      tmp: 'C:\\Tmp',
+      tessdata_prefix: 'C:\\tessdata',
+      ANTHROPIC_API_KEY: 'secret-key',
+    },
+    'win32',
+    { LANG: 'C.UTF-8', OMP_THREAD_LIMIT: '1' },
+  )
+  assert.deepEqual(win, {
+    LANG: 'C.UTF-8',
+    OMP_THREAD_LIMIT: '1',
+    PATH: 'C:\\Program Files\\Tesseract-OCR',
+    TESSDATA_PREFIX: 'C:\\tessdata',
+    SystemRoot: 'C:\\Windows',
+    WINDIR: 'C:\\Windows',
+    PATHEXT: '.COM;.EXE',
+    TEMP: 'C:\\Temp',
+    TMP: 'C:\\Tmp',
+  })
+
+  const posix = tesseractEnv(
+    {
+      Path: '/ignored-on-posix',
+      PATH: '/usr/bin',
+      SystemRoot: 'C:\\Windows',
+      WINDIR: 'C:\\Windows',
+      PATHEXT: '.EXE',
+      TEMP: '/tmp',
+      TMP: '/tmp',
+      TESSDATA_PREFIX: '/usr/share/tessdata',
+      DEEPSEEK_API_KEY: 'secret-key',
+    },
+    'linux',
+    { LANG: 'C.UTF-8', OMP_THREAD_LIMIT: '1' },
+  )
+  assert.deepEqual(posix, {
+    LANG: 'C.UTF-8',
+    OMP_THREAD_LIMIT: '1',
+    PATH: '/usr/bin',
+    TESSDATA_PREFIX: '/usr/share/tessdata',
+  })
+
+  assert.deepEqual(tesseractEnv({ Path: '/ignored-without-PATH' }, 'darwin'), {})
+})
+
+test('recognize spawns tesseract with windowsHide and sanitized env and guards non-string language', async () => {
+  const calls = []
+  const fakeExec = (file, args, options, cb) => {
+    calls.push({ file, args, options })
+    queueMicrotask(() => cb(null, sample.replaceAll('\n', '\r\n')))
+    return { stdin: { on() {}, end() {} } }
+  }
+
+  const boxes = await recognize('data:image/png;base64,AAAA', new AbortController().signal, 'eng', {
+    exec: fakeExec,
+    platform: 'win32',
+    env: {
+      Path: 'C:\\Tesseract',
+      SystemRoot: 'C:\\Windows',
+      windir: 'C:\\Windows',
+      PATHEXT: '.EXE',
+      TEMP: 'C:\\Temp',
+      TMP: 'C:\\Tmp',
+      OPENAI_API_KEY: 'secret',
+    },
+  })
+  assert.deepEqual(boxes, [{ text: 'Save note', x: 259, y: 658, width: 99, height: 23 }])
+  assert.equal(calls.length, 2)
+  assert.deepEqual(
+    calls.map((c) => c.args),
+    [
+      ['stdin', 'stdout', '-l', 'eng', '--psm', '11', 'tsv'],
+      ['stdin', 'stdout', '-l', 'eng', '--psm', '3', 'tsv'],
+    ],
+  )
+  for (const call of calls) {
+    assert.equal(call.file, 'tesseract')
+    assert.equal(call.options.windowsHide, true)
+    assert.equal(call.options.env.PATH, 'C:\\Tesseract')
+    assert.equal(call.options.env.SystemRoot, 'C:\\Windows')
+    assert.equal(call.options.env.WINDIR, 'C:\\Windows')
+    assert.equal(call.options.env.PATHEXT, '.EXE')
+    assert.equal(call.options.env.TEMP, 'C:\\Temp')
+    assert.equal(call.options.env.TMP, 'C:\\Tmp')
+    assert.equal(call.options.env.LANG, 'C.UTF-8')
+    assert.equal(call.options.env.OMP_THREAD_LIMIT, '1')
+    assert.equal('OPENAI_API_KEY' in call.options.env, false)
+  }
+
+  let invoked = 0
+  const spyExec = () => {
+    invoked++
+    throw Error('should not spawn')
+  }
+  for (const badLanguage of [123, null, true, ['eng'], {}, Symbol('eng'), '../eng', 'e']) {
+    await assert.rejects(
+      recognize('data:image/png;base64,AAAA', new AbortController().signal, badLanguage, { exec: spyExec }),
+      (err) => {
+        assert.equal(err.name, 'Error')
+        assert.match(err.message, /Invalid OCR language/)
+        return true
+      },
+    )
+  }
+  assert.equal(invoked, 0)
 })

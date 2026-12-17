@@ -8,7 +8,7 @@ export function readBoxes(tsv) {
   let width = 0,
     height = 0
   const groups = new Map()
-  for (const row of tsv.split('\n')) {
+  for (const row of tsv.split(/\r?\n/)) {
     const fields = row.split('\t')
     const [level, , block, para, line, , x, y, w, h, confidence] = fields.slice(0, 11).map(Number)
     if (level === 1) {
@@ -74,8 +74,32 @@ export function mergeBoxes(sparse, page) {
   return [...sparse, ...page.filter((b) => !sparse.some((a) => overlaps(a, b)))].slice(0, 160)
 }
 
-export async function recognize(image, signal, language = 'eng') {
-  const [sparse, page] = await Promise.all(['11', '3'].map((mode) => scan(image, signal, language, mode)))
+const WINDOWS_ENV_KEYS = ['SystemRoot', 'WINDIR', 'PATHEXT', 'TEMP', 'TMP']
+
+function readEnv(env, name, platform = process.platform) {
+  if (!env || typeof env !== 'object') return undefined
+  if (env[name] !== undefined) return env[name]
+  if (platform !== 'win32') return undefined
+  const lower = name.toLowerCase()
+  const key = Object.keys(env).find((k) => k.toLowerCase() === lower && env[k] !== undefined)
+  return key === undefined ? undefined : env[key]
+}
+
+export function tesseractEnv(env = process.env, platform = process.platform, extra = {}) {
+  const out = { ...extra }
+  const keys =
+    platform === 'win32'
+      ? ['PATH', 'LD_LIBRARY_PATH', 'TESSDATA_PREFIX', ...WINDOWS_ENV_KEYS]
+      : ['PATH', 'LD_LIBRARY_PATH', 'TESSDATA_PREFIX']
+  for (const key of keys) {
+    const value = readEnv(env, key, platform)
+    if (value !== undefined) out[key] = value
+  }
+  return out
+}
+
+export async function recognize(image, signal, language = 'eng', options = {}) {
+  const [sparse, page] = await Promise.all(['11', '3'].map((mode) => scan(image, signal, language, mode, options)))
   return mergeBoxes(sparse, page)
 }
 
@@ -109,24 +133,19 @@ export function createOcrReader(read = recognize, ttl = 3500) {
   return { scan, clear }
 }
 
-function scan(image, signal, language, mode) {
+function scan(image, signal, language, mode, { exec = execFile, env = process.env, platform = process.platform } = {}) {
   signal.throwIfAborted()
-  if (!/^[a-zA-Z0-9_+]{2,60}$/.test(language)) throw Error('Invalid OCR language')
+  if (typeof language !== 'string' || !/^[a-zA-Z0-9_+]{2,60}$/.test(language)) throw Error('Invalid OCR language')
   return new Promise((resolve, reject) => {
-    const child = execFile(
+    const child = exec(
       'tesseract',
       ['stdin', 'stdout', '-l', language, '--psm', mode, 'tsv'],
       {
         signal,
         timeout: 6500,
         maxBuffer: 2 * 1024 * 1024,
-        env: {
-          PATH: process.env.PATH,
-          LANG: 'C.UTF-8',
-          OMP_THREAD_LIMIT: '1',
-          LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH,
-          TESSDATA_PREFIX: process.env.TESSDATA_PREFIX,
-        },
+        windowsHide: true,
+        env: tesseractEnv(env, platform, { LANG: 'C.UTF-8', OMP_THREAD_LIMIT: '1' }),
       },
       (err, out) => {
         if (err)

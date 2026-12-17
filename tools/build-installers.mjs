@@ -248,8 +248,10 @@ async function buildLinux(dir) {
   const app = extractElectron(payload)
   const binary = join(payload, 'open-skydive')
   renameSync(join(payload, 'electron'), binary)
-  for (const f of [binary, join(payload, 'chrome-sandbox'), join(payload, 'chrome_crashpad_handler')])
-    chmodSync(f, 0o755)
+  for (const f of [binary, join(payload, 'chrome_crashpad_handler')]) chmodSync(f, 0o755)
+  // dpkg installs this pinned Chromium helper as root on hosts that restrict
+  // unprivileged namespaces. The user-owned portable archive stays unprivileged.
+  chmodSync(join(payload, 'chrome-sandbox'), 0o4755)
   smoke(binary, app)
   write(
     join(payload, 'install-voice'),
@@ -293,7 +295,7 @@ async function buildLinux(dir) {
       'Maintainer: Valen Team <Valen-Team@users.noreply.github.com>',
       'Homepage: https://github.com/Valen-Team/open-skydive',
       'Depends: libc6, libgtk-3-0 | libgtk-3-0t64, libnss3, libx11-6, libxtst6, libxss1, libgbm1, libasound2 | libasound2t64, libatk-bridge2.0-0 | libatk-bridge2.0-0t64, libdrm2, libxkbcommon0, libxcomposite1, libxdamage1, libxfixes3, libxrandr2, libdbus-1-3, libnspr4',
-      'Recommends: tesseract-ocr, tesseract-ocr-eng, curl, bzip2, tar',
+      'Recommends: tesseract-ocr, tesseract-ocr-eng, bzip2, tar',
       'Description: Desktop control with local voice and optional model assistance',
       ' Open Skydive supports practice, screen annotation, local speech and',
       ' reviewed desktop actions. Desktop control on Linux requires X11.',

@@ -13,7 +13,7 @@ export function unfinished(text) {
   const phrase = text.trim().replace(/[。.!！]$/, '')
   return (
     /(?:[，,、…]|\.{3})$/.test(text) ||
-    /(?:帮我把|请把|导出为|保存为|然后|接着|并且)$/.test(phrase) ||
+    /(?:帮我把|请把|导出为|保存为|然后再?|随后|接着|并且)$/.test(phrase) ||
     /^(?:(?:请|请帮我|帮我)?(?:点击|点一下|圈出|指出|把|打开)|please|(?:please )?(?:click|circle|mark))$/i.test(
       phrase,
     ) ||

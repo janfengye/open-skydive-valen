@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
@@ -10,7 +10,7 @@ export const voiceHome = join(homedir(), '.cache', 'open-skydive')
 export const defaultModel = join(voiceHome, modelName)
 
 export function modelFiles(dir = defaultModel) {
-  if (!existsSync(dir)) return
+  if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return
   const names = readdirSync(dir)
   const files = { tokens: join(dir, 'tokens.txt') }
   for (const component of ['encoder', 'decoder', 'joiner']) {

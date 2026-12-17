@@ -1,7 +1,20 @@
-import { action, delay, describe, needsReview, ocrTarget, visibleOnly } from './actions.mjs'
+import {
+  action,
+  axTarget,
+  canShareTaskApproval,
+  createAxContext,
+  delay,
+  describe,
+  isAxClick,
+  needsReview,
+  ocrTarget,
+  resolveAxBinding,
+  toPoint,
+  visibleOnly,
+} from './actions.mjs'
 import { PlanningTurn, StalePlan, untilAbort } from './planning-turn.mjs'
 import { Activity } from './activity.mjs'
-import { quickPlan } from './fast.mjs'
+import { browserAddress, quickPlan, withdrawnAddress } from './fast.mjs'
 import { planLocal, withdrawn } from './local.mjs'
 
 export const COUNTDOWN_MS = 2500
@@ -14,6 +27,7 @@ export function canCountdown(a, config) {
     config.brain !== 'dual' &&
     a.name === 'click' &&
     !a[ocrTarget] &&
+    !isAxClick(a) &&
     !a.review
   )
 }
@@ -28,6 +42,7 @@ export const defaults = Object.freeze({
   instructions: '',
   guide: false,
   fastClicks: false,
+  taskReview: false,
   countdown: true,
   verifyGoal: false,
   reviseGoal: false,
@@ -148,7 +163,21 @@ function modelBatch(batch, adaptive, before, frame) {
   if (batch.slice(0, -1).some((a) => a.name === 'done')) throw Error('结束动作必须排在最后')
   // An input must be observed before a completion claim can be trusted.
   if (batch.at(-1)?.name === 'done' && batch.some(isInput)) batch.pop()
-  const next = adaptive ? oneInteraction(batch) : batch
+  const firstAx = batch.findIndex(isAxClick)
+  let next
+  if (firstAx >= 0) {
+    const earlierBoundary = batch.slice(0, firstAx).findIndex((a) => isInput(a) || a.name === 'wait')
+    if (earlierBoundary >= 0) {
+      // An earlier input or wait invalidates later AX targets from the old frame.
+      const beforeAx = batch.slice(0, firstAx)
+      next = adaptive ? oneInteraction(beforeAx) : beforeAx
+    } else {
+      // An AX click ends this frame's batch regardless of adaptive mode.
+      next = batch.slice(0, firstAx + 1)
+    }
+  } else {
+    next = adaptive ? oneInteraction(batch) : batch
+  }
   if (adaptive && before != null && (frame == null || frame === before) && next.some(isInput))
     throw Error('未观察到界面变化，无法确认操作结果，请检查屏幕')
   return next
@@ -176,6 +205,11 @@ async function modelPlan(host, task, config, memory, signal, inputHeld) {
   }
   const turn = task.turn
   task.evidence = undefined
+  function discardObservation() {
+    task.axContext?.invalidate()
+    task.axContext = null
+  }
+  discardObservation()
   const planning = host.plan(
     {
       watchFrame(frame, compact) {
@@ -208,7 +242,19 @@ async function modelPlan(host, task, config, memory, signal, inputHeld) {
       priorEvidence: task.priorEvidence,
       recordEvidence(value) {
         signal.throwIfAborted()
+        if (task.evidence != null && task.evidence !== value) discardObservation()
         task.evidence = value
+      },
+      recordObservation(observation) {
+        signal.throwIfAborted()
+        discardObservation()
+        const ctx = createAxContext(observation)
+        task.axContext = ctx
+        if (turn) turn.axContext = ctx
+        return ctx
+      },
+      get axContext() {
+        return task.axContext
       },
       useGoal(text) {
         signal.throwIfAborted()
@@ -224,6 +270,8 @@ async function modelPlan(host, task, config, memory, signal, inputHeld) {
       canVerifyGoal: () => before != null && frame != null && frame !== before,
       assertNextStep: (next) => checkModelStep({ goal, revisions, history, before, frame }, next, config),
       observe: ({ hash }) => {
+        signal.throwIfAborted()
+        if (frame != null && frame !== hash) discardObservation()
         frame = hash
       },
       // Inspect immediately, retry locally only when a mutation has not yet
@@ -238,6 +286,7 @@ async function modelPlan(host, task, config, memory, signal, inputHeld) {
           // A click can open a new window. If the switch happened during
           // capture, discard the ambiguous sample and try the new target.
           if (focus !== undefined && pause) focus = host.focusToken?.()
+          discardObservation()
           sample = await capture()
           signal.throwIfAborted()
           if (focusChanged(host, focus)) {
@@ -287,9 +336,12 @@ export class Session {
 
   interrupt() {
     if (this.task) {
+      this.task.axContext?.invalidate()
+      this.task.axContext = null
       this.task.turn?.abort()
       this.task.turn = null
       this.task.reviewer = null
+      this.task.approvedFocus = undefined
     }
     this.approval?.clear?.()
     this.approval = null
@@ -380,10 +432,10 @@ export class Session {
     resolve()
   }
 
-  ask(a, signal) {
+  ask(a, signal, { grouped, required } = {}) {
     return new Promise((resolve, reject) => {
       const id = ++this.seq
-      const countdownMs = canCountdown(a, this.config) ? this.countdownMs : 0
+      const countdownMs = !required && canCountdown(a, this.config) ? this.countdownMs : 0
       let timer = null
       const clear = () => {
         if (timer) {
@@ -409,7 +461,7 @@ export class Session {
       if (countdownMs > 0) {
         timer = setTimeout(() => this.review(id, true), countdownMs)
       }
-      this.update('review', describe(a), { id, review: a.review || '', countdownMs })
+      this.update('review', describe(a), { id, review: a.review || '', countdownMs, ...(grouped && { taskReview: true }) })
     })
   }
 
@@ -418,6 +470,7 @@ export class Session {
     if (!text || text.length > 2500) return this.stop('请输入 1 到 2500 个字符')
     if (
       /^(停止|停下|取消|stop|cancel)[。.!！]?$/i.test(text) ||
+      (this.config.desktop && withdrawnAddress(text)) ||
       ((this.config.mode === 'local' || (voice && this.config.incremental)) && withdrawn(text))
     )
       return this.stop()
@@ -437,17 +490,22 @@ export class Session {
     if (prev && !revisions) this.remember(prev, '已被新指令打断')
     const previous = this.scroll
     this.scroll = null
+    // Direct URL commands are accepted only here, from a complete user request.
+    // Model actions and MCP actions cannot dispatch browser launches.
+    const navigation = this.host.openAddress && this.config.desktop && !this.config.guide &&
+      this.config.quick !== false && !revisions && !flow?.started ? browserAddress(goal) : null
     this.task = {
-      activity: (voice && !revisions && voiceActivity) || new Activity(),
+      activity: (voice && !revisions && !navigation && voiceActivity) || new Activity(),
       goal,
       revisions,
       revisionTarget: revisions ? prev.revisionTarget : undefined,
       voice,
-      flow: revisions ? undefined : flow,
+      flow: revisions || navigation ? undefined : flow,
       history: [],
       pending: [],
       rounds: 0,
-      local: this.config.mode === 'local',
+      local: this.config.mode === 'local' || !!navigation,
+      ...(navigation && { navigation, external: true }),
     }
     // A local follow-up can only use the immediately preceding scroll. Never
     // include its direction or timestamp in the task given to a model planner.
@@ -469,6 +527,16 @@ export class Session {
   submitActions(list, goal = 'MCP action') {
     if (!Array.isArray(list) || !list.length || list.length > 8) {
       throw Error('每次必须提供 1 到 8 个动作')
+    }
+    if (
+      list.some(
+        (item) =>
+          item &&
+          typeof item === 'object' &&
+          (item[axTarget] !== undefined || item.target !== undefined || item.observationId !== undefined),
+      )
+    ) {
+      throw Error('外部动作暂不支持无障碍目标标识')
     }
     const validated = list.map(action)
     if (validated.slice(0, -1).some((a) => a.name === 'done')) {
@@ -531,9 +599,12 @@ export class Session {
             this.host.timing?.('planInterrupted', task.turn.started)
             this.host.timing?.('invalidated' + error.reason, task.turn.started)
           }
+          task.axContext?.invalidate()
+          task.axContext = null
           task.turn?.abort(error)
           task.turn = null
           task.reviewer = null
+          task.approvedFocus = undefined
           task.pending = []
           this.host.discardPlan?.(task)
           if (error.reason === 'focus') return this.takeOver('目标窗口已切换，请确认后继续')
@@ -553,6 +624,16 @@ export class Session {
   }
 
   async runTask(task, cfg, previous, parent) {
+    if (task.navigation) {
+      task.activity.route = 'local'
+      this.update('running', '正在打开网址', { kind: 'navigate' })
+      parent.throwIfAborted()
+      await untilAbort(this.host.openAddress(task.navigation, parent), parent)
+      parent.throwIfAborted()
+      this.update('done', '已将网址交给浏览器')
+      this.controller = this.task = null
+      return
+    }
     while (true) {
       parent.throwIfAborted()
       let signature
@@ -607,6 +688,8 @@ export class Session {
       if (a.name === 'done') {
         await task.turn?.check(a)
         signal.throwIfAborted()
+        task.axContext?.invalidate()
+        task.axContext = null
         task.turn?.abort()
         if (task.local && !task.external && task.history.length === 1 && task.history[0].name === 'scroll')
           this.scroll = { direction: Math.sign(task.history[0].dy), time: performance.now() }
@@ -644,16 +727,41 @@ export class Session {
         assertFocus()
         // A fresh sample and the risk vote are independent read-only work.
         // The approved input still needs its own post-review check.
+        const prevAx = a[axTarget]
         const [assessed] = await untilAbort(Promise.all([
           this.host.assessAction(a, task, signal),
           task.turn?.check(a),
         ]), signal)
-        a = assessed
+        if (prevAx && assessed && !assessed[axTarget]) a = action({ ...assessed, [axTarget]: prevAx })
+        else a = assessed
         signal.throwIfAborted()
       }
+      const axClick = isAxClick(a)
+      if (axClick) {
+        const resolved = resolveAxBinding(a, task.axContext)
+        if (!resolved || !task.axContext.lock(resolved.id)) throw new StalePlan('ax')
+      }
+      const axArea = task.axContext?.scope?.area
+      const protectedHit =
+        !axClick &&
+        cfg.desktop &&
+        clicks.has(a.name) &&
+        a.x != null &&
+        axArea != null &&
+        task.axContext.hitsProtected(toPoint(a, axArea))
+      const forceManual = axClick || protectedHit
       // A closed stream object can already be reviewed. The actuator is
       // still gated by final validation and the pre-dispatch scene check.
-      const review = needsReview(a, cfg) || (crossCheck && cfg.desktop)
+      const groupReview = cfg.taskReview && cfg.desktop && cfg.brain === 'single' && !task.local && !task.voice
+      const shareApproval = !forceManual && groupReview && focus != null && canShareTaskApproval(a)
+      // Only consecutive edits with the same known focus can share approval.
+      if (!shareApproval || task.approvedFocus !== focus) task.approvedFocus = undefined
+      const review = forceManual
+        ? true
+        : shareApproval
+          ? task.approvedFocus !== focus
+          : needsReview(a, cfg) || (crossCheck && cfg.desktop)
+      const recheckTarget = axClick || (review && task.evidence && clicks.has(a.name) && this.host.recheck)
       if (task.turn && a.name !== 'wait') {
         if (!cfg.fastDecision || !isInput(a)) await task.turn.check(a)
         signal.throwIfAborted()
@@ -667,7 +775,7 @@ export class Session {
         this.host.preview?.(a)
         signal.throwIfAborted()
         const start = performance.now()
-        const approval = this.ask(a, signal).then(() => {
+        const approval = this.ask(a, signal, { grouped: shareApproval, required: groupReview || forceManual }).then(() => {
           signal.throwIfAborted()
           this.host.timing?.('approval', start)
           if (crossCheck) this.update('thinking', '正在核对点击位置…', { checkingTarget: true })
@@ -688,12 +796,12 @@ export class Session {
           task.pending = modelBatch(suffix, task.adaptive && !cfg.guide, task.before, task.frame)
           signature = batchSignature(task)
         }
+        if (axClick && !resolveAxBinding(a, task.axContext)) throw new StalePlan('ax')
         if (a.name !== 'wait') {
           // The approval badge masks the point. Remove it before looking
           // there again. The native click checks below already do this and
           // wait for the compositor, so avoid a duplicate acquisition.
-          const nativeCheck = (cfg.fastDecision && isInput(a)) ||
-            (review && task.evidence && clicks.has(a.name) && this.host.recheck)
+          const nativeCheck = (cfg.fastDecision && isInput(a)) || recheckTarget
           if (!nativeCheck && task.turn.watcher && (review || suffix || crossCheck)) {
             if (task.turn.preview) {
               this.host.clearPreview?.()
@@ -714,13 +822,21 @@ export class Session {
         signal.throwIfAborted()
         const epoch = task.voiceEpoch
         if (guardVoice && !task.local) {
+          if (axClick && (task.evidence == null || typeof this.host.revalidatePlan !== 'function')) {
+            throw Error('缺少目标复检证据，已取消点击')
+          }
           assertFocus()
+          if (axClick) this.host.clearPreview?.()
           const current = await untilAbort(this.host.revalidatePlan(a, task, signal), signal)
           signal.throwIfAborted()
           if (!current) throw new StalePlan('revalidation')
-        } else if (review && task.evidence && clicks.has(a.name)) {
+        } else if (recheckTarget) {
+          if (axClick && (task.evidence == null || typeof this.host.recheck !== 'function')) {
+            throw Error('缺少目标复检证据，已取消点击')
+          }
           assertFocus()
-          await untilAbort(this.host.recheck?.(task.evidence, a, signal, cfg.speed === 'fast' && !cfg.localOcr), signal)
+          if (axClick) this.host.clearPreview?.()
+          await untilAbort(this.host.recheck(task.evidence, a, signal, cfg.speed === 'fast' && !cfg.localOcr), signal)
           signal.throwIfAborted()
         }
         if (!announced) this.update('running', describe(a), { kind: a.name })
@@ -732,6 +848,8 @@ export class Session {
         if (!guardVoice || (epoch === task.voiceEpoch && this.voiceHold?.task !== task)) break
       }
       assertFocus()
+      if (axClick && !resolveAxBinding(a, task.axContext)) throw new StalePlan('ax')
+      if (shareApproval && review) task.approvedFocus = focus
       // A takeover can discard an unapproved plan. Count the batch only at its first dispatch.
       if (signature !== undefined) {
         task.repeatedBatch = task.previousBatch === signature
@@ -760,14 +878,64 @@ export class Session {
         signal.throwIfAborted()
         dispatchEpoch = epoch
       } : undefined
+      let verifyAx
+      if (axClick) {
+        const resolved = resolveAxBinding(a, task.axContext)
+        if (!resolved) throw Error('无障碍目标绑定已失效')
+        const { ctx, id, binding } = resolved
+        const assertBinding = () => {
+          if (this.task !== task || task.axContext !== ctx || !resolveAxBinding(a, ctx)) {
+            throw Error('无障碍目标绑定已失效')
+          }
+        }
+        const runHitTest = typeof this.host.hitTest === 'function' ? this.host.hitTest.bind(this.host) : null
+        verifyAx = {
+          binding,
+          scope: ctx.scope,
+          assertBinding,
+          ...(runHitTest
+            ? {
+                hitTest(req, sig) {
+                  assertBinding()
+                  return runHitTest({ binding, ...req }, sig)
+                },
+              }
+            : {}),
+        }
+      } else if (
+        cfg.desktop &&
+        clicks.has(a.name) &&
+        !protectedHit &&
+        task.axContext?.protectedRects?.length > 0
+      ) {
+        const ctx = task.axContext
+        verifyAx = { checkProtected: (pt) => ctx.hitsProtected(pt) }
+      }
       if (a.name === 'wait') await delay(a.ms, signal)
-      else await this.host.perform(a, cfg, signal, () => {
-        // A new utterance can start during pointer travel or focus restore.
-        // Never send a key or mouse-down on the preceding approval then.
-        if (guardVoice && (dispatchEpoch !== task.voiceEpoch || this.voiceHold?.task === task))
-          throw Error('指令未确认，已暂停操作')
-        assertFocus()
-      }, beforePress)
+      else {
+        try {
+          await this.host.perform(
+            a,
+            cfg,
+            signal,
+            () => {
+              // A new utterance can start during pointer travel or focus restore.
+              // Never send a key or mouse-down on the preceding approval then.
+              if (guardVoice && (dispatchEpoch !== task.voiceEpoch || this.voiceHold?.task === task))
+                throw Error('指令未确认，已暂停操作')
+              if (axClick) verifyAx.assertBinding()
+              assertFocus()
+            },
+            beforePress,
+            verifyAx,
+          )
+        } finally {
+          if (axClick) {
+            task.axContext?.consume(a[axTarget].id)
+            task.axContext = null
+          }
+        }
+      }
       signal.throwIfAborted()
       if (!task.local && task.inputInFlight) {
         // Only a dispatched input advances the comparison baseline.
@@ -777,8 +945,10 @@ export class Session {
         if (cfg.fastDecision) this.host.recordAction(a, task)
         // Clicking into an inactive window can legitimately change focus.
         // Confirm its contents before proposing any follow-up keystrokes.
-        if (a.name === 'click' && task.pending.some(isInput) && focusChanged(this.host, focus))
-          task.pending = []
+        if (focusChanged(this.host, focus)) {
+          task.approvedFocus = undefined
+          if (a.name === 'click' && task.pending.some(isInput)) task.pending = []
+        }
       }
       task.inputInFlight = null
       task.history.push(a)

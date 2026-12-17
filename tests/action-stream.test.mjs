@@ -5,6 +5,7 @@ import { planChatVision } from '../desktop/chat-vision.mjs'
 import { planAnthropic } from '../desktop/anthropic.mjs'
 import { infer } from '../desktop/vision.mjs'
 import { Activity } from '../src/activity.mjs'
+import { createAxContext, isAxClick, resolveAxBinding, sameAction } from '../src/actions.mjs'
 
 const config = { deepseekKey: 'key-must-stay-private' }
 const image = 'data:image/jpeg;base64,AAAA'
@@ -517,4 +518,117 @@ test('requestPlan records elapsed request timing on HTTP errors, stream errors, 
   assert.equal(streamActivity.report().requests.length, 1)
   assert.equal(Number.isInteger(streamActivity.report().requests[0].ms), true)
   assert.equal(streamActivity.report().requests[0].usage, null)
+})
+
+function streamObservation() {
+  return {
+    observationId: 'obs-stream-1',
+    windowId: 'pid:10:win:1',
+    scope: { area: { x: 0, y: 0, width: 1000, height: 1000 } },
+    candidates: [
+      { id: 'c1', role: 'button', name: 'Save', context: 'Profile', x: 200, y: 300, width: 60, height: 30 },
+      { id: 'c2', role: 'button', name: 'Save', context: 'Billing', x: 200, y: 600, width: 60, height: 30 },
+    ],
+    bindings: {
+      c1: { id: 'c1', windowId: 'pid:10:win:1', role: 'button', name: 'Save', context: 'Profile', rawRect: { x: 170, y: 285, width: 60, height: 30 } },
+      c2: { id: 'c2', windowId: 'pid:10:win:1', role: 'button', name: 'Save', context: 'Billing', rawRect: { x: 170, y: 585, width: 60, height: 30 } },
+    },
+    protectedRects: [],
+  }
+}
+
+for (const mode of ['json', 'stream', 'fallback']) {
+  test('a late ' + mode + ' response cannot resolve c1 against the next AX observation', async () => {
+    const obs = streamObservation()
+    const previews = []
+    const request = {
+      ...task,
+      axContext: createAxContext(obs),
+      onStreamAction: mode === 'json' ? undefined : (a) => previews.push(a),
+    }
+    const reply = JSON.stringify({ actions: [{ name: 'click', target: 'c1' }] })
+    const send = (_, init) => {
+      const streaming = JSON.parse(init.body).stream
+      if (mode === 'json' || streaming) {
+        // Profile was removed while the reply was in flight. Billing is now c1.
+        request.axContext.invalidate()
+        request.axContext = createAxContext({
+          ...obs,
+          observationId: 'obs-stream-2',
+          candidates: [{ ...obs.candidates[1], id: 'c1' }],
+          bindings: { c1: { ...obs.bindings.c2, id: 'c1' } },
+        })
+      }
+      if (streaming && mode === 'fallback')
+        return Response.json({ error: { param: 'stream', code: 'unsupported_parameter' } }, { status: 422 })
+      return streaming ? sse(event(reply, 'stop') + done) : json(reply)
+    }
+    await assert.rejects(planDeepSeek(config, request, image, new AbortController().signal, send))
+    assert.deepEqual(previews, [])
+  })
+}
+
+test('streaming and plain JSON share one AX context, resolve same-name IDs, and reject invalid targets', async () => {
+  const obs = streamObservation()
+  const axContext = createAxContext(obs)
+
+  // Two same-name Save candidates: stream c2 and verify streamed & final carry identical AX binding.
+  const seen = []
+  const payload = JSON.stringify({ actions: [{ name: 'click', target: 'c2' }] })
+  const mid = payload.indexOf('"c2"') + 4
+  const source = live()
+  const pending = run(() => source.response, {
+    axContext,
+    onStreamAction: (candidate) => seen.push(candidate),
+  })
+  source.push(event(payload.slice(0, mid)))
+  await new Promise((resolve) => setImmediate(resolve))
+  source.push(event(payload.slice(mid), 'stop') + done)
+  const finalPlan = await pending
+  assert.equal(seen.length, 1)
+  assert.equal(finalPlan.length, 1)
+  assert.equal(isAxClick(seen[0]), true)
+  assert.equal(sameAction(seen[0], finalPlan[0]), true)
+  assert.equal(resolveAxBinding(finalPlan[0], axContext)?.id, 'c2')
+  assert.equal(finalPlan[0].x, 200)
+  assert.equal(finalPlan[0].y, 600)
+
+  // Unsupported streaming falls back once to plain JSON using the same axContext.
+  let attempts = 0
+  const fallback = await run(
+    (_, init) => {
+      attempts++
+      const parsed = JSON.parse(init.body)
+      return parsed.stream
+        ? Response.json({ error: { param: 'stream', code: 'unsupported_parameter' } }, { status: 422 })
+        : json(JSON.stringify({ actions: [{ name: 'click', target: 'c1' }] }))
+    },
+    { axContext },
+  )
+  assert.equal(attempts, 2)
+  assert.equal(resolveAxBinding(fallback[0], axContext)?.id, 'c1')
+  assert.equal(fallback[0].y, 300)
+
+  // Reject unknown/undisplayed ID, conflicting coordinates, and doubleClick + target in both SSE and JSON.
+  for (const bad of [
+    { name: 'click', target: 'c99' },
+    { name: 'click', target: 'c1', x: 999, y: 999 },
+    { name: 'doubleClick', target: 'c1' },
+  ]) {
+    const rawBad = JSON.stringify({ actions: [bad] })
+    for (const response of [sse(event(rawBad, 'stop') + done), json(rawBad)]) {
+      await assert.rejects(run(() => response, { axContext }))
+    }
+  }
+
+  // Reject duplicate IDs in observation even in SSE stream.
+  const dupCtx = createAxContext({
+    ...obs,
+    candidates: [
+      { id: 'c1', role: 'button', name: 'Save', x: 200, y: 300, width: 60, height: 30 },
+      { id: 'c1', role: 'button', name: 'Delete', x: 400, y: 300, width: 60, height: 30 },
+    ],
+  })
+  const rawC1 = JSON.stringify({ actions: [{ name: 'click', target: 'c1' }] })
+  await assert.rejects(run(() => sse(event(rawC1, 'stop') + done), { axContext: dupCtx }))
 })

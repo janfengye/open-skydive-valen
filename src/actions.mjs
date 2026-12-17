@@ -32,13 +32,21 @@ export const keys = new Set([
   'primary+shift+tab',
 ])
 
-// Only local code can bind an OCR observation to a click. Symbol keys survive
-// validation here but never enter JSON model prompts or saved task history.
+// Only local code can bind an OCR or AX observation to an action.
 export const ocrTarget = Symbol('OCR target')
+export const axTarget = Symbol('AX target')
+
+// Opaque AX references live in a module-private WeakMap so external JSON or
+// forged objects can never claim a trusted local binding, and non-enumerable
+// attachment keeps object spread / IPC / logs free of AX metadata.
+const axRefs = new WeakMap()
+const axContexts = new WeakSet()
 
 export const visibleOnly = new Set(['mark', 'arrow', 'draw', 'clear', 'wait', 'done'])
 const pointerActions = new Set(['move', 'click', 'doubleClick', 'rightClick', 'drag', 'mark', 'arrow'])
+const axSupportedGestures = new Set(['click', 'mark'])
 const colors = new Set(['blue', 'red', 'green', 'amber', 'white', 'black'])
+
 function number(n, min = 0, max = 1000) {
   if (!Number.isFinite(n) || n < min || n > max) throw Error('动作坐标或数值超出范围')
   return Math.round(n)
@@ -50,8 +58,187 @@ function string(s, max) {
   return s
 }
 
+function validRawRect(r) {
+  return (
+    !!r &&
+    Number.isFinite(r.x) &&
+    Number.isFinite(r.y) &&
+    Number.isFinite(r.width) &&
+    Number.isFinite(r.height) &&
+    r.width > 0 &&
+    r.height > 0
+  )
+}
+
+export function pointInRawRect(pt, rect) {
+  return (
+    validRawRect(rect) &&
+    pt.x >= rect.x &&
+    pt.x <= rect.x + rect.width &&
+    pt.y >= rect.y &&
+    pt.y <= rect.y + rect.height
+  )
+}
+
+function attachAxRef(targetAction, ref) {
+  if (!ref || !axRefs.has(ref)) throw Error('动作目标绑定无效')
+  Object.defineProperty(targetAction, axTarget, { value: ref, enumerable: false })
+  return targetAction
+}
+
+export function isAxContext(value) {
+  return Boolean(value && axContexts.has(value))
+}
+
+export function createAxContext(observation) {
+  if (
+    !observation ||
+    typeof observation !== 'object' ||
+    typeof observation.observationId !== 'string' ||
+    !observation.observationId.trim() ||
+    typeof observation.windowId !== 'string' ||
+    !observation.windowId.trim() ||
+    !Array.isArray(observation.candidates) ||
+    !observation.bindings ||
+    typeof observation.bindings !== 'object'
+  ) {
+    throw Error('无效的无障碍观测数据')
+  }
+
+  const observationId = observation.observationId
+  const scope = structuredClone(observation.scope ?? {})
+  const protectedRects = Array.isArray(observation.protectedRects)
+    ? observation.protectedRects.filter((p) => validRawRect(p?.rawRect)).map((p) => ({ rawRect: { ...p.rawRect } }))
+    : []
+
+  const counts = new Map()
+  for (const c of observation.candidates) {
+    if (typeof c?.id === 'string' && c.id) counts.set(c.id, (counts.get(c.id) ?? 0) + 1)
+  }
+  const displayed = new Map()
+  const tokens = new Map()
+  for (const c of observation.candidates) {
+    if (typeof c?.id !== 'string' || !c.id || counts.get(c.id) !== 1) continue
+    if (c.disabled === true) continue
+    if (!Number.isFinite(c.x) || !Number.isFinite(c.y)) continue
+    if (!Object.hasOwn(observation.bindings, c.id)) continue
+    const binding = observation.bindings[c.id]
+    if (
+      !binding ||
+      typeof binding !== 'object' ||
+      binding.id !== c.id ||
+      binding.windowId !== observation.windowId ||
+      !validRawRect(binding.rawRect)
+    ) {
+      continue
+    }
+    displayed.set(c.id, { candidate: c, binding })
+  }
+
+  let active = true
+  let lockedId = null
+  let consumed = false
+
+  const ctx = {
+    observationId,
+    windowId: observation.windowId,
+    scope,
+    protectedRects,
+    get active() {
+      return active
+    },
+    get lockedId() {
+      return lockedId
+    },
+    get consumed() {
+      return consumed
+    },
+    lookup(id) {
+      if (!active || consumed) return null
+      if (typeof id !== 'string' || !displayed.has(id)) return null
+      const entry = displayed.get(id)
+      let token = tokens.get(id)
+      if (!token) {
+        token = Object.freeze({ observationId, id })
+        axRefs.set(token, { ctx, id })
+        tokens.set(id, token)
+      }
+      return { ...entry, token }
+    },
+    lock(id) {
+      if (!active || consumed || !displayed.has(id)) return false
+      if (lockedId != null && lockedId !== id) return false
+      lockedId = id
+      return true
+    },
+    consume(id) {
+      if (!active || consumed) return false
+      if (lockedId != null && lockedId !== id) return false
+      consumed = true
+      active = false
+      displayed.clear()
+      tokens.clear()
+      return true
+    },
+    invalidate() {
+      active = false
+      consumed = true
+      lockedId = null
+      displayed.clear()
+      tokens.clear()
+    },
+    bindingFor(id) {
+      if (!active || consumed) return null
+      if (lockedId != null && lockedId !== id) return null
+      return displayed.get(id)?.binding ?? null
+    },
+    hitsProtected(point) {
+      return Boolean(point && protectedRects.some((p) => pointInRawRect(point, p.rawRect)))
+    },
+  }
+  axContexts.add(ctx)
+  return ctx
+}
+
+export function resolveAxBinding(a, expectedCtx) {
+  const ref = a?.[axTarget]
+  if (!ref) return null
+  const meta = axRefs.get(ref)
+  if (!meta) return null
+  if (expectedCtx && meta.ctx !== expectedCtx) return null
+  if (!meta.ctx.active || meta.ctx.consumed) return null
+  const binding = meta.ctx.bindingFor(meta.id)
+  if (!binding) return null
+  return { ctx: meta.ctx, id: meta.id, observationId: meta.ctx.observationId, binding }
+}
+
+export function isAxClick(a) {
+  return Boolean(a?.name === 'click' && a[axTarget] && axRefs.has(a[axTarget]))
+}
+
+export function sameAction(a, b) {
+  if (JSON.stringify(a) !== JSON.stringify(b)) return false
+  if (a?.[ocrTarget] !== b?.[ocrTarget]) return false
+  const refA = a?.[axTarget]
+  const refB = b?.[axTarget]
+  if (!refA && !refB) return true
+  if (!refA || !refB) return false
+  const metaA = axRefs.get(refA)
+  const metaB = axRefs.get(refB)
+  return Boolean(
+    metaA &&
+      metaB &&
+      metaA.ctx === metaB.ctx &&
+      metaA.id === metaB.id &&
+      refA.observationId === refB.observationId &&
+      refA.id === refB.id,
+  )
+}
+
 export function action(input) {
   if (!input || typeof input !== 'object' || typeof input.name !== 'string') throw Error('动作格式无效')
+  if (input.target !== undefined) throw Error('动作包含未解析的目标标识')
+  if (input[axTarget] !== undefined && !axRefs.has(input[axTarget])) throw Error('动作目标绑定无效')
   const a = { name: input.name }
   if (pointerActions.has(a.name)) {
     a.x = number(input.x)
@@ -114,21 +301,62 @@ export function action(input) {
   if (input.expectedEffect && !visibleOnly.has(a.name)) a.expectedEffect = string(input.expectedEffect, 240)
   if (input.review) a.review = string(input.review, 160)
   if (input[ocrTarget]) a[ocrTarget] = input[ocrTarget]
+  if (input[axTarget]) attachAxRef(a, input[axTarget])
   return a
 }
 
 // Resolve both the streamed proposal and the final plan against the same
-// local observation. A supplied control ID takes precedence over any x/y.
-export function modelAction(input, controls) {
-  if (!controls || input?.target == null || !['click', 'doubleClick', 'rightClick', 'mark'].includes(input.name))
-    return action(input)
-  const control = typeof input.target === 'string' && Object.hasOwn(controls, input.target) && controls[input.target]
-  if (!control || !Number.isFinite(control.x) || !Number.isFinite(control.y))
-    throw Error('模型返回了未知的画布控件')
-  return action({ ...input, x: control.x, y: control.y })
+// local observation. Canvas `controls` and desktop `axContext` stay isolated.
+export function modelAction(input, controls, axContext) {
+  if (!input || typeof input !== 'object' || typeof input.name !== 'string') throw Error('动作格式无效')
+  if (axContext != null && !isAxContext(axContext)) throw Error('无效的无障碍观测上下文')
+  const ax = axContext ?? (isAxContext(controls) ? controls : null)
+  const canvasControls = ax === controls ? null : controls
+
+  if (input.target != null) {
+    if (ax) {
+      if (!axSupportedGestures.has(input.name)) throw Error('当前动作不支持无障碍目标标识')
+      if (input.observationId != null && input.observationId !== ax.observationId) {
+        throw Error('无障碍观测标识不匹配')
+      }
+      const resolved = ax.lookup(input.target)
+      if (!resolved) throw Error('模型返回了未知或已失效的无障碍控件')
+      const { candidate, token } = resolved
+      if (input.x != null && (!Number.isFinite(input.x) || Math.round(input.x) !== Math.round(candidate.x))) {
+        throw Error('动作目标与坐标冲突')
+      }
+      if (input.y != null && (!Number.isFinite(input.y) || Math.round(input.y) !== Math.round(candidate.y))) {
+        throw Error('动作目标与坐标冲突')
+      }
+      const { target: _t, observationId: _o, ...rest } = input
+      const built = action({
+        ...rest,
+        x: candidate.x,
+        y: candidate.y,
+        ...(input.name === 'mark'
+          ? {
+              width: Number.isFinite(candidate.width) ? Math.max(4, Math.min(1000, candidate.width)) : undefined,
+              height: Number.isFinite(candidate.height) ? Math.max(4, Math.min(1000, candidate.height)) : undefined,
+            }
+          : {}),
+      })
+      return attachAxRef(built, token)
+    }
+    if (canvasControls && ['click', 'doubleClick', 'rightClick', 'mark'].includes(input.name)) {
+      const control =
+        typeof input.target === 'string' && Object.hasOwn(canvasControls, input.target) && canvasControls[input.target]
+      if (!control || !Number.isFinite(control.x) || !Number.isFinite(control.y)) {
+        throw Error('模型返回了未知的画布控件')
+      }
+      const { target: _t, ...rest } = input
+      return action({ ...rest, x: control.x, y: control.y })
+    }
+    throw Error('动作包含不支持或未解析的目标标识')
+  }
+  return action(input)
 }
 
-export function parseResult(response, controls) {
+export function parseResult(response, controls, axContext) {
   const raw = String(response)
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
@@ -142,7 +370,7 @@ export function parseResult(response, controls) {
   if (!Array.isArray(data?.actions) || !data.actions.length || data.actions.length > 8) {
     throw Error('每次必须返回 1 到 8 个动作')
   }
-  const list = data.actions.map((input) => modelAction(input, controls))
+  const list = data.actions.map((input) => modelAction(input, controls, axContext))
   if (list.slice(0, -1).some((a) => a.name === 'done')) throw Error('结束动作必须排在最后')
   return list
 }
@@ -181,12 +409,23 @@ export function describe(a) {
 
 export function needsReview(a, config) {
   if (!config.desktop || visibleOnly.has(a.name)) return false
-  if (a.review) return true
-  // Even after opting in to fast navigation, keystrokes and text are always reviewed.
+  if (a.review || isAxClick(a)) return true
+  // The fast-click setting never authorizes keyboard input or AX clicks.
   return (
     ['key', 'type', 'drag', 'rightClick', 'doubleClick'].includes(a.name) ||
     (a.name === 'click' && !config.fastClicks)
   )
+}
+
+const navigationKeys = new Set([
+  'tab', 'shift+tab', 'left', 'right', 'up', 'down', 'home', 'end', 'pageup', 'pagedown',
+  'primary+a',
+])
+
+export function canShareTaskApproval(a) {
+  // A foreground token cannot prove which window or button is under a click.
+  if (a.review || a[ocrTarget] || isAxClick(a)) return false
+  return a.name === 'type' || (a.name === 'key' && navigationKeys.has(a.key))
 }
 
 export function delay(ms, signal) {

@@ -765,6 +765,18 @@ input[type='checkbox'] {
   border-color: var(--blue);
   outline: 3px solid #205de819;
 }
+.setupLink {
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--blue);
+  font-size: 13px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+#providerKeyHint {
+  margin-bottom: 2px;
+}
 #connectionActions {
   display: flex;
   align-items: center;
@@ -778,11 +790,13 @@ input[type='checkbox'] {
 #testConnection {
   margin-left: auto;
 }
-#testResult {
+#testResult,
+#launchTestResult {
   color: #116340;
   line-height: 1.5;
 }
 #testResult[data-error='yes'],
+#launchTestResult[data-error='yes'],
 #connectionError,
 #voiceNote[data-error='yes'] {
   color: #b4362d;
@@ -1269,7 +1283,18 @@ body:not(.desktop) #status {
 .launchCheck {
   color: #506580;
 }
-#launchCredentials > label:first-child {
+.launchProviders {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.launchProviders button {
+  min-height: 36px;
+  padding: 4px 6px;
+  font-size: 13px;
+}
+#launchCredentials label[for='launchKey'] {
   font-weight: 600;
 }
 #launchKey {
@@ -1280,6 +1305,19 @@ body:not(.desktop) #status {
   border-radius: 10px;
   border: 1px solid #c6d4e6;
   margin: 8px 0;
+}
+#launchKeyHint,
+#launchTestNote {
+  color: #506580;
+  font-size: 12px;
+}
+.launchConnectionActions {
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-block: 5px;
+}
+.launchConnectionActions button {
+  font-size: 13px;
 }
 #launchKey::placeholder {
   color: #697c96;
@@ -1365,8 +1403,7 @@ body:not(.desktop) #status {
 }
 #launchVoice:hover,
 #launchUnlock:hover,
-#panelBrain:hover,
-#launchPractice:hover {
+#panelBrain:hover {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -1388,12 +1425,21 @@ body:not(.desktop) #status {
   font-size: 15px;
   white-space: normal;
 }
+.launchPractice {
+  margin-bottom: 20px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
 #launchPractice {
-  display: flex;
-  margin: 11px auto 0;
-  min-height: 32px;
+  width: 100%;
+  min-height: 40px;
+  font-size: 14px;
+}
+#launchPracticeHint {
+  margin-top: 5px;
   color: #506580;
-  font-size: 13px;
+  font-size: 12px;
+  text-align: center;
 }
 #pause:hover {
   background: #edf3ff;
@@ -1417,8 +1463,9 @@ body:not(.desktop) #status {
   #launchStart {
     margin-block: 9px;
   }
-  #launchPractice {
-    margin-top: 0;
+  .launchPractice {
+    margin-bottom: 12px;
+    padding-bottom: 8px;
   }
 }
 @media (max-width: 540px) {

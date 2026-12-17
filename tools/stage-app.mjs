@@ -24,6 +24,9 @@ const sources = {
   desktop: [
     'action-stream.mjs',
     'anthropic.mjs',
+    'ax-macos.mjs',
+    'ax-worker.mjs',
+    'ax.mjs',
     'bridge.mjs',
     'capture.mjs',
     'chat-vision.mjs',
@@ -52,6 +55,7 @@ const sources = {
     'jev-decision.mjs',
     'landmarks.mjs',
     'setup.mjs',
+    'single-instance.mjs',
     'speech-worker.mjs',
     'speech-pool.mjs',
     'speech.mjs',
@@ -64,7 +68,17 @@ const sources = {
     'windows.mjs',
     'x11.mjs',
   ],
-  src: ['actions.mjs', 'activity.mjs', 'canvas-state.mjs', 'fast.mjs', 'local.mjs', 'planning-turn.mjs', 'session.mjs', 'viewport.mjs'],
+  src: [
+    'actions.mjs',
+    'activity.mjs',
+    'canvas-state.mjs',
+    'fast.mjs',
+    'local.mjs',
+    'openai-models.mjs',
+    'planning-turn.mjs',
+    'session.mjs',
+    'viewport.mjs',
+  ],
   ui: [
     'activity.mjs',
     'app.mjs',
@@ -89,7 +103,7 @@ const sources = {
     'moon-art.mjs',
     'poster-file.mjs',
   ],
-  tools: ['voice-install.mjs'],
+  tools: ['voice-install.mjs', 'voice-download.mjs'],
   assets: ['icon.png'],
 }
 

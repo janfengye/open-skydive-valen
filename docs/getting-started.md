@@ -4,7 +4,7 @@
 
 ## 1. Edit a poster offline
 
-**No account, key, speech pack or desktop permissions needed.** v0.4.0 opens on the practice canvas. On `main`, choose **Open practice canvas**. The [standalone HTML](open-skydive.html?raw=true) supports in-page exercises only.
+**No account, key, speech pack or desktop permissions needed.** Launch 0.6.0 and choose **Open practice canvas**. The [standalone HTML](open-skydive.html?raw=true) supports in-page exercises only.
 
 Open **♫ Moon Beat → Poster**, paste this command and press Enter.
 
@@ -12,7 +12,7 @@ Open **♫ Moon Beat → Poster**, paste this command and press Enter.
 Make the poster butter yellow, move the date to August 24, and put the sticker on the record
 ```
 
-Check the yellow background, **08.24** and the sticker. **Export** saves an editable `.excalidraw` file. Click **×** to return. This exercise uses local rules. [Watch the recording](moon-beat/one-sentence.mp4?raw=true)
+Check the yellow background, **08.24** and the sticker. **Export** saves an editable `.excalidraw` file. Click **×** to return. This exercise uses local rules. [Watch the first-run recording](media/first-run-en.mp4?raw=true)
 
 ## 2. Find a departure time without an API key
 
@@ -21,13 +21,42 @@ Check the yellow background, **08.24** and the sticker. **Export** saves an edit
 3. Click the page to focus it. Enter `find then type "Sunset Ridge"` in the floating bar. Press Enter.
 4. Check the target window. **Approve** the Find shortcut and text separately. Look for “Sunset Ridge” highlighted beside **17:40**.
 
-**The selection limits screenshots and pointer targets. Keystrokes go to the focused window.** Choose **Cancel** for a wrong target. Move the mouse to pause, then click **Resume**. Press **Esc twice within one second** to exit. On `main`, one **Esc** stops the task and mutes the mic. Completed actions stay in effect.
+**The selection limits screenshots and pointer targets. Keystrokes go to the focused window.** Choose **Cancel** for a wrong target. Move the mouse to pause, then click **Resume**. Press **Esc twice within one second** to exit. One **Esc** stops the task and mutes the mic. Completed actions stay in effect.
+
+With desktop control and local shortcuts enabled, a direct request such as `Open https://example.com in Edge` sends that address to the installed browser. Model-proposed clicks and typing still follow the review settings.
 
 ## 3. Let a model see your screen
 
-**v0.4.0** — From the canvas, choose **Connect model**, select a provider, enter your key and choose **Test connection → Use connection**. Try **Practice canvas → Allow canvas screenshots**, enter `Circle Favorite` and check the circle.
+<a id="model-setup"></a>
 
-**[Current source build](../README.md#build)** — Click **Home** on the canvas. Start with **Single** to let one vision model plan the next step.
+### Configure your vision model
+
+From the practice canvas, click **Home** to return to the launch screen. The launch screen keeps **DeepSeek**, **OpenAI** and **Custom endpoint** available after you connect a model. Open **More settings → Model connection** to see all providers.
+
+- **DeepSeek Vision** is the default at first launch. The app selects DeepSeek V4.1 Flash (`deepseek-flash`) automatically. Click **Create a DeepSeek API key**, paste the key itself and click **Test connection**. You can also choose **DeepSeek Vision** in **Model connection**. [DeepSeek API keys](https://platform.deepseek.com/api_keys)
+- For **OpenAI**, click **OpenAI** at launch or select **OpenAI** in **Model connection**. Choose `gpt-6.1-terra` (default), `gpt-6-luna`, `gpt-6.2-sol`, or **Enter model ID**. Custom models need image input and JSON output on the Responses API. Paste the API key itself, usually beginning with `sk-`. Use a project with access to that model. Usage is billed through the API platform. [OpenAI API keys](https://platform.openai.com/api-keys)
+- For a third-party service, choose **Custom endpoint**. Enter its **Base URL** (for example, `https://api.example.com/v1`), exact **Model ID** and **API key**. Select the **API protocol** documented by the service. **Responses** uses `/v1/responses` for vision and **Chat Completions** uses `/v1/chat/completions`. The model must accept images and return JSON for desktop vision. Use HTTPS for public endpoints. HTTP is allowed on localhost and private IP addresses, but it sends the API key and request data unencrypted.
+- **Anthropic Claude**, **OpenRouter**, **Ollama** and **LM Studio** each have their own provider option. Start Ollama or LM Studio locally, enter the installed vision model ID and use the prefilled local URL. Leave the key blank if your local server allows it.
+
+**Upgrading from 0.5.0?** Check any OpenAI model ID you entered manually. If the model is unavailable, choose **OpenAI** at launch, select a model you can access, run **Test connection**, then choose **Apply connection**.
+
+### Test the connection and choose what to share
+
+1. In **Model connection**, click **Test connection**, then **Use connection** when the test passes. Official DeepSeek and OpenAI connections and custom **Chat Completions** endpoints are tested with a built-in image and a fixed text prompt. Other connection tests use text.
+2. Set **Target** to **Primary display**. Use **Select area** to limit screenshots to an area or leave the full primary display selected. Review the sharing scope, then click **Allow screenshots & control**. To share the full primary display from the DeepSeek launch form, click **Allow screenshots and desktop control** after the image test.
+3. With the field guide visible, try `Circle the start time`. Review each proposed click before approving.
+
+Keys last until you quit by default. If system encryption is available, you can choose to remember the key. Applying a new connection replaces any saved one. [Launch-time configuration](../.env.example)
+
+**Privacy** — Vision tasks share screenshots, commands, partial transcripts and recent actions with your provider. Enabling early location sends DeepSeek a screenshot when the mic opens. API fees may apply.
+
+<img src="media/launch-en.png" width="560" alt="Launch screen with Single, Dual, speech download and practice canvas">
+
+### Choose Single or Dual
+
+Start with **Single** to let one vision model plan the next step. Set the mode on the launch screen or under **Execution mode** in the controls.
+
+**Group keyboard approvals** is off by default. Enable it under **Speech and action options** for typed requests in **Single** mode. Choose **Allow typing** to approve consecutive text entry, Select All and navigation keys such as Tab or the arrow keys while the same app stays focused. Each click, Enter and any flagged action requires separate approval and ends the group. Switching apps, giving a new instruction or taking over also resets approval.
 
 **Dual** also sends workspace screenshots and speech transcripts to Valen 4B by default. It checks intent, targets, risk and visible results. A disagreement blocks the click. Desktop clicks still require your approval. Extra requests can add latency and cost.
 
@@ -35,19 +64,12 @@ For Jev, set `SKYDIVE_DUAL_DECIDER=jev` and your own `TYPESAFE_API_KEY` in the l
 
 During a task, say “Revise: keep the title but use the evening slot.” A recognized revision invalidates pending approvals and starts a new plan from the current screen. To use the original planner for the second click check, set `SKYDIVE_DUAL_DECIDER=planner` in `.env` and restart.
 
-**Choose what to share**
-
-- **Selected area** — Start with **More settings → Model connection**. Choose a provider, enter your key and click **Test connection → Use connection**. Choose **Select area**, check the selection and click **Allow screenshots & control**.
-- **Entire primary display** — Enter your **DeepSeek API key** on the launch screen. Verify the provider and click **Allow screenshots and desktop control**.
-
-With the field guide visible, try `Circle the start time`. Review each proposed click before approving.
-
-<img src="media/launch-en.png" width="560" alt="Current launch screen with Single, Dual, speech download and practice canvas">
-
-**Privacy** — The connection test sends a fixed text. Vision tasks share screenshots, commands, partial transcripts and recent actions with your provider. Enabling early location sends DeepSeek a screenshot when the mic opens. API fees may apply. Keys last until you quit by default. Applying a new connection replaces any saved one.
+**Upgrading from 0.4.0?** Speech recognition now runs locally. Install the speech pack to use the microphone. Direct audio connections to Gemini Live and OpenAI Realtime have been removed. If you saved a Gemini connection, choose a supported provider in **More settings → Model connection** and test the new connection.
 
 <details>
 <summary>Optional goal checks for DeepSeek Flash text mode</summary>
+
+Under **Custom endpoint**, the **Responses** option keeps the existing OCR text route for `deepseek-v4.1-flash` and its four-digit suffix variants. Choose **Chat Completions** to use image input with a compatible deployment of these models.
 
 When goal checks are enabled, the app can verify favorite, unfavorite and reset actions locally on the practice canvas. For other tasks the verifier evaluates the goal against current OCR text or canvas state while the planner prepares the next step. The planner continues on timeout or insufficient evidence. Checks are off by default. Enabling them uses Valen unless you configure `SKYDIVE_GOAL_DECIDER=jev` and `TYPESAFE_API_KEY`. In the original window, start a correction with `Revise:` while a task is active or paused.
 
@@ -55,7 +77,7 @@ When goal checks are enabled, the app can verify favorite, unfavorite and reset 
 
 ## 4. Optional English and Mandarin speech
 
-Choose **Set up speech → Download speech pack** on the canvas or **Download · 134 MB** on the new launch screen. Click the mic, allow access and speak. Click the waveform to stop. Audio stays local. On `main`, scrolling can start as you finish saying “Scroll down, then circle the start time.”
+Choose **Set up speech → Download speech pack** on the canvas or **Download · 134 MB** on the launch screen. Click the mic, allow access and speak. Click the waveform to stop. Audio stays local. Scrolling can start as you finish saying “Scroll down, then circle the start time.”
 
 <a id="demos"></a>
 
@@ -81,6 +103,6 @@ Choose **Set up speech → Download speech pack** on the canvas or **Download ·
 ## Troubleshooting
 
 - **Window won't respond.** macOS requires Accessibility and Screen Recording under Privacy & Security. Use a non-elevated window on Windows. Linux needs X11, libX11 and libXtst. Use the canvas on Wayland.
-- **Connection fails.** Check network access, key, quota and model permissions. A successful test only verifies a text response.
+- **Connection fails.** Check network access, the API key, quota and model permissions. If a compatible provider passes its text test but vision tasks fail, check image input and JSON output on the selected API route.
 - **Wrong target.** Narrow the selection while keeping nearby labels visible.
-- **Speech download fails.** Check GitHub access or [install offline](packaging.md#optional-speech-pack).
+- **Speech download fails.** Downloads use GitHub directly. If it is slow, [enable mirror selection or install offline](packaging.md#optional-speech-pack).

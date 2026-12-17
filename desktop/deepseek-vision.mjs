@@ -1,6 +1,6 @@
 import { parseResult } from '../src/actions.mjs'
 import { requestPlan } from './action-stream.mjs'
-import { instructions, requestText, reviewerInstructions } from './vision.mjs'
+import { instructions, requestText, reviewerInstructions, withScreenshotCoordinates } from './vision.mjs'
 import { enforceVerification, verifyOnly, verifyPrompt, voiceDraft, voiceIntent } from './voice-intent.mjs'
 
 // Use a smaller action vocabulary only for a complete, bounded one-step
@@ -108,7 +108,7 @@ async function requestImage(config, task, image, signal, send, indexing) {
     max_tokens: limit,
     response_format: { type: 'json_object' },
     messages: [
-      { role: 'system', content: prompt },
+      { role: 'system', content: withScreenshotCoordinates(prompt, task.screenshotSize) },
       {
         role: 'user',
         content: [
@@ -120,7 +120,7 @@ async function requestImage(config, task, image, signal, send, indexing) {
   }
   const tagStream = task.streamTag && task.landmarks && task.unit && !task.voice && !task.config.guide
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(indexing ? 4800 : 45000)])
-  let res, data
+  let res, data, axContext
   try {
     const request = (options) => send('https://api.deepseek.com/chat/completions', {
       method: 'POST',
@@ -129,7 +129,7 @@ async function requestImage(config, task, image, signal, send, indexing) {
       redirect: 'error',
       signal: deadline,
     })
-    ;({ res, data } = await requestPlan(task, deadline, request, {
+    ;({ res, data, axContext } = await requestPlan(task, deadline, request, {
       buffered: indexing || verifying,
       resolveTag: tagStream ? (text) => resolveTags(task, text, false)[0] : undefined,
       prepare: (candidate) => voiceReview(task, candidate),
@@ -149,7 +149,7 @@ async function requestImage(config, task, image, signal, send, indexing) {
   }
   if (task.landmarks) return resolveTags(task, text, indexing)
   if (indexing) return JSON.parse(text)?.controls
-  const actions = parseResult(text, task.controls)
+  const actions = parseResult(text, task.controls, axContext)
   // The normal path also handles unrecognized ASR and discarded drafts.
   // It must never give a less certain click a countdown or a review bypass.
   for (const candidate of actions) voiceReview(task, candidate)

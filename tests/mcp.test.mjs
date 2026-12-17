@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
+import manifest from '../package.json' with { type: 'json' }
 import { startBridge } from '../desktop/bridge.mjs'
-import { createBridgeClient, createMcpServer, TOOLS } from '../desktop/mcp.mjs'
+import { captureNative, createBridgeClient, createMcpServer, TOOLS } from '../desktop/mcp.mjs'
 import { askValen, decisionsUrl, locateWithValen } from '../desktop/valen-decision.mjs'
 import { Session } from '../src/session.mjs'
 
@@ -79,6 +80,7 @@ test('MCP server handles initialize, tools/list, observe, locate, decide and saf
 
   const init = await server.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
   assert.equal(init.result.serverInfo.name, 'open-skydive')
+  assert.equal(init.result.serverInfo.version, manifest.version)
   assert.equal(await server.handleMessage({ jsonrpc: '2.0', method: 'notifications/initialized' }), null)
 
   const listed = await server.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
@@ -449,4 +451,129 @@ test('MCP stdio transport parses newline-delimited JSON-RPC frames cleanly', asy
     { jsonrpc: '2.0', id: 10, result: {} },
   )
   assert.equal(replies.find((r) => r.id === null)?.error?.code, -32700)
+})
+
+test('captureNative enables Per-Monitor-V2 DPI awareness, windowsHide, escaping and readFile abort on Windows', async () => {
+  const ac = new AbortController()
+  const file = "C:\\Users\\O'Brien\\AppData\\Local\\Temp\\open-skydive-mcp-test.jpg"
+  const calls = {}
+  const removed = []
+  const data = await captureNative(ac.signal, {
+    platform: 'win32',
+    file,
+    exec: async (cmd, args, opts) => {
+      calls.exec = { cmd, args, opts }
+    },
+    read: async (target, opts) => {
+      calls.read = { target, opts }
+      return Buffer.from('jpeg-bytes')
+    },
+    remove: async (target) => {
+      removed.push(target)
+    },
+  })
+
+  assert.equal(calls.exec.cmd, 'powershell')
+  assert.deepEqual(calls.exec.args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-Command'])
+  assert.equal(calls.exec.opts.windowsHide, true)
+  assert.equal(calls.exec.opts.signal, ac.signal)
+  assert.equal(calls.exec.opts.timeout, 10000)
+
+  const ps = calls.exec.args[3]
+  const dpiDefIdx = ps.indexOf('SetProcessDpiAwarenessContext((IntPtr)(-4))')
+  const dpiFallbackIdx = ps.indexOf('SetProcessDPIAware()', dpiDefIdx)
+  const dpiEnableIdx = ps.indexOf('[SkyDpi]::Enable();')
+  const formsIdx = ps.indexOf('Add-Type -AssemblyName System.Windows.Forms,System.Drawing;')
+  const boundsIdx = ps.indexOf('[System.Windows.Forms.Screen]::PrimaryScreen.Bounds')
+  assert.ok(dpiDefIdx >= 0, 'expected Per-Monitor-V2 DPI P/Invoke')
+  assert.ok(dpiFallbackIdx > dpiDefIdx, 'expected SetProcessDPIAware fallback')
+  assert.ok(dpiEnableIdx > dpiFallbackIdx, 'expected DPI shim to be enabled after Add-Type')
+  assert.ok(dpiEnableIdx < formsIdx && formsIdx < boundsIdx, 'expected DPI awareness before WinForms Screen bounds')
+  assert.ok(
+    ps.includes("$bmp.Save('C:\\Users\\O''Brien\\AppData\\Local\\Temp\\open-skydive-mcp-test.jpg',[System.Drawing.Imaging.ImageFormat]::Jpeg);"),
+    'expected single quotes in temp path to be escaped',
+  )
+
+  assert.equal(calls.read.target, file)
+  assert.equal(calls.read.opts.signal, ac.signal)
+  assert.equal(data, `data:image/jpeg;base64,${Buffer.from('jpeg-bytes').toString('base64')}`)
+  assert.deepEqual(removed, [file])
+})
+
+test('captureNative forwards abort signal to readFile and always cleans up temp file on error or abort', async () => {
+  const file = 'C:\\Temp\\cap-cleanup.jpg'
+
+  // Exec failure cleans up temp file without reading.
+  const removedOnExecErr = []
+  let readCalled = false
+  await assert.rejects(
+    captureNative(undefined, {
+      platform: 'win32',
+      file,
+      exec: async () => {
+        throw Error('powershell failed')
+      },
+      read: async () => {
+        readCalled = true
+        return Buffer.alloc(0)
+      },
+      remove: async (target) => {
+        removedOnExecErr.push(target)
+      },
+    }),
+    /powershell failed/,
+  )
+  assert.equal(readCalled, false)
+  assert.deepEqual(removedOnExecErr, [file])
+
+  // Abort during readFile rejects cleanly and still removes temp file.
+  const ac = new AbortController()
+  const removedOnAbort = []
+  await assert.rejects(
+    captureNative(ac.signal, {
+      platform: 'win32',
+      file,
+      exec: async () => {
+        ac.abort(Error('cancelled during capture'))
+      },
+      read: async (_target, opts) => {
+        opts.signal.throwIfAborted()
+        return Buffer.alloc(0)
+      },
+      remove: async (target) => {
+        removedOnAbort.push(target)
+      },
+    }),
+    /cancelled during capture/,
+  )
+  assert.deepEqual(removedOnAbort, [file])
+
+  // Non-Windows file-based paths (darwin, linux scrot fallback) also forward signal to readFile and clean up.
+  for (const [platform, execFn] of [
+    ['darwin', async () => {}],
+    [
+      'linux',
+      async (cmd) => {
+        if (cmd === 'import') throw Error('import missing')
+      },
+    ],
+  ]) {
+    const sig = new AbortController().signal
+    let seenSignal
+    const cleaned = []
+    await captureNative(sig, {
+      platform,
+      file: '/tmp/cap.jpg',
+      exec: execFn,
+      read: async (_target, opts) => {
+        seenSignal = opts.signal
+        return Buffer.from('ok')
+      },
+      remove: async (target) => {
+        cleaned.push(target)
+      },
+    })
+    assert.equal(seenSignal, sig)
+    assert.deepEqual(cleaned, ['/tmp/cap.jpg'])
+  }
 })

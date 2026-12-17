@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { isLoopbackUrl } from './chat-vision.mjs'
+import { isLoopbackUrl, isPrivateNetworkUrl } from './chat-vision.mjs'
+import { tesseractEnv } from './ocr.mjs'
 import { modelFiles } from './speech.mjs'
 
 const execFileAsync = promisify(execFile)
@@ -23,12 +24,12 @@ function checkNode(version = process.versions.node) {
   }
 }
 
-async function checkTesseract(exec, env) {
+async function checkTesseract(exec, env, platform) {
   try {
     const { stdout } = await exec('tesseract', ['--list-langs'], {
       timeout: 3000,
       windowsHide: true,
-      env: { PATH: env.PATH, LD_LIBRARY_PATH: env.LD_LIBRARY_PATH, TESSDATA_PREFIX: env.TESSDATA_PREFIX },
+      env: tesseractEnv(env, platform),
     })
     const langs = String(stdout)
       .split(/\r?\n/)
@@ -58,7 +59,7 @@ async function checkTesseract(exec, env) {
   }
 }
 
-function checkPlatformPermissions(platform, env, systemPreferences) {
+function checkPlatformPermissions(platform, env, systemPreferences, arch) {
   if (platform === 'darwin') {
     if (systemPreferences) {
       const trusted = Boolean(systemPreferences.isTrustedAccessibilityClient?.(false))
@@ -122,12 +123,26 @@ function checkPlatformPermissions(platform, env, systemPreferences) {
       },
     ]
   }
+  if (platform === 'win32') {
+    const ok = arch === 'x64' || arch === 'arm64'
+    return [
+      {
+        id: 'display',
+        label: 'Desktop Driver',
+        status: ok ? 'ok' : 'warn',
+        detail: ok ? `Windows Win32 driver (${arch})` : `unsupported Windows architecture (${arch})`,
+        fix: ok
+          ? ''
+          : 'Windows desktop control requires 64-bit Windows (x64 or arm64); practice canvas works without it.',
+      },
+    ]
+  }
   return [
     {
       id: 'display',
       label: 'Desktop Driver',
-      status: platform === 'win32' ? 'ok' : 'warn',
-      detail: platform === 'win32' ? 'Windows Win32 driver' : `unsupported (${platform})`,
+      status: 'warn',
+      detail: `unsupported (${platform})`,
       fix: '',
     },
   ]
@@ -137,7 +152,7 @@ function checkModels(config) {
   const ready = []
   if (config?.deepseekKey) ready.push('DeepSeek Vision')
   if (config?.anthropicKey) ready.push(`Anthropic (${config.anthropicModel || 'claude-sonnet-4-5'})`)
-  if (config?.chatUrl && (config.chatKey || isLoopbackUrl(config.chatUrl)))
+  if (config?.chatUrl && (config.chatKey || isLoopbackUrl(config.chatUrl) || isPrivateNetworkUrl(config.chatUrl)))
     ready.push(`Chat (${config.chatModel || 'local'} @ ${config.chatUrl.origin})`)
   if (config?.token) ready.push(`Responses (${config.model})`)
   if (config?.valenUrl) ready.push(`Valen (${config.valenModel || 'valen-2b'})`)
@@ -152,6 +167,7 @@ function checkModels(config) {
 
 export async function runDoctor({
   platform = process.platform,
+  arch = process.arch,
   nodeVersion = process.versions.node,
   env = process.env,
   systemPreferences = null,
@@ -162,8 +178,8 @@ export async function runDoctor({
   const voiceReady = Boolean(checkVoice(config?.voicePath || env.SKYDIVE_ASR_DIR))
   const checks = [
     checkNode(nodeVersion),
-    ...checkPlatformPermissions(platform, env, systemPreferences),
-    await checkTesseract(exec, env),
+    ...checkPlatformPermissions(platform, env, systemPreferences, arch),
+    await checkTesseract(exec, env, platform),
     {
       id: 'speech',
       label: 'Offline Speech Pack',

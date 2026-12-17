@@ -23,6 +23,7 @@ if (process.env.SKYDIVE_TEST_NO_SANDBOX === '1') flags.push('--no-sandbox')
 const app = await _electron.launch({
   executablePath: exe || createRequire(import.meta.url)('electron'),
   args: exe ? flags : [...flags, '.'],
+  chromiumSandbox: process.env.SKYDIVE_TEST_SANDBOX === '1',
 })
 try {
   const win = await app.firstWindow()
