@@ -14,9 +14,11 @@ export const keys = new Set([
   'end',
   'pageup',
   'pagedown',
+  'shift+enter',
   'shift+tab',
   'primary+a',
   'primary+c',
+  'primary+x',
   'primary+z',
   'primary+shift+z',
   'primary+f',
@@ -24,6 +26,7 @@ export const keys = new Set([
   'primary+i',
   'primary+u',
   'primary+s',
+  'primary+k',
   'primary+l',
   'primary+t',
   'primary+shift+t',
@@ -36,6 +39,8 @@ export const keys = new Set([
 export const ocrTarget = Symbol('OCR target')
 export const observedLabel = Symbol('observed label')
 export const axTarget = Symbol('AX target')
+// Only the local decision provider binding can grant this to a proposal.
+export const lowRiskClick = Symbol('Low-risk click')
 
 // Opaque AX references live in a module-private WeakMap so external JSON or
 // forged objects can never claim a trusted local binding, and non-enumerable
@@ -44,6 +49,24 @@ const axRefs = new WeakMap()
 const axContexts = new WeakSet()
 
 export const visibleOnly = new Set(['mark', 'arrow', 'draw', 'clear', 'wait', 'done'])
+const modelOutputErrors = new Set([
+  '模型没有返回有效的 JSON 动作，已停止',
+  '每次必须返回 1 到 8 个动作',
+  '结束动作必须排在最后',
+  '动作格式无效',
+  '动作坐标或数值超出范围',
+  '文字为空、过长或含有控制字符',
+  '不支持这个按键组合',
+  '未知的动作类型',
+  '滚动距离不能为零',
+  '线条需要 2 到 100 个点',
+  '无效的消息发送动作',
+  '模型流式响应无效',
+])
+
+export function isModelOutputError(error) {
+  return Boolean(error && modelOutputErrors.has(error.message))
+}
 const pointerActions = new Set(['move', 'click', 'doubleClick', 'rightClick', 'drag', 'mark', 'arrow'])
 const axSupportedGestures = new Set(['click', 'mark'])
 const colors = new Set(['blue', 'red', 'green', 'amber', 'white', 'black'])
@@ -320,14 +343,18 @@ export function action(input) {
       a.height = number(input.height ?? 100, 4)
       a.shape = ['box', 'label'].includes(input.shape) ? input.shape : 'circle'
       break
-    case 'scroll':
-      a.dy = number(input.dy, -1200, 1200)
-      if (!a.dy) throw Error('滚动距离不能为零')
+    case 'scroll': {
+      const dy = input.dy == null ? 0 : number(input.dy, -1200, 1200)
+      const dx = input.dx == null ? 0 : number(input.dx, -1200, 1200)
+      if (!dy && !dx) throw Error('滚动距离不能为零')
+      if (dy || input.dy != null) a.dy = dy
+      if (dx) a.dx = dx
       if (input.x != null || input.y != null) {
         a.x = number(input.x)
         a.y = number(input.y)
       }
       break
+    }
     case 'type':
       a.text = string(input.text, 500)
       break
@@ -350,6 +377,11 @@ export function action(input) {
   }
   if (input.expectedEffect && !visibleOnly.has(a.name)) a.expectedEffect = string(input.expectedEffect, 240)
   if (input.review) a.review = string(input.review, 160)
+  if (input.messageReview !== undefined) {
+    if (a.name !== 'click' && !(a.name === 'key' && a.key === 'enter')) throw Error('无效的消息发送动作')
+    const { recipient, text } = input.messageReview ?? {}
+    a.messageReview = { recipient: string(recipient, 160), text: string(text, 2500) }
+  }
   if (input[ocrTarget]) a[ocrTarget] = input[ocrTarget]
   if (input[observedLabel]) a[observedLabel] = input[observedLabel]
   if (input[axTarget]) attachAxRef(a, input[axTarget])
@@ -448,7 +480,11 @@ export function describe(a) {
   }
   if (a.name === 'type') return '输入 “' + a.text + '”'
   if (a.name === 'key') return '按下 ' + a.key
-  if (a.name === 'scroll') return a.dy > 0 ? '向下滚动' : '向上滚动'
+  if (a.name === 'scroll') {
+    if (a.dx && !a.dy) return a.dx > 0 ? '向右滚动' : '向左滚动'
+    if (a.dx && a.dy) return (a.dy > 0 ? '向下' : '向上') + (a.dx > 0 ? '向右' : '向左') + '滚动'
+    return a.dy > 0 ? '向下滚动' : '向上滚动'
+  }
   if (a.name === 'done') return a.text
   return (
     names[a.name] +
@@ -460,8 +496,8 @@ export function describe(a) {
 
 export function needsReview(a, config) {
   if (!config.desktop || visibleOnly.has(a.name)) return false
-  if (a.review || isAxClick(a)) return true
-  // The fast-click setting never authorizes keyboard input or AX clicks.
+  if (a.review || a.messageReview || isAxClick(a)) return true
+  // The fast-click setting never authorizes keyboard input, message sends, or AX clicks.
   return (
     ['key', 'type', 'drag', 'rightClick', 'doubleClick'].includes(a.name) ||
     (a.name === 'click' && !config.fastClicks)
@@ -470,13 +506,21 @@ export function needsReview(a, config) {
 
 const navigationKeys = new Set([
   'tab', 'shift+tab', 'left', 'right', 'up', 'down', 'home', 'end', 'pageup', 'pagedown',
-  'primary+a',
+  'backspace', 'primary+a', 'primary+f', 'primary+k',
 ])
+const ordinaryActions = new Set(['click', 'doubleClick', 'rightClick', 'move', 'scroll'])
+const safeAutoKeys = new Set([...navigationKeys, 'escape', 'primary+c', 'primary+z', 'primary+shift+z'])
 
 export function canShareTaskApproval(a) {
   // A foreground token cannot prove which window or button is under a click.
-  if (a.review || a[ocrTarget] || isAxClick(a)) return false
+  if (a.review || a.messageReview || a[ocrTarget] || isAxClick(a)) return false
   return a.name === 'type' || (a.name === 'key' && navigationKeys.has(a.key))
+}
+
+export function canAutoRunOrdinary(a) {
+  if (!a || a.review || a.messageReview || a[ocrTarget] || isAxClick(a)) return false
+  if (ordinaryActions.has(a.name) || a.name === 'type') return true
+  return a.name === 'key' && safeAutoKeys.has(a.key)
 }
 
 export function delay(ms, signal) {

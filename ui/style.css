@@ -605,6 +605,20 @@ footer {
   user-select: text;
   white-space: pre-wrap;
 }
+#approvedApp {
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 7px;
+  padding: 3px 9px;
+  border-radius: 12px;
+  color: #19654c;
+  background: #e4f5ee;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 #feedback #indicator {
   width: 9px;
   height: 9px;
@@ -674,6 +688,10 @@ textarea {
   border-radius: 8px;
   padding: 6px 9px;
   max-width: 63%;
+}
+select {
+  min-width: 0;
+  text-overflow: ellipsis;
 }
 textarea {
   resize: vertical;
@@ -802,10 +820,12 @@ input[type='checkbox'] {
 #testResult[data-error='yes'],
 #launchTestResult[data-error='yes'],
 #connectionError,
-#voiceNote[data-error='yes'] {
+#voiceNote[data-error='yes'],
+#updateNote[data-error='yes'] {
   color: #b4362d;
 }
 #voiceNote,
+#updateNote,
 #incrementalNote,
 #axNote {
   font-size: 12px;

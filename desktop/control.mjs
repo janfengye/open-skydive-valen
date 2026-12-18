@@ -55,14 +55,16 @@ export class Control {
     if (!this.panel.isFocused()) {
       const id = this.driver.foreground()
       if (id) this.target = id
+      this.events.focus?.(id)
     }
+    const moved = distance(current, prior)
     const unexpected =
-      distance(current, prior) > 1 &&
+      moved > 1 &&
       !this.synthetic?.some((p) => performance.now() - p.time < 100 && distance(p, current) <= 2)
     const down = current.buttons && !prior.buttons && !this.held
     const typing = current.typing && !this.panel.isFocused()
     if (unexpected || (down && !onPanel) || typing) {
-      this.events.user({ onPanel, changedFocus: (down && !onPanel) || typing })
+      this.events.user({ onPanel, changedFocus: (down && !onPanel) || typing, moved })
     }
   }
 
@@ -211,7 +213,7 @@ export class Control {
       this.assertDisplay()
       guard(this.sample)
       assertFocus?.()
-      return this.driver.wheel(a.dy)
+      return a.dx ? this.driver.wheel(a.dy ?? 0, a.dx) : this.driver.wheel(a.dy)
     }
     const button = a.name === 'rightClick' ? 'right' : 'left'
     for (let count = 1; count <= (a.name === 'doubleClick' ? 2 : 1); count++) {

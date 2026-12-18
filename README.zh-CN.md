@@ -45,7 +45,23 @@
 | Windows · x64 | [下载 EXE](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/Open-Skydive-0.6.0-windows-x64.exe) | 运行安装程序，再从「开始」菜单打开 **Open Skydive**。安装程序未签名，系统可能显示 SmartScreen 提示。 |
 | Debian / Ubuntu · x64 | [下载 DEB](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/open-skydive_0.6.0_amd64.deb) | 安装后从应用菜单打开 **Open Skydive**。控制桌面需要 X11。 |
 
-[0.6.0 全部下载](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.0) · [SHA-256 校验和](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/SHA256SUMS.txt) · [安装和排障](docs/packaging.md) · [历史版本](https://github.com/Valen-Team/open-skydive/releases)
+[0.6.0 全部下载](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.0) · [SHA-256 校验和](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/SHA256SUMS.txt) · [代码签名策略](docs/packaging.md#code-signing-policy) · [隐私策略](#privacy) · [安装和排障](docs/packaging.md) · [历史版本](https://github.com/Valen-Team/open-skydive/releases)
+
+终端一行命令安装（自动校验 Release 的 SHA-256 摘要后落盘）：
+
+```sh
+# macOS（Apple 芯片）或 Linux（x64）
+curl -fsSL https://raw.githubusercontent.com/Valen-Team/open-skydive/main/scripts/install.sh | sh
+
+# macOS Homebrew 安装
+brew tap valen-team/skydive https://github.com/Valen-Team/open-skydive
+brew install --cask valen-team/skydive/open-skydive
+```
+
+```powershell
+# Windows（64 位 PowerShell）
+irm https://raw.githubusercontent.com/Valen-Team/open-skydive/main/scripts/install.ps1 | iex
+```
 
 <a id="first-run"></a>
 
@@ -80,7 +96,7 @@
 
 <a id="privacy"></a>
 
-**数据与费用**　使用视觉模型时，服务商会收到截图、指令、转写片段和近期操作，可能计费。若开启提前定位，打开麦克风时就会向 DeepSeek 发送一张主屏截图。[模型配置、权限与排障](docs/getting-started.zh-CN.md) · [环境变量](.env.example)
+**隐私策略、数据与费用**　Open Skydive 不含遥测采集，除非由用户明确触发或配置，不会向外部网络传输信息。连接视觉模型后，所选服务商会收到截图、指令、转写片段和近期操作，可能计费；若开启提前定位，打开麦克风时就会向 DeepSeek 发送一张主屏截图。[隐私策略](https://valen-team.github.io/zh-Hans/open-skydive/start/models-and-privacy/#privacy-policy) · [代码签名策略](docs/packaging.md#code-signing-policy) · [模型配置、权限与排障](docs/getting-started.zh-CN.md) · [环境变量](.env.example)
 
 <a id="build"></a>
 

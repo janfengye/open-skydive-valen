@@ -26,7 +26,7 @@ export function supportsAxTree({ platform = process.platform, env = process.env 
 export function nativePlanner(slot, provider, screenshotSize) {
   const run = planners.get(slot)
   if (!run || !provider || provider.textOnly) throw Error('所选模型不支持原生视觉')
-  const usesCoordinates = slot === 'chat' || slot === 'deepseek'
+  const usesCoordinates = slot === 'primary' || slot === 'alternate' || slot === 'chat' || slot === 'deepseek'
   return (task, frame, signal) => {
     const size = usesCoordinates && task.config.desktop && !task.landmarks && !task.verifyingGoal && screenshotSize?.(frame)
     return run(provider, size ? { ...task, screenshotSize: size } : task, frame, signal)
@@ -81,8 +81,9 @@ export function executionSettings(options, config, textVerifier = false, fastDec
     axTree,
     verifyGoal: !!(options.verifyGoal && textVerifier && provider.textOnly && !options.guide),
     reviseGoal: !!(vision && !options.guide && (provider.textOnly || fastDecision)),
-    fastClicks: desktop && !dual && options.fastClicks === true,
+    fastClicks: desktop && (!dual || fastDecision) && options.fastClicks === true,
     taskReview: desktop && vision && !options.guide && options.taskReview === true,
+    autoOrdinary: desktop && vision && !dual && !options.guide && options.autoOrdinary === true,
     countdown: !dual && options.countdown !== false,
   }
   settings.incremental = !axTree && vision && !settings.verifyGoal && (options.incremental ?? native) === true
@@ -94,7 +95,8 @@ export function executionSettings(options, config, textVerifier = false, fastDec
     desktop &&
     !settings.guide &&
     options.prelocate === true
-  if (settings.continuous || settings.taskReview) settings.fastClicks = settings.countdown = false
+  if (settings.continuous || (settings.taskReview && dual && !fastDecision)) settings.fastClicks = false
+  if (settings.continuous || settings.taskReview || settings.autoOrdinary) settings.countdown = false
   return settings
 }
 
@@ -123,7 +125,8 @@ async function readTarget(plan, task, image, signal) {
     landmarks: task.landmarks,
     label: task.label,
   }
-  const limit = AbortSignal.any([signal, AbortSignal.timeout(4500)])
+  const timeoutMs = !unit && task.config.desktop && !task.voice && !task.flow && !task.landmarks ? 14000 : 4500
+  const limit = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
   let result
   try {
     result = await plan(read, image, limit)

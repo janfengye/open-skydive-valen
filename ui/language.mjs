@@ -10,6 +10,8 @@ const translations = {
   '未观察到界面变化，无法确认操作结果，请检查屏幕':
     'No visible change detected. Check the screen to confirm the result.',
   请允许使用麦克风并重试: 'Allow microphone access and try again.',
+  麦克风: 'Microphone',
+  系统默认: 'System default',
   解锁已保存的连接: 'Unlock saved connection',
   请指定向上或向下滚动: 'Please specify scroll up or down.',
   滚动距离不能为负数: 'Use a positive scroll distance.',
@@ -20,10 +22,19 @@ const translations = {
   语音分步执行: 'Act as you speak',
   '边说边执行，点击需确认。': 'Steps can run as you speak. Clicks need approval.',
   合并确认连续键盘输入: 'Group keyboard approvals',
+  '自动执行常规操作（仅发送与高风险前确认）': 'Auto-run routine steps (confirm send & risky actions only)',
+  '文字指令的点击、输入和常规快捷键将自动执行；发送、Enter、拖拽、无障碍控件和高风险操作仍需确认。':
+    'Typed tasks run clicks, typing and routine shortcuts automatically. Send, Enter, drag, accessibility and flagged actions still require review.',
   允许连续输入: 'Allow typing',
+  已允许连续输入: 'Typing allowed',
   确认点击并允许输入: 'Confirm click and allow typing',
-  '允许本条指令在当前应用连续输入文字和使用导航键。点击、提交和提示复核的动作需另行确认。':
-    'Allow consecutive typing and navigation keys in this app for this request. Approve clicks, submissions and flagged actions separately.',
+  确认发送消息: 'Review message',
+  确认发送: 'Send message',
+  收件人: 'Recipient',
+  '允许本条指令在当前应用连续输入文字和使用导航键。需复核的点击和提交将另行确认。':
+    'Allow consecutive typing and navigation keys in this app for this request. Clicks and submissions that need review are confirmed separately.',
+  '双脑判定低风险并核对位置后可直接单击。':
+    'Dual mode can click directly after checking the risk and target.',
   '文字指令可合并确认连续输入。每次点击都需确认。':
     'Typed requests can group keyboard approvals. Each click needs approval.',
   '核对后确认点击。': 'Review clicks before approving them.',
@@ -66,6 +77,16 @@ const translations = {
   '同一模型独立核对点击位置，共用密钥，可能额外计费。':
     'The same model checks clicks independently in a second request. One key, possible extra cost.',
   本地中英语音: 'Local speech · EN / ZH',
+  软件更新: 'Updates',
+  检查更新: 'Check for updates',
+  '正在检查…': 'Checking…',
+  重启并更新: 'Restart to update',
+  查看新版本: 'View release',
+  自动检查更新: 'Check for updates automatically',
+  当前已是最新版本: 'You are on the latest version.',
+  '检查或下载更新失败，请稍后重试': 'Could not check or download the update. Try again later.',
+  '更新包校验未通过，请重新检查更新': 'Update checksum failed. Check for updates again.',
+  暂无可安装的更新: 'No update is ready to install.',
   已就绪: 'Ready',
   '从 GitHub 下载，仅用文字可跳过': 'Download from GitHub. Optional for typed commands.',
   下载失败: 'Download failed',
@@ -73,6 +94,7 @@ const translations = {
     'Send DeepSeek one main screen image when I open the mic, before I speak, to find controls early',
   '当前连接使用明文 HTTP。': ' This connection uses unencrypted HTTP.',
   允许截图并开启桌面控制: 'Allow screenshots and desktop control',
+  '允许截图并仅绘制标注（不点击或输入）': 'Allow screenshots and draw annotations only (no clicking or typing)',
   进入练习画布: 'Open practice canvas',
   '无需 API 密钥或桌面权限。': 'No API key or desktop permissions needed.',
   切换执行模式: 'Change execution mode',
@@ -406,6 +428,18 @@ export function t(text) {
   const anthropic = /^Anthropic 请求失败 \(HTTP (\d+)\)/.exec(text)
   if (anthropic)
     return 'Anthropic request failed (HTTP ' + anthropic[1] + '). Check the API key, access and quota.'
+  const roundPause = /^已完成 (\d+) 轮操作，请确认进度后点「继续执行」$/.exec(text)
+  if (roundPause)
+    return 'Completed ' + roundPause[1] + ' rounds. Check progress and click Resume to continue.'
+  const stepPause = /^已完成 (\d+) 步操作，请确认进度后点「继续执行」$/.exec(text)
+  if (stepPause)
+    return 'Completed ' + stepPause[1] + ' steps. Check progress and click Resume to continue.'
+  const roundCap = /^已达到 (\d+) 轮上限，请重新下令$/.exec(text)
+  if (roundCap)
+    return 'Reached the ' + roundCap[1] + '-round limit. Start a new command to continue.'
+  const stepCap = /^已达到 (\d+) 步上限，请重新下令$/.exec(text)
+  if (stepCap)
+    return 'Reached the ' + stepCap[1] + '-step limit. Start a new command to continue.'
   const verbs = {
     点击: 'Click',
     双击: 'Double-click',
@@ -421,9 +455,15 @@ export function t(text) {
     滚动: 'Scroll',
     向上滚动: 'Scroll up',
     向下滚动: 'Scroll down',
+    向左滚动: 'Scroll left',
+    向右滚动: 'Scroll right',
+    向上向左滚动: 'Scroll up-left',
+    向上向右滚动: 'Scroll up-right',
+    向下向左滚动: 'Scroll down-left',
+    向下向右滚动: 'Scroll down-right',
   }
   return text.replace(
-    /^(点击|双击|右击|移动|标注|绘制|拖动|按下|输入|画箭头|等待|滚动|向上滚动|向下滚动)(?= |$)/,
+    /^(点击|双击|右击|移动|标注|绘制|拖动|按下|输入|画箭头|等待|滚动|向上向左滚动|向上向右滚动|向下向左滚动|向下向右滚动|向上滚动|向下滚动|向左滚动|向右滚动)(?= |$)/,
     (v) => verbs[v],
   )
 }

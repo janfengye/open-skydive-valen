@@ -7,8 +7,8 @@ import { showReport } from './activity.mjs'
 import { icons } from './icons.mjs'
 import { ink } from './ink.mjs'
 import { anchors, bounds, canvasControls, perform, setupLab, cancelLab } from './lab.mjs'
-import { createLaunch, preferredBrain, preferredTaskReview, dualDisclosure, axDisclosure, axSlotSupported } from './launch.mjs'
-import { openMic, endMic } from './media.mjs'
+import { createLaunch, preferredAutoOrdinary, preferredBrain, preferredTaskReview, dualDisclosure, axDisclosure, axSlotSupported } from './launch.mjs'
+import { openMic, endMic, listMicrophones } from './media.mjs'
 
 const $ = (id) => document.getElementById(id)
 const field = $('prompt')
@@ -20,8 +20,25 @@ let caps = {},
   reviewId,
   region = null,
   settingsOpen = false
+const MIC_DEVICE_KEY = 'micDeviceId'
+function readSavedMicDeviceId() {
+  try {
+    const value = localStorage.getItem(MIC_DEVICE_KEY)
+    return typeof value === 'string' && value.trim() && value.trim() !== 'default' ? value.trim() : ''
+  } catch {
+    return ''
+  }
+}
+function saveMicDeviceId(id) {
+  try {
+    if (id) localStorage.setItem(MIC_DEVICE_KEY, id)
+    else localStorage.removeItem(MIC_DEVICE_KEY)
+  } catch {}
+}
 let acting,
   micOn = false,
+  micDeviceId = native ? readSavedMicDeviceId() : '',
+  micListRun = 0,
   voiceReady = false,
   retryHint = '',
   compactVoice = false,
@@ -30,6 +47,7 @@ let acting,
   desktopFromLaunch = false,
   probeVersion = 0,
   voiceState = 'idle',
+  updateState = null,
   hideTimer,
   countdownTimer
 const local = native
@@ -173,6 +191,10 @@ function render(state) {
     $('status').textContent = prefix + t(state.text)
     $('status').title = state.text
   }
+  const badge = $('approvedApp')
+  badge.hidden = !state.approvedApp
+  badge.textContent = state.approvedApp ? t('已允许连续输入') + ' · ' + state.approvedApp : ''
+  badge.title = badge.textContent
   reviewId = state.id
   $('review').hidden = !review
   $('resume').hidden = phase !== 'paused'
@@ -180,9 +202,12 @@ function render(state) {
   if (review) {
     const ms = state.countdownMs > 0 ? state.countdownMs : 0
     const groupedLabel = state.kind === 'click' ? '确认点击并允许输入' : '允许连续输入'
-    $('allow').textContent = t(state.taskReview ? groupedLabel : ms ? '立即执行' : '确认执行')
-    if (state.taskReview) {
-      $('why').textContent = t('允许本条指令在当前应用连续输入文字和使用导航键。点击、提交和提示复核的动作需另行确认。')
+    $('allow').textContent = t(state.messageReview ? '确认发送' : state.taskReview ? groupedLabel : ms ? '立即执行' : '确认执行')
+    if (state.messageReview) {
+      const { recipient, text } = state.messageReview
+      $('why').textContent = t('收件人') + ' · ' + recipient + '\n' + text
+    } else if (state.taskReview) {
+      $('why').textContent = t('允许本条指令在当前应用连续输入文字和使用导航键。需复核的点击和提交将另行确认。')
     } else if (ms) {
       const deadline = performance.now() + ms
       const tick = () => {
@@ -371,6 +396,7 @@ function notice() {
   const area = desktop ? (region ? (en ? 'the selection' : '所选区域') : t('整个主屏')) : t('练习画布')
   $('quickBox').hidden = !desktop
   $('voiceBox').hidden = !native
+  $('micDeviceBox').hidden = !native
   $('voiceNote').hidden = $('voiceBox').hidden || (caps.voice && voiceState !== 'ready')
   $('ocrBox').hidden = !desktop || mode !== 'local'
   $('regionBox').hidden = !desktop
@@ -400,15 +426,27 @@ function notice() {
   $('axNote').textContent = canAx
     ? axDisclosure(caps, { modelName: model?.model, endpoint: axEndpoint, area })
     : ''
+  $('autoOrdinaryBox').hidden = !desktop || !model || dual || $('guide').checked
+  const autoOrdinary = !$('autoOrdinaryBox').hidden && $('autoOrdinary').checked
   $('taskReviewBox').hidden = !desktop || !model || $('guide').checked
   const groupReview = !$('taskReviewBox').hidden && $('taskReview').checked
-  $('fastClicks').disabled = dual || $('continuous').checked || groupReview
+  const fastDual = dual && mode !== 'valen' && !!caps.fastDecider
+  $('fastClicks').disabled = (dual && !fastDual) || $('continuous').checked
   if ($('fastClicks').disabled) $('fastClicks').checked = false
   $('fastBox').hidden = !desktop || $('guide').checked || $('fastClicks').disabled
   const parts = []
   if (dual && !$('guide').checked) parts.push(dualDisclosure(mode !== 'valen' && caps.fastDecider))
   if (desktop && $('continuous').checked && !$('guide').checked) parts.push(t('边说边执行，点击需确认。'))
-  if (groupReview) parts.push(t('文字指令可合并确认连续输入。每次点击都需确认。'))
+  if (autoOrdinary) {
+    parts.push(t('文字指令的点击、输入和常规快捷键将自动执行；发送、Enter、拖拽、无障碍控件和高风险操作仍需确认。'))
+  } else if (groupReview && !($('fastClicks').checked && fastDual))
+    parts.push(
+      $('fastClicks').checked && !dual
+        ? en
+          ? 'Typed tasks share typing approval in the same app and run ordinary clicks without prompting. Send, Enter and flagged actions still require review.'
+          : '文字指令可在当前应用合并确认连续输入，普通单击免确认。发送、Enter 和高风险操作仍需确认。'
+        : t('文字指令可合并确认连续输入。每次点击都需确认。'),
+    )
   if (desktop && $('guide').checked) parts.push(t('只在屏幕上标注，不点击或输入。1 秒内双按 Esc 退出。'))
   else if (desktop)
     parts.push(
@@ -495,7 +533,9 @@ function notice() {
         ? 'Runs against your local server with no API key required.'
         : '连接本机本地模型服务，无需 API 密钥。',
     )
-  if (!$('fastBox').hidden && $('fastClicks').checked)
+  if (!$('fastBox').hidden && $('fastClicks').checked && fastDual)
+    parts.push(t('双脑判定低风险并核对位置后可直接单击。'))
+  if (!$('fastBox').hidden && $('fastClicks').checked && !fastDual)
     parts.push(
       en
         ? 'Unreviewed clicks may submit or delete data. OCR clicks still require approval.'
@@ -558,11 +598,13 @@ function showSettings(desktop = cfg.desktop) {
   $('settings').scrollTop = 0
   $('fastClicks').checked = cfg.fastClicks
   $('taskReview').checked = preferredTaskReview()
+  $('autoOrdinary').checked = preferredAutoOrdinary()
   $('verifyGoal').checked = cfg.verifyGoal === true
   $('incremental').checked = cfg.incremental === true && (vision || desktop === cfg.desktop)
   $('continuous').checked = cfg.continuous === true && vision
   $('axTree').checked = cfg.axTree === true && desktop === cfg.desktop
   notice()
+  refreshMicDevices()
 }
 function closeSettings() {
   settingsOpen = false
@@ -607,6 +649,20 @@ function endListening() {
   refresh()
 }
 
+async function refreshMicDevices() {
+  if (!native) return
+  const run = ++micListRun
+  const devices = await listMicrophones()
+  if (run !== micListRun) return
+  const select = $('micDevice')
+  const options = [new Option(t('系统默认'), '')]
+  devices.forEach((device, index) => {
+    options.push(new Option(device.label || `${t('麦克风')} ${index + 1}`, device.deviceId))
+  })
+  select.replaceChildren(...options)
+  select.value = micDeviceId && devices.some((d) => d.deviceId === micDeviceId) ? micDeviceId : ''
+}
+
 function openSpeechSetup() {
   if (!settingsOpen) showSettings()
   $('voiceBox').scrollIntoView({ block: 'center' })
@@ -628,12 +684,23 @@ async function listen() {
     voiceReady = false
     const rate = await call('mic', inStudio ? 'studio' : true)
     if (settingsOpen || studio.active !== inStudio) return call('mic', false)
-    if (rate && (await openMic(rate))) {
+    if (
+      rate &&
+      (await openMic(rate, {
+        deviceId: micDeviceId,
+        onFallback() {
+          micDeviceId = ''
+          saveMicDeviceId('')
+          $('micDevice').value = ''
+        },
+      }))
+    ) {
       if (settingsOpen || studio.active !== inStudio) {
         endMic()
         return call('mic', false)
       }
       micOn = true
+      refreshMicDevices()
       if (inStudio) studio.status(t(voiceReady ? '正在聆听…' : '正在准备语音…'))
       refresh()
     }
@@ -738,6 +805,9 @@ function event(op, data) {
         listen()
       }
       break
+    case 'updateStatus':
+      refreshUpdate(data)
+      break
   }
 }
 
@@ -760,6 +830,7 @@ if (native) {
   document.querySelector('.traffic').hidden = false
   native.listen(event)
   caps = await call('boot')
+  updateState = caps.updater || null
   const formatKey = (key) =>
     caps.platform === 'darwin'
       ? key.replaceAll('Alt+', '⌥ + ').replaceAll('Control+', '⌃ + ')
@@ -936,6 +1007,57 @@ function refreshModels() {
       ? ' Saving or unlocking may ask for Keychain access.'
       : '保存或解锁时，系统可能会请求访问钥匙串。'
   refreshVoice()
+  refreshUpdate()
+}
+
+function refreshUpdate(next = updateState) {
+  updateState = next
+  const box = $('updateBox')
+  const autoBox = $('autoUpdateBox')
+  const note = $('updateNote')
+  const badge = $('updateBadge')
+  if (!native || !next) {
+    box.hidden = autoBox.hidden = note.hidden = badge.hidden = true
+    return
+  }
+  box.hidden = autoBox.hidden = false
+  $('autoUpdate').checked = next.autoCheck !== false
+  $('updateLabel').textContent = (en ? 'Updates · v' : '软件更新 · v') + next.currentVersion
+  const busy = next.phase === 'checking' || next.phase === 'downloading'
+  $('checkUpdate').disabled = busy
+  $('checkUpdate').textContent = t(next.phase === 'checking' ? '正在检查…' : '检查更新')
+  const actionable = next.phase === 'ready' || next.phase === 'available'
+  $('applyUpdate').hidden = !actionable
+  $('applyUpdate').textContent = t(next.phase === 'ready' ? '重启并更新' : '查看新版本')
+  badge.hidden = !actionable || cfg.desktop
+  badge.textContent =
+    next.phase === 'ready'
+      ? (en ? 'Update v' : '更新 v') + next.latestVersion
+      : (en ? 'New v' : '新版本 v') + next.latestVersion
+  note.dataset.error = next.phase === 'error' ? 'yes' : 'no'
+  if (next.phase === 'downloading') {
+    const pct = Number.isFinite(next.progress) ? ` (${next.progress}%)` : ''
+    note.textContent = (en ? `Downloading v${next.latestVersion} and verifying SHA-256…` : `正在下载并校验 v${next.latestVersion}…`) + pct
+    note.hidden = false
+  } else if (next.phase === 'ready') {
+    note.textContent = en
+      ? `v${next.latestVersion} verified and ready. Restart to finish updating.`
+      : `v${next.latestVersion} 已校验就绪，点击「重启并更新」完成安装。`
+    note.hidden = false
+  } else if (next.phase === 'available') {
+    note.textContent = en
+      ? `v${next.latestVersion} is available on GitHub Releases.`
+      : `发现新版本 v${next.latestVersion}，可前往发布页下载更新。`
+    note.hidden = false
+  } else if (next.phase === 'up-to-date') {
+    note.textContent = t('当前已是最新版本')
+    note.hidden = false
+  } else if (next.phase === 'error') {
+    note.textContent = t(next.error || '检查或下载更新失败，请稍后重试')
+    note.hidden = false
+  } else {
+    note.hidden = true
+  }
 }
 if (native) {
   launch = createLaunch({
@@ -1188,7 +1310,30 @@ if (native) {
     if ($('doctorBox').open) loadDoctor()
   }
   $('refreshDoctor').onclick = loadDoctor
+  $('checkUpdate').onclick = () => {
+    call('checkUpdate').then(refreshUpdate).catch(report)
+  }
+  $('applyUpdate').onclick = () => {
+    call('applyUpdate').then(refreshUpdate).catch(report)
+  }
+  $('autoUpdate').onchange = () => {
+    call('setAutoUpdate', $('autoUpdate').checked).then(refreshUpdate).catch(report)
+  }
+  $('updateBadge').onclick = () => {
+    if (!settingsOpen) showSettings()
+    $('updateBox').scrollIntoView({ block: 'center' })
+    if (!$('applyUpdate').hidden) $('applyUpdate').focus()
+  }
   $('setupVoice').onclick = openSpeechSetup
+  $('micDevice').onchange = () => {
+    micDeviceId = $('micDevice').value
+    saveMicDeviceId(micDeviceId)
+  }
+  $('advanced').ontoggle = () => {
+    if ($('advanced').open) refreshMicDevices()
+  }
+  navigator.mediaDevices?.addEventListener?.('devicechange', refreshMicDevices)
+  refreshMicDevices()
   $('launchVoice').onclick = $('downloadVoice').onclick = async () => {
     voiceState = 'loading'
     refreshVoice()
@@ -1241,6 +1386,7 @@ $('apply').onclick = async () => {
       guide: $('guide').checked,
       fastClicks: !$('fastBox').hidden && $('fastClicks').checked,
       taskReview: !$('taskReviewBox').hidden && $('taskReview').checked,
+      autoOrdinary: !$('autoOrdinaryBox').hidden && $('autoOrdinary').checked,
       axTree,
       continuous,
       prelocate: !axTree && continuous && canPrelocate() && $('prelocate').checked,
@@ -1250,6 +1396,8 @@ $('apply').onclick = async () => {
     })
     if (!$('taskReviewBox').hidden)
       localStorage.setItem('groupKeyboardApproval', $('taskReview').checked ? 'on' : 'off')
+    if (!$('autoOrdinaryBox').hidden)
+      localStorage.setItem('autoOrdinary', $('autoOrdinary').checked ? 'on' : 'off')
     if (!$('launch').hidden && !cfg.desktop) launch.show(false)
   } catch (e) {
     closeSettings()
@@ -1307,7 +1455,7 @@ $('brain').onchange = () => {
   $('axTree').checked = false
   notice()
 }
-for (const id of ['fastClicks', 'taskReview', 'verifyGoal', 'quick']) $(id).onchange = notice
+for (const id of ['fastClicks', 'taskReview', 'autoOrdinary', 'verifyGoal', 'quick']) $(id).onchange = notice
 $('instructions').oninput = notice
 $('guide').onchange = () => {
   $('continuous').checked = false
@@ -1390,7 +1538,7 @@ for (const b of $('ideas').children) b.onclick = () => submit(b.dataset.prompt)
 document.addEventListener('pointerdown', (e) => {
   if (
     settingsOpen &&
-    !e.target.closest('#settings,#config,#connection,#computer,#more,#launchSettings,#panelBrain')
+    !e.target.closest('#settings,#config,#connection,#computer,#more,#launchSettings,#panelBrain,#updateBadge')
   )
     closeSettings()
 })

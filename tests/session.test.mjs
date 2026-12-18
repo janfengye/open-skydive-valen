@@ -542,6 +542,7 @@ for (const brain of ['single', 'dual']) test(brain + ' groups typing with its pr
   const rechecked = [], verified = []
   const { session, actions, states } = harness({
     focusToken: () => 'browser',
+    focusName: (focus) => focus === 'browser' ? 'Firefox' : null,
     async plan(task) {
       await task.observeAfterInput(async () => String(task.rounds), String)
       task.recordEvidence({ id: task.rounds })
@@ -567,10 +568,16 @@ for (const brain of ['single', 'dual']) test(brain + ' groups typing with its pr
     await reviewAfter(2)
     assert.equal(session.state.taskReview, true)
     assert.equal(session.state.kind, 'click')
+    const approved = states.filter((s) => s.approvedApp)
+    assert.deepEqual(approved.filter((s) => s.phase === 'running').map((s) => s.kind), ['click', 'key', 'type', 'key'])
+    assert(approved.some((s) => s.phase === 'thinking'))
+    assert(approved.every((s) => s.approvedApp === 'Firefox'))
+    assert.equal(session.state.approvedApp, undefined)
     assert.deepEqual(actions, [click, select, type, tab])
     session.review(session.state.id, true)
     await reviewAfter(3)
     assert.equal(session.state.review, flagged.review)
+    assert.equal(session.state.approvedApp, undefined)
     assert.equal(session.state.taskReview, undefined)
     session.review(session.state.id, true)
     await reviewAfter(4)
@@ -588,12 +595,176 @@ for (const brain of ['single', 'dual']) test(brain + ' groups typing with its pr
   }
 })
 
+
+test('chat navigation and drafting can proceed before a separate, cancellable send confirmation', async () => {
+  for (const brain of ['single', 'dual']) {
+    const messageReview = { recipient: 'Design team', text: 'Test draft.' }
+    const compose = { ...click, y: 770 }
+    const type = { name: 'type', text: messageReview.text }
+    const send = brain === 'single'
+      ? { name: 'click', x: 910, y: 840, messageReview }
+      : { name: 'key', key: 'enter', messageReview }
+    const actionsByRound = [[compose, type], [send], [done]]
+    const { session, actions, states } = harness({
+      focusToken: () => 'chat',
+      async plan(task) {
+        await task.observeAfterInput(async () => String(task.rounds), String)
+        task.setReviewer(() => {})
+        return actionsByRound[task.rounds - 1]
+      },
+    }, { ...taskReviewConfig, brain, continuous: false, fastClicks: true, countdown: true })
+    const work = session.submit('Send “Test draft.” to Design team')
+    try {
+      await tick()
+      assert.equal(session.state.taskReview, true)
+      const composeId = session.state.id
+      session.review(composeId, true)
+      await tick()
+      assert.deepEqual(actions, [compose, type])
+      assert.equal(session.state.phase, 'review')
+      assert.deepEqual(session.state.messageReview, messageReview)
+      assert.equal(session.state.taskReview, undefined)
+      assert.equal(session.state.countdownMs, 0)
+      assert.equal(states.filter((s) => s.phase === 'review').length, 2)
+      session.review(composeId, true)
+      await tick()
+      assert.deepEqual(actions, [compose, type])
+      session.review(session.state.id, brain === 'dual')
+      await work
+      assert.deepEqual(actions, brain === 'dual' ? [compose, type, send] : [compose, type])
+      assert.equal(session.state.phase, brain === 'dual' ? 'done' : 'idle')
+    } finally {
+      session.stop()
+      await work
+    }
+  }
+})
+
+async function draftPlan(task) {
+  await task.observeAfterInput(async () => String(task.rounds), String)
+  return task.history.length ? [done] : [click, { name: 'type', text: 'draft' }]
+}
+
+test('grouped typing publishes the app before dispatch and clears it on completion or interruption', async () => {
+  for (const end of ['done', 'takeOver', 'stop', 'error', 'switch']) {
+    const gate = Promise.withResolvers()
+    const { session, states } = harness({
+      focusToken: () => 42,
+      focusName: (id) => id === 42 ? '  Notes  ' : null,
+      async plan(task) {
+        await task.observeAfterInput(async () => String(task.rounds), String)
+        return task.history.length ? [done] : [{ name: 'type', text: 'draft' }]
+      },
+      perform() {
+        assert.equal(session.state.approvedApp, 'Notes')
+        return gate.promise
+      },
+    }, taskReviewConfig)
+    const work = session.submit('Fill the note')
+    await tick()
+    assert.equal(session.state.approvedApp, undefined)
+    session.review(session.state.id, true)
+    await tick()
+    assert.equal(session.state.approvedApp, 'Notes')
+    if (end === 'switch') {
+      session.observeFocus(42)
+      assert.equal(session.state.approvedApp, 'Notes')
+      session.observeFocus(43)
+      assert.equal(states.at(-1).approvedApp, undefined)
+      session.observeFocus(42)
+      assert.equal(session.task.approvedFocus, undefined)
+    } else if (end === 'takeOver' || end === 'stop') {
+      session[end]()
+      assert.equal(states.at(-1).approvedApp, undefined)
+    }
+    if (end === 'error') gate.reject(Error('input failed'))
+    else gate.resolve()
+    await work
+    assert.equal(session.state.phase, ({ takeOver: 'paused', stop: 'idle', error: 'error' })[end] ?? 'done')
+    assert.equal(session.state.approvedApp, undefined)
+  }
+})
+
+for (const timing of ['during capture', 'between captures']) test('focus change ' + timing + ' clears approval before planning', async () => {
+  let focus = 42
+  let duringPlan
+  const { session } = harness({
+    focusToken: () => focus,
+    focusName: () => 'Notes',
+    async plan(task) {
+      await task.observeAfterInput(async () => {
+        if (task.rounds === 2 && focus === 42) {
+          if (timing === 'during capture') focus = 43
+          else {
+            setImmediate(() => { focus = 43 })
+            return '1' // Unchanged first sample forces a delayed retry.
+          }
+        }
+        return String(task.rounds)
+      }, String)
+      if (task.rounds === 1) return [click]
+      duringPlan = session.state
+      return [done]
+    },
+  }, taskReviewConfig)
+  const work = session.submit('Fill the note')
+  await tick()
+  session.review(session.state.id, true)
+  await work
+  assert.equal(duringPlan.phase, 'thinking')
+  assert.equal(duringPlan.approvedApp, undefined)
+  assert.equal(session.state.phase, 'done')
+})
+
+test('returning to the same app during revalidation cannot revive grouped approval', async () => {
+  const { session, actions } = harness({
+    focusToken: () => 42,
+    focusName: () => 'Notes',
+    plan: draftPlan,
+    assessAction: (a) => a,
+    recordAction() {},
+    revalidatePlan(a) {
+      if (a.name === 'type') {
+        session.observeFocus(43)
+        session.observeFocus(42)
+      }
+      return true
+    },
+  }, { ...taskReviewConfig, fastDecision: true })
+  const work = session.submit('Fill the note')
+  await tick()
+  session.review(session.state.id, true)
+  await work
+  assert.deepEqual(actions, [click])
+  assert.equal(session.state.approvedApp, undefined)
+  assert.equal(session.state.phase, 'error')
+})
+
+test('missing or unusable app names never expose focus tokens or change grouped approval', async () => {
+  for (const focusName of [undefined, () => null, () => ' ', () => '42', () => { throw Error('unavailable') }]) {
+    const { session, actions, states } = harness({
+      focusToken: () => 42,
+      focusName,
+      plan: draftPlan,
+    }, taskReviewConfig)
+    const work = session.submit('Fill the note')
+    await tick()
+    session.review(session.state.id, true)
+    await work
+    assert.equal(session.state.phase, 'done', session.state.text)
+    assert.equal(actions.length, 2)
+    assert.equal(states.filter((s) => s.phase === 'review').length, 1)
+    assert(states.every((s) => s.approvedApp === undefined))
+  }
+})
+
 test('a different focus owner or takeover requires fresh task approval', async () => {
   let focus = 'first-window'
   const tab = { name: 'key', key: 'tab' }
   const typed = { name: 'type', text: 'sample' }
-  const { session, actions } = harness({
+  const { session, actions, states } = harness({
     focusToken: () => focus,
+    focusName: () => 'Notes',
     async plan(task) {
       await task.observeAfterInput(async () => String(task.rounds), String)
       return task.history.length ? [typed] : [tab]
@@ -609,6 +780,9 @@ test('a different focus owner or takeover requires fresh task approval', async (
   session.review(session.state.id, true)
   await tick()
   assert.equal(session.state.taskReview, true)
+  const approved = states.findIndex((s) => s.approvedApp === 'Notes')
+  assert(approved >= 0)
+  assert(states.slice(approved + 1).every((s) => !s.approvedApp))
   assert.deepEqual(actions, [tab])
   const staleId = session.state.id
   session.takeOver()
@@ -1518,4 +1692,555 @@ test('protectedRects click does not start grouped keyboard approval or relax ris
     { name: 'click', groupKeyboard: false },
     { name: 'type', groupKeyboard: true },
   ])
+})
+
+test('single mode fastClicks with taskReview prompts once before batch typing, skips ordinary clicks, and still guards send', async () => {
+  const messageReview = { recipient: 'Alex', text: 'Hello' }
+  const openSearch = { name: 'click', x: 145, y: 33 }
+  const typeQuery = { name: 'type', text: 'Alex' }
+  const pickHit = { name: 'click', x: 560, y: 210 }
+  const focusComposer = { name: 'click', x: 600, y: 800 }
+  const typeBody = { name: 'type', text: 'Hello' }
+  const send = { name: 'click', x: 970, y: 960, messageReview }
+  const plans = [
+    [openSearch, typeQuery],
+    [pickHit],
+    [focusComposer, typeBody],
+    [send],
+    [done],
+  ]
+  const { session, actions, states } = harness({
+    focusToken: () => 'feishu',
+    async plan(task) {
+      await task.observeAfterInput(async () => String(task.rounds), String)
+      return plans[task.rounds - 1]
+    },
+  }, { ...taskReviewConfig, brain: 'single', continuous: false, fastClicks: true, countdown: false })
+  const work = session.submit('Message Alex Hello')
+  try {
+    await tick()
+    assert.equal(session.state.phase, 'review')
+    assert.equal(session.state.taskReview, true)
+    assert.deepEqual(actions, [])
+    session.review(session.state.id, true)
+    await tick()
+    assert.equal(session.state.phase, 'review')
+    assert.deepEqual(session.state.messageReview, messageReview)
+    assert.equal(session.state.countdownMs, 0)
+    assert.deepEqual(actions, [openSearch, typeQuery, pickHit, focusComposer, typeBody])
+    assert.equal(states.filter((s) => s.phase === 'review').length, 2)
+    session.review(session.state.id, true)
+    await work
+    assert.deepEqual(actions, [openSearch, typeQuery, pickHit, focusComposer, typeBody, send])
+    assert.equal(session.state.phase, 'done')
+  } finally {
+    session.stop()
+    await work
+  }
+})
+
+
+test('streamed leading click waits for its batched type before deciding initial task approval', async () => {
+  const openSearch = { name: 'click', x: 145, y: 33 }
+  const typeQuery = { name: 'type', text: 'Alex' }
+  const { session, actions } = harness({
+    focusToken: () => 'feishu',
+    async plan(task, signal) {
+      await task.observeAfterInput(async () => String(task.rounds), String)
+      if (task.rounds === 1) {
+        return task.streamActions(async (notify) => {
+          notify(openSearch, 0)
+          await new Promise((r) => setTimeout(r, 15))
+          notify(typeQuery, 1)
+          return [openSearch, typeQuery]
+        }, signal)
+      }
+      return [done]
+    },
+  }, { ...taskReviewConfig, brain: 'single', continuous: false, fastClicks: true, countdown: false })
+  const work = session.submit('Find Alex')
+  try {
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(session.state.phase, 'review')
+    assert.equal(session.state.taskReview, true)
+    assert.deepEqual(actions, [])
+    session.review(session.state.id, true)
+    await work
+    assert.deepEqual(actions, [openSearch, typeQuery])
+    assert.equal(session.state.phase, 'done')
+  } finally {
+    session.stop()
+    await work
+  }
+})
+
+test('autoOrdinary runs routine typed desktop actions without prompts while keeping send, enter, AX, and protected clicks manual', async () => {
+  const messageReview = { recipient: 'OpenSkydive-Test', text: 'Hi' }
+  const openSearch = { name: 'click', x: 145, y: 33 }
+  const typeQuery = { name: 'type', text: 'Hi' }
+  const closeSearch = { name: 'key', key: 'escape' }
+  const hoverMsg = { name: 'move', x: 400, y: 300 }
+  const rightClickMsg = { name: 'rightClick', x: 400, y: 300 }
+  const enterKey = { name: 'key', key: 'enter' }
+  const send = { name: 'click', x: 970, y: 960, messageReview }
+  const { session, actions, states } = harness(
+    {
+      focusToken: () => 'feishu',
+      recheck() {},
+      hitTest: () => ({ ok: true, matched: true }),
+      async plan(task) {
+        await task.observeAfterInput(async () => String(task.rounds), String)
+        task.recordEvidence({ frame: task.rounds })
+        if (task.rounds === 1) return [openSearch, typeQuery]
+        if (task.rounds === 2) return [closeSearch]
+        if (task.rounds === 3) return [hoverMsg]
+        if (task.rounds === 4) return [rightClickMsg]
+        if (task.rounds === 5) return [enterKey]
+        if (task.rounds === 6) {
+          const ctx = task.recordObservation(axObs('obs-auto-1'))
+          return [modelAction({ name: 'click', target: 'c1' }, null, ctx)]
+        }
+        if (task.rounds === 7) {
+          task.recordObservation(
+            axObs('obs-auto-prot', {
+              candidates: [],
+              bindings: {},
+              protectedRects: [{ rawRect: { x: 580, y: 280, width: 40, height: 40 } }],
+            }),
+          )
+          return [{ name: 'click', x: 500, y: 500 }]
+        }
+        if (task.rounds === 8) return [send]
+        return [done]
+      },
+    },
+    { desktop: true, mode: 'vision', brain: 'single', autoOrdinary: true, countdown: false, quick: false },
+  )
+  const waitReview = async (prevId = 0) => {
+    for (let i = 0; i < 40 && !(session.state.phase === 'review' && session.state.id !== prevId); i++) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    return session.state
+  }
+  const work = session.submit('Message OpenSkydive-Test Hi')
+  try {
+    // Rounds 1-4 all ran with 0 reviews; paused on round 5 enter key with no countdown.
+    const r1 = await waitReview()
+    assert.equal(r1.phase, 'review')
+    assert.equal(r1.countdownMs, 0)
+    assert.deepEqual(actions, [openSearch, typeQuery, closeSearch, hoverMsg, rightClickMsg])
+    session.review(r1.id, true)
+    // Round 6 AX click still pauses with no countdown.
+    const r2 = await waitReview(r1.id)
+    assert.equal(r2.phase, 'review')
+    assert.equal(r2.countdownMs, 0)
+    assert.equal(actions.length, 6)
+    session.review(r2.id, true)
+    // Round 7 protectedRects click still pauses with no countdown.
+    const r3 = await waitReview(r2.id)
+    assert.equal(r3.phase, 'review')
+    assert.equal(r3.countdownMs, 0)
+    assert.equal(actions.length, 7)
+    session.review(r3.id, true)
+    // Round 8 messageReview send still pauses with recipient/text and no countdown.
+    const r4 = await waitReview(r3.id)
+    assert.equal(r4.phase, 'review')
+    assert.deepEqual(r4.messageReview, messageReview)
+    assert.equal(r4.countdownMs, 0)
+    assert.equal(actions.length, 8)
+    session.review(r4.id, true)
+    await work
+    assert.equal(session.state.phase, 'done')
+    assert.equal(actions.length, 9)
+    assert.equal(states.filter((s) => s.phase === 'review').length, 4)
+  } finally {
+    session.stop()
+    await work
+  }
+  // Voice tasks do not bypass review even when autoOrdinary is enabled.
+  const voiceHarness = harness(
+    { plan: (task) => (task.rounds === 1 ? [openSearch] : [done]) },
+    { desktop: true, mode: 'vision', brain: 'single', autoOrdinary: true, countdown: false, quick: false },
+  )
+  const spoken = voiceHarness.session.submit('Click search', { voice: true })
+  try {
+    await tick()
+    assert.equal(voiceHarness.session.state.phase, 'review')
+    assert.equal(voiceHarness.actions.length, 0)
+  } finally {
+    voiceHarness.session.stop()
+    await spoken
+  }
+})
+
+test('desktop vision self-corrects a repeated field click once via validationFeedback and stops if repeated again', async () => {
+  const feedbacks = []
+  const { session, actions } = harness(
+    {
+      async plan(task) {
+        await task.observeAfterInput(async () => 'f-' + task.history.length, String)
+        if (task.validationFeedback) feedbacks.push(task.validationFeedback)
+        if (task.history.length === 0) return [click]
+        if (task.history.length === 1) {
+          return task.validationFeedback
+            ? [{ name: 'key', key: 'primary+a' }, { name: 'type', text: 'Q4 Planning' }]
+            : [click, { name: 'type', text: 'Q4 Planning' }]
+        }
+        return [done]
+      },
+    },
+    { desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false },
+  )
+  const run = session.submit('Fill Event Name')
+  // Auto-approve the keyboard/type reviews once recovery proposes them.
+  for (let i = 0; i < 60 && session.state.phase !== 'done' && session.state.phase !== 'error'; i++) {
+    if (session.state.phase === 'review') session.review(session.state.id, true)
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  await run
+  assert.equal(session.state.phase, 'done')
+  assert.equal(feedbacks.length, 1)
+  assert.match(feedbacks[0].reason, /primary\+a/)
+  assert.deepEqual(actions, [click, { name: 'key', key: 'primary+a' }, { name: 'type', text: 'Q4 Planning' }])
+
+  // If the planner ignores validationFeedback and repeats the same unreviewed click, fail cleanly without looping.
+  let stuckCalls = 0
+  const stuck = harness(
+    {
+      async plan(task) {
+        stuckCalls++
+        await task.observeAfterInput(async () => 'f-' + task.history.length, String)
+        return [click]
+      },
+    },
+    { desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false },
+  )
+  await stuck.session.submit('Click once')
+  assert.equal(stuck.session.state.phase, 'error')
+  assert.match(stuck.session.state.text, /重复/)
+  assert.equal(stuckCalls, 3)
+  assert.deepEqual(stuck.actions, [click])
+})
+
+test('explicitly reviewed consecutive clicks on a visibly changing screen allow pagination while blocking A-B-A loops', async () => {
+  const nextBtn = { name: 'click', x: 944, y: 388 }
+  const nextBtnReviewed = { ...nextBtn, review: 'Click Next Page to reach Page 3' }
+  const reviewStates = []
+  const { session, actions } = harness(
+    {
+      async plan(task) {
+        await task.observeAfterInput(async () => 'page-' + task.history.length, String)
+        if (task.history.length === 0) return [nextBtn]
+        if (task.history.length < 3) return task.validationFeedback ? [nextBtnReviewed] : [nextBtn]
+        return [done]
+      },
+    },
+    { desktop: true, mode: 'vision', fastClicks: true, countdown: true, quick: false },
+  )
+  const origPublish = session.publish
+  session.publish = (s) => {
+    if (s.phase === 'review') reviewStates.push(s)
+    origPublish(s)
+  }
+  const run = session.submit('Go to Page 4')
+  for (let i = 0; i < 80 && session.state.phase !== 'done' && session.state.phase !== 'error'; i++) {
+    if (session.state.phase === 'review') session.review(session.state.id, true)
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  await run
+  assert.equal(session.state.phase, 'done')
+  assert.equal(actions.length, 3)
+  assert.equal(reviewStates.length, 2)
+  assert.ok(reviewStates.every((s) => s.countdownMs === 0 && s.review === nextBtnReviewed.review))
+
+  // A-B-A toggle loop is still blocked even with an explicit review reason.
+  const other = { name: 'click', x: 200, y: 388 }
+  const aba = harness(
+    {
+      async plan(task) {
+        await task.observeAfterInput(async () => 'f-' + task.history.length, String)
+        if (task.history.length === 0) return [nextBtn]
+        if (task.history.length === 1) return [other]
+        return [{ ...nextBtn, review: 'Toggle back' }]
+      },
+    },
+    { desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false },
+  )
+  await aba.session.submit('Toggle')
+  assert.equal(aba.session.state.phase, 'error')
+  assert.match(aba.session.state.text, /重复/)
+  assert.deepEqual(aba.actions, [nextBtn, other])
+})
+
+test('visibly advancing scroll and arrow keys can repeat up to 6 times and stop if the screen stalls', async () => {
+  const { session, actions } = harness(
+    {
+      async plan(task) {
+        await task.observeAfterInput(async () => 'scroll-' + task.history.length, String)
+        return task.history.length < 4 ? [{ name: 'scroll', dy: 400 }] : [done]
+      },
+    },
+    { desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false },
+  )
+  await session.submit('Scroll down to bottom')
+  assert.equal(session.state.phase, 'done')
+  assert.equal(actions.length, 4)
+})
+
+test('an unchanged desktop frame allows one corrective input with validationFeedback, still rejects done and double stall', async () => {
+  // 1. First action causes no visible change; corrective action changes the screen -> succeeds.
+  let screen = 's0'
+  const seenFeedback = []
+  const ok = harness(
+    {
+      async plan(task) {
+        await task.observeAfterInput(async () => screen, String)
+        if (task.validationFeedback) seenFeedback.push(task.validationFeedback)
+        if (task.history.length === 0) return [{ name: 'key', key: 'down' }]
+        if (task.history.length === 1) return [{ name: 'key', key: 'up' }]
+        return [done]
+      },
+      perform(a) {
+        ok.actions.push(a)
+        if (a.key === 'up') screen = 's1'
+      },
+    },
+    { desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false },
+  )
+  const runOk = ok.session.submit('Pick P0')
+  for (let i = 0; i < 60 && ok.session.state.phase !== 'done' && ok.session.state.phase !== 'error'; i++) {
+    if (ok.session.state.phase === 'review') ok.session.review(ok.session.state.id, true)
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  await runOk
+  assert.equal(ok.session.state.phase, 'done')
+  assert.equal(seenFeedback.length, 1)
+  assert.match(seenFeedback[0].reason, /no visible change/)
+  assert.deepEqual(ok.actions, [{ name: 'key', key: 'down' }, { name: 'key', key: 'up' }])
+
+  // 2. If the corrective action ALSO fails to change the screen, the next turn immediately errors.
+  const stalled = harness(
+    {
+      async plan(task) {
+        await task.observeAfterInput(async () => 'frozen', String)
+        if (task.history.length === 0) return [{ name: 'key', key: 'down' }]
+        if (task.history.length === 1) return [{ name: 'key', key: 'up' }]
+        return [{ name: 'key', key: 'space' }]
+      },
+    },
+    { desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false },
+  )
+  const runStalled = stalled.session.submit('Pick P0')
+  for (let i = 0; i < 60 && stalled.session.state.phase !== 'done' && stalled.session.state.phase !== 'error'; i++) {
+    if (stalled.session.state.phase === 'review') stalled.session.review(stalled.session.state.id, true)
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  await runStalled
+  assert.equal(stalled.session.state.phase, 'error')
+  assert.match(stalled.session.state.text, /未观察到界面变化/)
+  assert.equal(stalled.actions.length, 2)
+
+  // 3. Clicking a text input with a subtle focus ring gives click-specific typing guidance; returning done is still rejected.
+  const clickFeedback = []
+  let typedFrame = 'same'
+  const focusClick = harness(
+    {
+      async plan(task) {
+        await task.observeAfterInput(async () => typedFrame, String)
+        if (task.validationFeedback) clickFeedback.push(task.validationFeedback)
+        if (task.history.length === 0) return [click]
+        if (task.history.length === 1) return [{ name: 'type', text: 'Chris' }]
+        return [done]
+      },
+      perform(a) {
+        focusClick.actions.push(a)
+        if (a.name === 'type') typedFrame = 'typed'
+      },
+    },
+    { desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false },
+  )
+  const runFocusClick = focusClick.session.submit('Enter owner')
+  for (let i = 0; i < 60 && focusClick.session.state.phase !== 'done' && focusClick.session.state.phase !== 'error'; i++) {
+    if (focusClick.session.state.phase === 'review') focusClick.session.review(focusClick.session.state.id, true)
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  await runFocusClick
+  assert.equal(focusClick.session.state.phase, 'done')
+  assert.equal(clickFeedback.length, 1)
+  assert.match(clickFeedback[0].reason, /emit primary\+a.*type directly/)
+
+  // 4. Returning done on an unchanged screen is still rejected.
+  const falseDone = harness(
+    {
+      async plan(task) {
+        await task.observeAfterInput(async () => 'frozen', String)
+        return task.history.length === 0 ? [click] : [done]
+      },
+    },
+    { desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false },
+  )
+  await falseDone.session.submit('Click Save')
+  assert.equal(falseDone.session.state.phase, 'error')
+  assert.match(falseDone.session.state.text, /未观察到界面变化/)
+})
+
+test('local model-output validation errors self-correct once while HTTP/network errors never retry', async () => {
+  let calls = 0
+  const recovered = harness(
+    {
+      async plan(task) {
+        calls++
+        await task.observeAfterInput(async () => 'f-' + task.history.length, String)
+        if (calls === 1) throw Error('动作坐标或数值超出范围')
+        if (task.history.length === 0) {
+          assert.match(task.validationFeedback?.reason ?? '', /超出范围/)
+          return [click]
+        }
+        return [done]
+      },
+    },
+    { desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false },
+  )
+  await recovered.session.submit('Click Save')
+  assert.equal(recovered.session.state.phase, 'done')
+  assert.equal(calls, 3)
+  assert.deepEqual(recovered.actions, [click])
+
+  // Network/HTTP errors must NEVER retry.
+  let httpCalls = 0
+  const failed = harness(
+    {
+      async plan(task) {
+        httpCalls++
+        await task.observeAfterInput(async () => 'f-0', String)
+        throw Error('模型请求失败 (HTTP 503)，请检查模型名称、权限和额度')
+      },
+    },
+    { desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false },
+  )
+  await failed.session.submit('Click Save')
+  assert.equal(failed.session.state.phase, 'error')
+  assert.equal(httpCalls, 1)
+
+  // Voice and localOcr tasks keep direct repeat errors in assertNextStep without StalePlan replans.
+  for (const [opts, submitOpts] of [
+    [{ desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false }, { voice: true }],
+    [{ desktop: true, mode: 'vision', localOcr: true, countdown: false, quick: false }, {}],
+  ]) {
+    let seenErr
+    const direct = harness(
+      {
+        async plan(task) {
+          await task.observeAfterInput(async () => 'f-' + task.history.length, String)
+          if (task.history.length === 0) return [click]
+          try {
+            task.assertNextStep(click)
+          } catch (e) {
+            seenErr = e
+            throw e
+          }
+          return [done]
+        },
+      },
+      opts,
+    )
+    const work = direct.session.submit('Click Save', submitOpts)
+    for (let i = 0; i < 40 && direct.session.state.phase !== 'done' && direct.session.state.phase !== 'error'; i++) {
+      if (direct.session.state.phase === 'review') direct.session.review(direct.session.state.id, true)
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    await work
+    assert.equal(direct.session.state.phase, 'error')
+    assert.match(seenErr?.message ?? '', /检测到连续重复的动作/)
+  }
+})
+
+test('long-horizon tasks pause at round checkpoints, resume seamlessly on 继续/resume, and respect hard caps', async () => {
+  const actions = []
+  const states = []
+  const session = new Session(
+    {
+      plan({ rounds, observe }) {
+        observe({ hash: 'h-' + rounds })
+        if (rounds <= 3) return [{ name: 'click', x: 100 + rounds * 40, y: 200 }]
+        return [done]
+      },
+      perform: (a) => actions.push(a),
+    },
+    (s) => states.push(s),
+    { roundsPerCheckpoint: 2, maxRounds: 5 },
+  )
+  session.config = { ...session.config, mode: 'vision', speed: 'fast' }
+
+  await session.submit('Run multi-step workflow')
+  assert.equal(session.state.phase, 'paused')
+  assert.equal(session.state.checkpoint, true)
+  assert.match(session.state.text, /已完成 2 轮操作/)
+  assert.equal(actions.length, 2)
+
+  // Resuming via natural language "继续" grants the next checkpoint window and preserves history.
+  await session.submit('继续')
+  assert.equal(session.state.phase, 'done')
+  assert.equal(actions.length, 3)
+
+  // Exceeding maxRounds still stops with a clean hard-cap error.
+  const cappedActions = []
+  const capped = new Session(
+    {
+      plan({ rounds, observe }) {
+        observe({ hash: 'h-' + rounds })
+        return [{ name: 'click', x: 50 + rounds * 30, y: 200 }]
+      },
+      perform: (a) => cappedActions.push(a),
+    },
+    () => {},
+    { roundsPerCheckpoint: 2, maxRounds: 4 },
+  )
+  capped.config = { ...capped.config, mode: 'vision', speed: 'fast' }
+  await capped.submit('Keep going')
+  assert.equal(capped.state.phase, 'paused')
+  await capped.resume()
+  assert.equal(capped.state.phase, 'error')
+  assert.match(capped.state.text, /已达到 4 轮上限/)
+  assert.equal(cappedActions.length, 4)
+})
+
+test('step checkpoints pause cleanly without replaying stale pending actions and enforce maxSteps', async () => {
+  const actions = []
+  let calls = 0
+  const session = new Session(
+    {
+      plan({ rounds, history, observe }) {
+        calls++
+        observe({ hash: 's-' + rounds })
+        if (history.length === 0) {
+          return [
+            { name: 'click', x: 100, y: 100 },
+            { name: 'key', key: 'primary+a' },
+            { name: 'type', text: 'stale-if-replayed' },
+          ]
+        }
+        if (history.length === 2) return [{ name: 'type', text: 'fresh-after-resume' }]
+        return [done]
+      },
+      perform: (a) => actions.push(a),
+    },
+    () => {},
+    { roundsPerCheckpoint: 10, maxRounds: 20, stepsPerCheckpoint: 2, maxSteps: 5 },
+  )
+  session.config = { ...session.config, mode: 'vision', speed: 'fast' }
+
+  await session.submit('Edit fields')
+  assert.equal(session.state.phase, 'paused')
+  assert.equal(session.state.checkpoint, true)
+  assert.match(session.state.text, /已完成 2 步操作/)
+  assert.equal(actions.length, 2)
+  assert.equal(calls, 1)
+
+  // Resume must re-observe/re-plan rather than replaying the stale 3rd action from before the pause.
+  await session.resume()
+  assert.equal(session.state.phase, 'done')
+  assert.equal(actions.length, 3)
+  assert.equal(actions[2].text, 'fresh-after-resume')
+  assert.equal(calls, 3)
 })

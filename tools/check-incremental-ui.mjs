@@ -24,11 +24,60 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await page.route('**/ui/media.mjs', (route) =>
     route.fulfill({
       contentType: 'text/javascript',
-      body: 'export async function openMic(){return true} export function endMic(){}',
+      body: `
+        export async function listMicrophones() {
+          const devices = (await navigator.mediaDevices?.enumerateDevices?.()) || []
+          const seen = new Set()
+          const out = []
+          for (const d of devices) {
+            if (!d || d.kind !== 'audioinput') continue
+            const id = typeof d.deviceId === 'string' ? d.deviceId.trim() : ''
+            if (!id || id === 'default' || seen.has(id)) continue
+            seen.add(id)
+            out.push({ deviceId: id, label: typeof d.label === 'string' ? d.label.trim() : '' })
+          }
+          return out
+        }
+        export async function openMic(rate, options = {}) {
+          window.micOpens ??= []
+          const deviceId = typeof options?.deviceId === 'string' ? options.deviceId : ''
+          window.micOpens.push({ rate, deviceId })
+          if (window.mockMicFallback && deviceId) {
+            options.onFallback?.(deviceId, Object.assign(new Error('gone'), { name: 'OverconstrainedError' }))
+          }
+          return true
+        }
+        export function endMic() {}
+      `,
     }),
   )
   await page.addInitScript((doctorReport) => {
     const fresh = new URLSearchParams(location.search).has('fresh')
+    const deviceChangeListeners = []
+    window.mockMediaDevices = [
+      { kind: 'audioinput', deviceId: 'default', label: 'Default - Built-in Mic' },
+      { kind: 'audioinput', deviceId: 'usb-1', label: 'USB Studio Microphone (Very Long Hardware Descriptor 0x1234)' },
+      { kind: 'audioinput', deviceId: 'mic-2', label: '' },
+      { kind: 'audioinput', deviceId: 'xss-mic', label: '<img src=x onerror=alert(1)>' },
+      { kind: 'audiooutput', deviceId: 'spk-1', label: 'Speakers' },
+      { kind: 'videoinput', deviceId: 'cam-1', label: 'Camera' },
+    ]
+    window.dispatchDeviceChange = () => {
+      for (const fn of deviceChangeListeners) fn()
+    }
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        enumerateDevices: async () => window.mockMediaDevices,
+        addEventListener(type, fn) {
+          if (type === 'devicechange') deviceChangeListeners.push(fn)
+        },
+        removeEventListener(type, fn) {
+          const idx = deviceChangeListeners.indexOf(fn)
+          if (idx >= 0) deviceChangeListeners.splice(idx, 1)
+        },
+      },
+    })
     const empty = {
       settings: { mode: 'local', desktop: false, speed: 'normal' },
       connection: { source: 'default', canPersist: true },
@@ -161,6 +210,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert(
     applied.incremental && applied.desktop && applied.continuous && !applied.fastClicks && !applied.countdown,
   )
+  assert.equal(applied.guide, false)
   assert.equal(applied.prelocate, false)
   assert.equal(applied.brain, 'dual')
   assert.equal(applied.taskReview, false)
@@ -169,6 +219,17 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert.equal(applied.speed, 'fast')
   assert.equal(await $('mic').getAttribute('aria-pressed'), 'false')
   await page.setViewportSize({ width: 510, height: 720 })
+  await emit('state', { phase: 'running', text: 'Tab', approvedApp: 'Firefox' })
+  assert(await $('approvedApp').isVisible())
+  assert.equal(await $('approvedApp').textContent(), (lang === 'en' ? 'Typing allowed' : '已允许连续输入') + ' · Firefox')
+  await screenshot('typing')
+  await emit('state', { phase: 'thinking', text: 'Test', approvedApp: '<b>Notes</b>'.repeat(30) })
+  assert.equal(await $('approvedApp').locator('b').count(), 0)
+  assert(await $('feedback').evaluate((el) => el.scrollWidth <= el.clientWidth))
+  await emit('state', { phase: 'running', text: 'Tab' })
+  assert(await $('approvedApp').isHidden())
+  assert.equal(await $('approvedApp').textContent(), '')
+  await emit('state', { phase: 'idle' })
   await $('panelBrain').click()
   assert.equal(await $('brain').inputValue(), 'dual')
   await $('brain').selectOption('single')
@@ -177,7 +238,9 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert.equal(await page.evaluate(() => window.applied.brain), 'single')
   await page.setViewportSize({ width: 1120, height: 820 })
   await page.goto(url + '&locked')
+  assert(await $('launchGuideRow').isHidden())
   await $('launchUnlock').click()
+  assert(await $('launchGuideRow').isVisible())
   assert(await $('launchKey').isHidden())
   assert(await $('launchPrelocate').isHidden())
   assert.match(await $('launchDisclosure').innerText(), /127\.0\.0\.1:8080/)
@@ -493,13 +556,9 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await $('taskReview').check()
   await $('brain').selectOption('single')
   assert(await $('taskReview').isChecked())
-  assert(await $('fastClicks').isHidden())
-  await $('taskReview').uncheck()
   assert(await $('fastClicks').isVisible())
-  await $('taskReview').check()
-  assert(await $('fastClicks').isHidden())
-  await $('taskReview').uncheck()
   await $('fastClicks').check()
+  assert(await $('fastClicks').isChecked())
   await $('continuous').check()
   assert(await $('fastClicks').isHidden())
   assert.equal(await $('fastClicks').isChecked(), false)
@@ -663,6 +722,159 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert.equal(chatAxApplied.modelSlot, 'chat')
   assert.equal(chatAxApplied.incremental, false)
   assert.equal(chatAxApplied.continuous, false)
+
+  // F6: Launch screen Guide only toggle, row visibility, bilingual copy and configure payload.
+  await page.setViewportSize({ width: 1120, height: 820 })
+  await page.goto(url)
+  await page.waitForSelector('body[data-ready=yes]')
+  assert(await $('launchGuideRow').isVisible())
+  assert.equal((await $('launchGuideRow').innerText()).trim(), lang === 'en' ? 'Guide only' : '只标注，不操作')
+  assert.equal(await $('launchGuide').isChecked(), false)
+  assert(await $('launchAutoOrdinaryRow').isVisible())
+  assert(await $('launchPrelocateRow').isVisible())
+  const normalDisclosure = await $('launchDisclosure').innerText()
+  const normalStart = await $('launchStart').innerText()
+  assert.equal(
+    normalStart.trim(),
+    lang === 'en' ? 'Allow screenshots and desktop control' : '允许截图并开启桌面控制',
+  )
+  assert.equal(await page.locator('#launchStart svg').count(), 1)
+  await $('launchPrelocate').check()
+  await $('launchAutoOrdinary').check()
+  await $('launchGuide').check()
+  assert(await $('launchAutoOrdinaryRow').isHidden())
+  assert.equal(await $('launchAutoOrdinary').isChecked(), false)
+  assert(await $('launchPrelocateRow').isHidden())
+  assert.equal(await $('launchPrelocate').isChecked(), false)
+  const guideDisclosure = await $('launchDisclosure').innerText()
+  assert.match(guideDisclosure, /DeepSeek/)
+  assert.match(
+    guideDisclosure,
+    lang === 'en' ? /only draw annotations.*without clicking or typing/i : /只会.*绘制标注.*不会点击或输入/,
+  )
+  const guideStart = await $('launchStart').innerText()
+  assert.match(
+    guideStart,
+    lang === 'en' ? /annotations only.*no clicking or typing/i : /仅绘制标注.*不点击或输入/,
+  )
+  assert.equal(await page.locator('#launchStart svg').count(), 1)
+  await $('launchGuide').uncheck()
+  assert(await $('launchAutoOrdinaryRow').isVisible())
+  assert.equal(await $('launchAutoOrdinary').isChecked(), false)
+  assert(await $('launchPrelocateRow').isVisible())
+  assert.equal(await $('launchPrelocate').isChecked(), false)
+  assert.equal(await $('launchDisclosure').innerText(), normalDisclosure)
+  assert.equal(await $('launchStart').innerText(), normalStart)
+  await $('brainDual').click()
+  assert(await $('launchAutoOrdinaryRow').isHidden())
+  assert(await $('launchPrelocateRow').isVisible())
+  await $('launchGuide').check()
+  assert(await $('launchAutoOrdinaryRow').isHidden())
+  assert(await $('launchPrelocateRow').isHidden())
+  await $('launchGuide').uncheck()
+  assert(await $('launchAutoOrdinaryRow').isHidden())
+  assert(await $('launchPrelocateRow').isVisible())
+  await $('brainSingle').click()
+  await $('launchGuide').check()
+  await $('launchStart').click()
+  await page.waitForSelector('body.desktop')
+  const guideApplied = await page.evaluate(() => window.applied)
+  assert.equal(guideApplied.guide, true)
+  assert.equal(guideApplied.prelocate, false)
+  assert.equal(guideApplied.autoOrdinary, false)
+  assert.equal(guideApplied.taskReview, false)
+  assert.match(await $('scope').innerText(), lang === 'en' ? /Guide only/ : /仅标注/)
+  await $('leave').click()
+  await page.setViewportSize({ width: 1120, height: 820 })
+  assert(await $('launch').isVisible())
+  assert.equal(await $('launchGuide').isChecked(), false)
+  assert(await $('launchAutoOrdinaryRow').isVisible())
+  assert(await $('launchPrelocateRow').isVisible())
+  assert.equal(await $('launchStart').innerText(), normalStart)
+  await $('launchStart').click()
+  await page.waitForSelector('body.desktop')
+  assert.equal(await page.evaluate(() => window.applied.guide), false)
+
+  // Fresh launch with Guide only checked must not clobber a saved autoOrdinary preference.
+  await page.evaluate(() => localStorage.setItem('autoOrdinary', 'on'))
+  await page.goto(url + '&fresh')
+  await page.waitForSelector('body[data-ready=yes]')
+  assert.equal(await $('launchAutoOrdinary').isChecked(), true)
+  await $('launchGuide').check()
+  assert(await $('launchAutoOrdinaryRow').isHidden())
+  await $('launchKey').fill('dummy-local-fixture')
+  await $('launchStart').click()
+  await page.waitForSelector('body.desktop')
+  assert.equal(await page.evaluate(() => window.applied.guide), true)
+  assert.equal(await page.evaluate(() => window.applied.autoOrdinary), false)
+  assert.equal(await page.evaluate(() => localStorage.getItem('autoOrdinary')), 'on')
+  await page.evaluate(() => localStorage.removeItem('autoOrdinary'))
+
+  // F7: Microphone device picker inside #advanced (enumeration, localization, persistence, devicechange, fallback).
+  await page.goto(url)
+  await openPractice(page)
+  await $('config').click()
+  assert(await $('micDeviceBox').isVisible())
+  assert.equal(
+    await page.locator('label[for="micDevice"]').textContent(),
+    lang === 'en' ? 'Microphone' : '麦克风',
+  )
+  await page.waitForFunction(() => document.querySelectorAll('#micDevice option').length === 4)
+  const micOptions = await $('micDevice').evaluate((el) =>
+    [...el.options].map((opt) => ({ value: opt.value, text: opt.textContent })),
+  )
+  assert.deepEqual(micOptions, [
+    { value: '', text: lang === 'en' ? 'System default' : '系统默认' },
+    { value: 'usb-1', text: 'USB Studio Microphone (Very Long Hardware Descriptor 0x1234)' },
+    { value: 'mic-2', text: lang === 'en' ? 'Microphone 2' : '麦克风 2' },
+    { value: 'xss-mic', text: '<img src=x onerror=alert(1)>' },
+  ])
+  assert.equal(await page.locator('#micDevice img').count(), 0)
+  assert.equal(await $('settings').evaluate((el) => el.scrollWidth <= el.clientWidth), true)
+  await $('micDevice').selectOption('usb-1')
+  assert.equal(await page.evaluate(() => localStorage.getItem('micDeviceId')), 'usb-1')
+  await $('closeSettings').click()
+  await $('mic').click()
+  await page.waitForSelector('#mic[aria-pressed="true"]')
+  assert.deepEqual(await page.evaluate(() => window.micOpens.at(-1)), { rate: 16000, deviceId: 'usb-1' })
+  await emit('endMic')
+
+  // Reloading preserves the chosen microphone and devicechange updates options live.
+  await page.goto(url)
+  await openPractice(page)
+  await $('config').click()
+  await page.waitForFunction(() => document.querySelector('#micDevice').value === 'usb-1')
+  await page.evaluate(() => {
+    window.mockMediaDevices = [
+      { kind: 'audioinput', deviceId: 'usb-1', label: 'USB Studio Microphone (Very Long Hardware Descriptor 0x1234)' },
+      { kind: 'audioinput', deviceId: 'bt-headset', label: 'Bluetooth Headset' },
+    ]
+    window.dispatchDeviceChange()
+  })
+  await page.waitForFunction(() =>
+    [...document.querySelector('#micDevice').options].some((o) => o.value === 'bt-headset'),
+  )
+  assert.equal(await $('micDevice').inputValue(), 'usb-1')
+  await $('closeSettings').click()
+
+  // Unavailable saved device triggers fallback to default audio and clears saved micDeviceId.
+  await page.evaluate(() => {
+    window.mockMicFallback = true
+  })
+  await $('mic').click()
+  await page.waitForSelector('#mic[aria-pressed="true"]')
+  assert.deepEqual(await page.evaluate(() => window.micOpens.at(-1)), { rate: 16000, deviceId: 'usb-1' })
+  assert.equal(await page.evaluate(() => localStorage.getItem('micDeviceId')), null)
+  assert.equal(await $('micDevice').inputValue(), '')
+  await emit('endMic')
+  await page.evaluate(() => {
+    window.mockMicFallback = false
+  })
+  await $('mic').click()
+  await page.waitForSelector('#mic[aria-pressed="true"]')
+  assert.deepEqual(await page.evaluate(() => window.micOpens.at(-1)), { rate: 16000, deviceId: '' })
+  await emit('endMic')
+
   assert.deepEqual(errors, [])
   await page.close()
   console.log(lang, 'incremental speech consent, hints and canvas isolation OK')

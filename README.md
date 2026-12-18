@@ -43,7 +43,23 @@ Install **Open Skydive 0.6.0** and choose **Open practice canvas**. Offline text
 | Windows · x64 | [Download EXE](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/Open-Skydive-0.6.0-windows-x64.exe) | Run the installer and open **Open Skydive** from Start. Windows may show a SmartScreen prompt for the unsigned installer. |
 | Debian / Ubuntu · x64 | [Download DEB](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/open-skydive_0.6.0_amd64.deb) | Install the package and open **Open Skydive** from the applications menu. Desktop control requires X11. |
 
-[All 0.6.0 downloads](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.0) · [SHA-256 checksums](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/SHA256SUMS.txt) · [Installation and troubleshooting](docs/packaging.md) · [Previous versions](https://github.com/Valen-Team/open-skydive/releases)
+[All 0.6.0 downloads](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.0) · [SHA-256 checksums](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/SHA256SUMS.txt) · [Code signing policy](docs/packaging.md#code-signing-policy) · [Privacy policy](#privacy) · [Installation and troubleshooting](docs/packaging.md) · [Previous versions](https://github.com/Valen-Team/open-skydive/releases)
+
+One-line terminal install (verifies the release SHA-256 before installing):
+
+```sh
+# macOS (Apple silicon) or Linux (x64)
+curl -fsSL https://raw.githubusercontent.com/Valen-Team/open-skydive/main/scripts/install.sh | sh
+
+# macOS with Homebrew
+brew tap valen-team/skydive https://github.com/Valen-Team/open-skydive
+brew install --cask valen-team/skydive/open-skydive
+```
+
+```powershell
+# Windows (64-bit PowerShell)
+irm https://raw.githubusercontent.com/Valen-Team/open-skydive/main/scripts/install.ps1 | iex
+```
 
 <a id="first-run"></a>
 
@@ -78,7 +94,7 @@ Open **♫ Moon Beat** from the installed practice canvas or [try the online can
 
 <a id="privacy"></a>
 
-**Data and costs.** Vision providers receive screenshots, instructions, transcript fragments and recent actions. API usage may incur charges. With early location enabled, opening the mic sends DeepSeek a screenshot of your primary display. [Setup and troubleshooting](docs/getting-started.md) · [Environment variables](.env.example)
+**Privacy policy, data and costs.** Open Skydive collects no telemetry and will not transfer any information to other networked systems unless specifically requested by the user. When you connect a vision provider, it receives screenshots, instructions, transcript fragments and recent actions (API usage may incur charges; with early location enabled, opening the mic sends DeepSeek a screenshot of your primary display). [Privacy policy](https://valen-team.github.io/open-skydive/start/models-and-privacy/#privacy-policy) · [Code signing policy](docs/packaging.md#code-signing-policy) · [Setup and troubleshooting](docs/getting-started.md) · [Environment variables](.env.example)
 
 <a id="build"></a>
 

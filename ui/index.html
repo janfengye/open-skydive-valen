@@ -16,6 +16,7 @@
     <div class="brand"><i data-icon="logo"></i>Open Skydive</div>
     <button id="home" hidden>返回首页</button>
     <div class="right">
+      <button id="updateBadge" class="outline" hidden></button>
       <button id="language">EN</button>
       <button id="launchSettings" hidden><i data-icon="tune"></i>更多设置</button>
       <button id="connection"><span class="dot"></span><span id="model">本地模式</span><span id="connectLabel" hidden>连接模型</span></button>
@@ -74,11 +75,13 @@
         <button id="launchVoice">下载语音包</button>
         <span id="launchVoiceState" role="status"></span>
       </div>
+      <label id="launchGuideRow" class="launchCheck"><input type="checkbox" id="launchGuide" autocomplete="off">只标注，不操作</label>
       <label id="launchPrelocateRow" class="launchCheck"><input type="checkbox" id="launchPrelocate" autocomplete="off">开麦时先发一张主屏截图给 DeepSeek，提前定位控件</label>
       <label id="launchAxRow" class="launchCheck" hidden><input type="checkbox" id="launchAx" autocomplete="off">同时共享当前窗口可见控件信息（辅助功能）</label>
+      <label id="launchAutoOrdinaryRow" class="launchCheck" hidden><input type="checkbox" id="launchAutoOrdinary" autocomplete="off">自动执行常规操作（仅发送与高风险前确认）</label>
       <p id="launchDisclosure"></p>
       <p id="launchError" role="alert" hidden></p>
-      <button id="launchStart" class="solid" aria-describedby="launchDisclosure"><i data-icon="display"></i>允许截图并开启桌面控制</button>
+      <button id="launchStart" class="solid" aria-describedby="launchDisclosure"><i data-icon="display"></i><span id="launchStartLabel">允许截图并开启桌面控制</span></button>
     </div>
   </section>
   <section class="studio practice">
@@ -197,6 +200,8 @@
       <p id="voiceNote" role="status" hidden></p>
       <details id="advanced">
         <summary>语音与操作选项<span id="advancedMode"></span></summary>
+        <div class="setting" id="micDeviceBox" hidden><label for="micDevice">麦克风</label>
+          <select id="micDevice"><option value="">系统默认</option></select></div>
         <div class="setting"><label id="speedLabel" for="speed">鼠标速度</label>
           <button id="fastVoice" type="button" hidden aria-describedby="incrementalNote">启用快速 + 边说边规划</button>
           <select id="speed"><option value="slow">慢速</option><option value="normal">适中</option><option value="fast">快速</option></select></div>
@@ -215,6 +220,7 @@
         <label class="setting" id="quickBox" for="quick" hidden>本地快捷指令<input type="checkbox" id="quick" checked></label>
         <label class="setting" id="ocrBox" for="localOcr" hidden>本地文字定位<input type="checkbox" id="localOcr"></label>
         <label class="setting" for="guide">只标注，不操作<input type="checkbox" id="guide"></label>
+        <label class="setting" id="autoOrdinaryBox" hidden for="autoOrdinary">自动执行常规操作（仅发送与高风险前确认）<input type="checkbox" id="autoOrdinary"></label>
         <label class="setting" id="taskReviewBox" hidden for="taskReview">合并确认连续键盘输入<input type="checkbox" id="taskReview"></label>
         <label class="setting" id="fastBox" hidden for="fastClicks">允许普通单击免确认<input type="checkbox" id="fastClicks"></label>
         <label class="setting" id="verifyGoalBox" hidden for="verifyGoal">用决策模型核对任务结果<input type="checkbox" id="verifyGoal"></label>
@@ -226,6 +232,15 @@
         <div id="doctorList"></div>
         <button id="refreshDoctor" type="button" class="outline">重新检查</button>
       </details>
+      <div class="setting" id="updateBox" hidden>
+        <span id="updateLabel">软件更新</span>
+        <div class="row">
+          <button id="checkUpdate" type="button" class="outline">检查更新</button>
+          <button id="applyUpdate" type="button" class="solid" hidden>重启并更新</button>
+        </div>
+      </div>
+      <label class="setting" id="autoUpdateBox" for="autoUpdate" hidden>自动检查更新<input type="checkbox" id="autoUpdate"></label>
+      <p id="updateNote" role="status" hidden></p>
       <div class="disclosure" id="notice" aria-live="polite"></div>
       <div class="between">
         <button id="forget"><i data-icon="reset"></i>重置记忆</button>
@@ -237,6 +252,7 @@
         <span id="indicator"></span><span id="status"></span>
         <button id="dismiss" class="icon" title="收起"><i data-icon="close"></i></button>
       </div>
+      <div id="approvedApp" hidden></div>
       <details id="activity" hidden><summary id="runSummary"></summary><div id="workflow"></div></details>
       <div id="review" hidden>
         <p id="why"></p>
