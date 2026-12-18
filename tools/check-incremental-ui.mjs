@@ -39,6 +39,11 @@ export async function checkIncrementalUI(browser, origin, lang) {
           return out
         }
         export async function openMic(rate, options = {}) {
+          if (options.onSamples) {
+            if (window.denyMic) throw new DOMException('Denied', 'NotAllowedError')
+            options.onSamples([0, -0.25])
+            return true
+          }
           window.micOpens ??= []
           const deviceId = typeof options?.deviceId === 'string' ? options.deviceId : ''
           window.micOpens.push({ rate, deviceId })
@@ -79,6 +84,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
       },
     })
     const empty = {
+      platform: 'darwin',
       settings: { mode: 'local', desktop: false, speed: 'normal' },
       connection: { source: 'default', canPersist: true },
       canInstallVoice: true,
@@ -101,6 +107,8 @@ export async function checkIncrementalUI(browser, origin, lang) {
         if (op === 'boot' && fresh) return empty
         if (op === 'exit') return window.receive('configured', empty.settings)
         if (op === 'installVoice') return { voice: true }
+        if (op === 'testMic') return (window.testingMic = data)
+        if (op === 'permissions') return { accessibility: false, screen: true }
         if (op === 'doctor') {
           doctorLoads++
           if (doctorLoads > 1) {
@@ -126,7 +134,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
           return true
         }
         if (op === 'boot' && location.search.includes('locked'))
-          return { ...empty, connection: { source: 'locked' } }
+          return { ...empty, standby: true, connection: { source: 'locked' } }
         if (op === 'unlockConnection')
           return { ...empty, chat: routes.chat, defaultVisionSlot: 'chat', connection: { source: 'saved' } }
         if (op === 'boot')
@@ -141,19 +149,21 @@ export async function checkIncrementalUI(browser, origin, lang) {
             alternate: { model: 'deepseek-reasoner', textOnly: true },
             ...routes,
             goalVerifier: { name: 'Valen', endpoint: 'https://verifier.invalid' },
-            platform: 'darwin',
+            standby: location.search.includes('standby'),
             axTree: { supported: true, disabledByEnv: false, trusted: false },
           }
         if (op === 'saveConnection') {
           window.saved = { provider: data.provider, persist: data.persist }
           return {
             ...empty,
-            [data.provider]: routes[data.provider],
-            defaultVisionSlot: data.provider,
+            ...(data.provider === 'openai'
+              ? { vision: true, model: data.model, endpoint: 'https://api.openai.com', defaultVisionSlot: 'primary' }
+              : { [data.provider]: routes[data.provider], defaultVisionSlot: data.provider }),
             connection: { source: data.persist ? 'saved' : 'session' },
           }
         }
         if (op === 'configure') {
+          if (location.search.includes('setup-error')) throw Error('Setup failed')
           window.applied = data
           window.receive('configured', data)
         }
@@ -174,14 +184,30 @@ export async function checkIncrementalUI(browser, origin, lang) {
   const $ = (id) => page.locator('#' + id)
   const emit = (op, data) => page.evaluate(([op, data]) => window.receive(op, data), [op, data])
   const url = origin + '/ui/index.html?lang=' + lang
+  async function desktopOptions() {
+    if (await $('welcomeDesktop').isVisible()) await $('welcomeDesktop').click()
+    if (!(await $('launchOptions').evaluate((el) => el.open))) await $('launchOptions').locator('summary').click()
+  }
   const screenshot = async (name) => {
     if (process.env.SKYDIVE_SCREENSHOTS)
       await page.screenshot({ path: process.env.SKYDIVE_SCREENSHOTS + '/' + name + '-' + lang + '.png' })
   }
   await page.setViewportSize({ width: 1120, height: 820 })
+  await page.goto(url + '&fresh&setup-error')
+  await page.waitForSelector('body[data-ready=yes]')
+  for (const id of ['welcome', 'launchAudio']) {
+    if (id === 'launchAudio') await $('welcomeVoice').click()
+    assert(await $('launchError').isHidden())
+    await $('launchSettings').click()
+    await $('apply').click()
+    await $('launchError').waitFor()
+    assert.equal(await $('launchError').innerText(), 'Setup failed')
+    assert(await $(id).isVisible())
+  }
   await page.goto(url + '&fresh')
   await page.waitForSelector('body[data-ready=yes]')
-  assert(await $('launchKey').isVisible())
+  assert(await $('launchDemo').isVisible())
+  assert(await $('launchKey').isHidden())
   assert(await $('launchStart').isDisabled())
   assert.equal(await $('brainSingle').getAttribute('aria-pressed'), 'true')
   await screenshot('launch')
@@ -189,17 +215,37 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert(await $('launch').evaluate((el) => el.scrollWidth <= el.clientWidth))
   await screenshot('launch-narrow')
   await page.setViewportSize({ width: 1120, height: 820 })
+  await $('welcomeVoice').click()
+  await screenshot('voice')
+  await page.evaluate(() => { window.denyMic = true })
+  await $('checkMic').click()
+  await $('micPermission').click()
+  assert.deepEqual(await page.evaluate(() => window.openedSettings), ['microphone'])
+  await page.evaluate(() => { window.denyMic = false })
+  await $('checkMic').click()
+  await page.waitForFunction(() => document.querySelector('#micLevel').value > 0)
+  await $('launchVoice').click()
+  await page.waitForSelector('#launchVoiceState[data-ready=true]')
+  await $('voiceDesktop').click()
+  assert.equal(await page.evaluate(() => window.testingMic), false)
+  assert.equal(await $('micLevel').evaluate((meter) => meter.value), 0)
+  assert.equal(await $('launchOpenAI').getAttribute('aria-pressed'), 'true')
+  assert(await $('launchKey').isVisible())
+  await $('launchPermissions').locator('button').click()
+  assert.deepEqual(await page.evaluate(() => window.openedSettings), ['microphone', 'accessibility'])
+  await screenshot('connect')
+  await desktopOptions()
+  await $('launchDeepSeek').click()
   await $('launchKey').fill('dummy-local-fixture')
   await $('launchPersist').check()
-  await $('launchVoice').click()
-  await $('launchVoice').waitFor({ state: 'hidden' })
   await $('brainDual').click()
   assert.equal(await $('brainDual').getAttribute('aria-pressed'), 'true')
   assert.match(await $('brainHint').innerText(), /独立|independently/)
   assert(!(await $('launchPrelocate').isChecked()))
   await emit('voiceToggle')
   assert(
-    await page.evaluate(() => window.calls.every((op) => ['boot', 'anchors', 'installVoice'].includes(op))),
+    await page.evaluate(() => window.calls.every((op) =>
+      ['boot', 'anchors', 'installVoice', 'testMic', 'permissions', 'openSettings'].includes(op))),
   )
   await $('launchStart').click()
   await page.waitForSelector('body.desktop')
@@ -236,8 +282,26 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert.equal(await $('taskReview').isChecked(), false)
   await $('apply').click()
   assert.equal(await page.evaluate(() => window.applied.brain), 'single')
+  await page.goto(url + '&standby')
+  await page.waitForSelector('body.standby #quickCommand')
+  assert(await $('launchAutoOrdinaryRow').isVisible())
+  assert(await $('launchTurboRow').isVisible())
+  await $('launchAutoOrdinary').check()
+  await $('launchTurbo').check()
+  assert.equal(await $('launchAutoOrdinary').isChecked(), false)
+  assert.equal(await $('launchTurbo').isChecked(), true)
+  await $('launchAutoOrdinary').check()
+  assert.equal(await $('launchTurbo').isChecked(), false)
+  await $('launchAutoOrdinary').uncheck()
+  await $('quickCommand').fill('Tab')
+  assert(await page.evaluate(() => window.calls.every((op) => ['boot', 'anchors', 'layout'].includes(op))))
+  await $('launchStart').click()
+  await page.waitForFunction(() => window.calls.includes('submit'))
+  assert.equal(await page.evaluate(() => window.applied.modelSlot), 'deepseek')
+  assert.equal(await page.evaluate(() => window.applied.turbo), false)
   await page.setViewportSize({ width: 1120, height: 820 })
   await page.goto(url + '&locked')
+  await page.waitForSelector('body.standby')
   assert(await $('launchGuideRow').isHidden())
   await $('launchUnlock').click()
   assert(await $('launchGuideRow').isVisible())
@@ -249,6 +313,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert.equal(await page.evaluate(() => window.applied.modelSlot), 'chat')
   await page.goto(url)
   await page.waitForSelector('body[data-ready=yes]')
+  await desktopOptions()
   assert(await $('launchKey').isHidden())
   await $('brainDual').click()
   await screenshot('launch-ready')
@@ -631,6 +696,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
   // 3B + 3A-3: AX opt-in consent, scope revocation, and stable approval dock height (ZH & EN, bottom edge, long copy, mouse + keyboard confirm).
   await page.goto(url)
   await page.waitForSelector('body[data-ready=yes]')
+  await desktopOptions()
   assert(await $('launchAx').isVisible())
   assert.equal(await $('launchAx').isChecked(), false)
   await $('launchAx').check()
@@ -727,6 +793,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await page.setViewportSize({ width: 1120, height: 820 })
   await page.goto(url)
   await page.waitForSelector('body[data-ready=yes]')
+  await desktopOptions()
   assert(await $('launchGuideRow').isVisible())
   assert.equal((await $('launchGuideRow').innerText()).trim(), lang === 'en' ? 'Guide only' : '只标注，不操作')
   assert.equal(await $('launchGuide').isChecked(), false)
@@ -787,6 +854,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await $('leave').click()
   await page.setViewportSize({ width: 1120, height: 820 })
   assert(await $('launch').isVisible())
+  await desktopOptions()
   assert.equal(await $('launchGuide').isChecked(), false)
   assert(await $('launchAutoOrdinaryRow').isVisible())
   assert(await $('launchPrelocateRow').isVisible())
@@ -799,6 +867,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await page.evaluate(() => localStorage.setItem('autoOrdinary', 'on'))
   await page.goto(url + '&fresh')
   await page.waitForSelector('body[data-ready=yes]')
+  await desktopOptions()
   assert.equal(await $('launchAutoOrdinary').isChecked(), true)
   await $('launchGuide').check()
   assert(await $('launchAutoOrdinaryRow').isHidden())
@@ -807,6 +876,8 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await page.waitForSelector('body.desktop')
   assert.equal(await page.evaluate(() => window.applied.guide), true)
   assert.equal(await page.evaluate(() => window.applied.autoOrdinary), false)
+  assert.equal(await page.evaluate(() => window.applied.modelSlot), 'primary')
+  assert.equal(await page.evaluate(() => window.saved.provider), 'openai')
   assert.equal(await page.evaluate(() => localStorage.getItem('autoOrdinary')), 'on')
   await page.evaluate(() => localStorage.removeItem('autoOrdinary'))
 

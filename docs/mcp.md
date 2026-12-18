@@ -4,7 +4,7 @@ The Open Skydive source tree includes a zero-dependency stdio [Model Context Pro
 
 ## Quick setup (standalone, zero API key)
 
-Use a checkout containing `desktop/mcp.mjs` and Node.js 22.12+. The 0.6.0 desktop app includes the optional bridge. Run the standalone MCP server from the source tree. On Linux, standalone capture uses X11 with ImageMagick's `import` or `scrot`. For OCR, install Tesseract and the language data you need.
+Use a checkout containing `desktop/mcp.mjs` and Node.js 22.12+. Desktop versions 0.6.0 and later include the optional bridge. Run the standalone MCP server from the source tree. On Linux, standalone capture uses X11 with ImageMagick's `import` or `scrot`. For OCR, install Tesseract and the language data you need.
 
 **Screen sharing.** Standalone capture can read the entire display. Observation returns the image to the connected MCP client. Locate and visual decision requests send the image and prompts to the configured Valen endpoint, which defaults to a hosted service. For a text-only decision, provide `text` and omit image inputs and screen capture. Set `include_screen: true` to attach the screen to a text prompt. Use a local endpoint for private material.
 

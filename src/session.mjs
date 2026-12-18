@@ -2,6 +2,7 @@ import {
   action,
   axTarget,
   canAutoRunOrdinary,
+  canAutoRunTurbo,
   canShareTaskApproval,
   createAxContext,
   delay,
@@ -52,6 +53,7 @@ export const defaults = Object.freeze({
   fastClicks: false,
   taskReview: false,
   autoOrdinary: false,
+  turbo: false,
   countdown: true,
   verifyGoal: false,
   reviseGoal: false,
@@ -84,6 +86,18 @@ function canRepeatNavigation(task, a, config) {
   if (task.before == null || task.frame == null || task.frame === task.before) return false
   const recent = task.history.slice(-6)
   return recent.length < 6 || !recent.every((old) => describe(old) === describe(a))
+}
+
+function oscillatingScroll(history, a) {
+  if (a.name !== 'scroll' || !a.dy) return false
+  const recent = history.slice(-4)
+  if (recent.length < 4 || !recent.every((old) => old.name === 'scroll' && old.dy)) return false
+  const dirs = [...recent.map((old) => Math.sign(old.dy)), Math.sign(a.dy)]
+  let reversals = 0
+  for (let i = 1; i < dirs.length; i++) {
+    if (dirs[i] !== dirs[i - 1]) reversals++
+  }
+  return reversals >= 2
 }
 
 function canRepeatReviewedClick(task, a, config) {
@@ -182,11 +196,13 @@ function checkModelStep(task, a, config) {
     return
   }
   const last = task.history.slice(-2)
+  const scrollLoop = oscillatingScroll(task.history, a)
   const repeatedNonClick =
-    !clicks.has(a.name) &&
-    last.length === 2 &&
-    last.every((old) => describe(old) === describe(a)) &&
-    !canRepeatNavigation(task, a, config)
+    scrollLoop ||
+    (!clicks.has(a.name) &&
+      last.length === 2 &&
+      last.every((old) => describe(old) === describe(a)) &&
+      !canRepeatNavigation(task, a, config))
   const repeatedClickOrType = repeatedInput(task.history, a) && !canRepeatReviewedClick(task, a, config)
   if (repeatedNonClick || repeatedClickOrType) {
     const fallbackError = Error('检测到连续重复的动作，请接管或换个说法')
@@ -198,7 +214,9 @@ function checkModelStep(task, a, config) {
           : 'This click repeats a recent click at the same spot. If you already clicked a text field and it is focused, emit primary+a (if replacing) and type directly without clicking again; otherwise choose a different control, adjusted coordinates, or keyboard navigation.'
         : a.name === 'type'
           ? 'This text was already typed in the previous step. Check the current screen and move to the next unsatisfied step, or return done if finished.'
-          : 'This action repeats previous steps. Re-read the current screen and choose a different action or control.'
+          : scrollLoop
+            ? 'You have been scrolling back and forth without acting. Check earlierActionsSummary and completedActions notes for completed items, then act directly on the next visible unprocessed item or return done.'
+            : 'This action repeats previous steps. Re-read the current screen and choose a different action or control.'
       throw new StalePlan('validation', {
         data: { rejectedAction: describe(a), reason },
         fallbackError,
@@ -1039,7 +1057,7 @@ export class Session {
       const isOrdinaryClick = (act) => !forceManual && !isAxClick(act) && !hitsProtected(act) &&
         cfg.desktop && cfg.fastClicks && act.name === 'click' &&
         !act.review && !act.messageReview && !act[ocrTarget] && !task.voice && !task.flow
-      if (task.turn?.streaming && groupKeyboard && !sameApprovedFocus && !cfg.autoOrdinary && cfg.brain === 'single' && !crossCheck && isOrdinaryClick(a)) {
+      if (task.turn?.streaming && groupKeyboard && !sameApprovedFocus && !cfg.autoOrdinary && !cfg.turbo && cfg.brain === 'single' && !crossCheck && isOrdinaryClick(a)) {
         const suffix = await task.turn.finish()
         signal.throwIfAborted()
         if (suffix) {
@@ -1049,8 +1067,8 @@ export class Session {
         }
       }
       const autoRun = !forceManual && !task.local && !task.voice && !task.flow &&
-        cfg.desktop && cfg.autoOrdinary && cfg.brain === 'single' && !crossCheck &&
-        canAutoRunOrdinary(a)
+        cfg.desktop && cfg.brain === 'single' && !crossCheck &&
+        ((cfg.turbo && canAutoRunTurbo(a)) || (cfg.autoOrdinary && canAutoRunOrdinary(a)))
       const ordinaryClick = isOrdinaryClick(a)
       // In Single mode with fastClicks + taskReview, ordinary clicks run without
       // a prompt once typing isn't waiting on initial approval, keeping in-app
@@ -1084,7 +1102,7 @@ export class Session {
         const start = performance.now()
         const approval = this.ask(a, signal, {
           grouped: startApproval,
-          required: groupReview || cfg.autoOrdinary || forceManual || !!a.messageReview,
+          required: groupReview || cfg.autoOrdinary || cfg.turbo || forceManual || !!a.messageReview,
           messageReview: a.messageReview,
         }).then(() => {
           signal.throwIfAborted()

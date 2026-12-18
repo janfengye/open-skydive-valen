@@ -1,4 +1,3 @@
-import { openPractice } from './launch-practice.mjs'
 // Exercise the installed UI with a disposable profile, no real key, mic, desktop capture or model request.
 import { _electron } from 'playwright-core'
 import { join } from 'node:path'
@@ -19,11 +18,13 @@ if (process.platform === 'darwin') flags.push('--use-mock-keychain')
 if (process.env.SKYDIVE_TEST_NO_SANDBOX === '1') flags.push('--no-sandbox')
 let app
 try {
-  app = await _electron.launch({
+  const launch = (env) => _electron.launch({
+    env,
     executablePath: exe || createRequire(import.meta.url)('electron'),
     args: exe ? flags : [...flags, '.'],
     timeout: 30000,
   })
+  app = await launch()
   const p = await app.firstWindow()
   p.setDefaultTimeout(6500)
   const $ = (s) => p.locator('#' + s)
@@ -32,11 +33,19 @@ try {
   p.on('pageerror', (e) => errors.push(e.message))
   await p.waitForSelector('body[data-ready=yes]')
   assert(await $('launch').isVisible())
+  if ((await boot()).standby) await $('launchBack').click()
+  assert(await $('launchDemo').isVisible())
+  assert(await $('launchKey').isHidden())
+  await $('welcomeDesktop').click()
   for (const id of ['launchDeepSeek', 'launchOpenAI', 'launchCustom']) assert(await $(id).isVisible())
   assert.equal(await $('brainSingle').getAttribute('aria-pressed'), 'true')
   assert.equal(await $('launchPrelocate').isChecked(), false)
   if (!(await boot()).defaultVisionSlot) {
     assert(await $('launchKey').isVisible())
+    assert.equal(await $('launchOpenAI').getAttribute('aria-pressed'), 'true')
+    assert.match(await $('launchKeyHint').innerText(), /gpt-6\.1-terra/)
+    assert.match(await $('launchDisclosure').innerText(), /OpenAI/)
+    assert.equal(await $('launchKey').getAttribute('type'), 'password')
     assert(await $('launchStart').isDisabled())
     assert(await $('launchTest').isDisabled())
     await app.evaluate(({ shell }) => {
@@ -44,8 +53,16 @@ try {
       globalThis.testOriginalOpenExternal = shell.openExternal
       shell.openExternal = async (url) => { globalThis.testKeyUrl = url }
       globalThis.fetch = async (url, init) => {
-        if (url.href !== 'https://api.deepseek.com/chat/completions') throw Error('Unexpected host')
         const body = JSON.parse(init.body)
+        if (url.href === 'https://api.openai.com/v1/responses') {
+          if (body.model !== 'gpt-6.1-terra' || !body.input[0]?.content[1]?.image_url ||
+              init.headers.Authorization !== 'Bearer local-openai-only') throw Error('Unexpected OpenAI request')
+          return Response.json({
+            status: 'completed',
+            output: [{ type: 'message', content: [{ type: 'output_text', text: '{"color":"blue"}' }] }],
+          })
+        }
+        if (url.href !== 'https://api.deepseek.com/chat/completions') throw Error('Unexpected host')
         if (body.model !== 'deepseek-flash' || body.messages[0].content[1]?.type !== 'image_url')
           throw Error('Expected DeepSeek visual request')
         if (init.headers.Authorization !== 'Bearer local-setup-only') return new Response(null, { status: 401 })
@@ -55,7 +72,16 @@ try {
       }
     })
     try {
-      await $('launchDeepSeekKeys').click()
+      await $('launchCreateKey').click()
+      assert.equal(await app.evaluate(() => globalThis.testKeyUrl), 'https://platform.openai.com/api-keys')
+      await $('launchKey').fill('local-openai-only')
+      await $('launchTest').click()
+      await p.waitForFunction(() => !document.querySelector('#launchTest').disabled)
+      assert.match(await $('launchTestResult').innerText(), /图片测试通过|Image test passed/)
+      await $('launchDeepSeek').click()
+      assert.equal(await $('launchKey').inputValue(), '')
+      assert(await $('launchTestResult').isHidden())
+      await $('launchCreateKey').click()
       assert.equal(await app.evaluate(() => globalThis.testKeyUrl), 'https://platform.deepseek.com/api_keys')
       await $('launchKey').fill('local-invalid-key')
       await $('launchTest').click()
@@ -81,6 +107,7 @@ try {
     await $('launchOpenAI').click()
     assert(await $('launchTestResult').isHidden())
     assert.equal(await $('launchKey').inputValue(), '')
+    await $('launchSettings').click()
     assert.equal(await $('provider').inputValue(), 'openai')
     assert(await $('openaiModel').isVisible())
     assert.equal(await $('openaiModel').inputValue(), 'gpt-6.1-terra')
@@ -89,12 +116,12 @@ try {
     assert(await $('modelId').isHidden())
     await $('closeSettings').click()
   }
-  await openPractice(p)
+  await $('launchBack').click()
   // Keep the real pointer stationary. A simulated mouse can snap back to
   // the OS pointer and correctly trigger takeover mid-command on macOS.
   await p.bringToFront()
   const before = await boot()
-  await $('runDemo').evaluate((button) => button.click())
+  await $('launchDemo').evaluate((button) => button.click())
   await p.waitForFunction(() => document.querySelector('#feedback').dataset.phase === 'done').catch(async (error) => {
     throw Error('The offline demo did not finish: ' + await $('status').textContent(), { cause: error })
   })
@@ -280,6 +307,7 @@ try {
   }
   await $('closeSettings').click()
   await $('home').click()
+  await $('welcomeDesktop').click()
   await $('launchCustom').click()
   assert.equal(await $('provider').inputValue(), 'proxy')
   assert(await $('baseUrl').evaluate((node) => node === document.activeElement))
@@ -327,6 +355,17 @@ try {
     await $('closeSettings').click()
   }
   assert.deepEqual(errors, [])
+  await app.close()
+  app = await launch({ ...process.env, DEEPSEEK_API_KEY: 'local-return-only' })
+  const panel = await app.firstWindow()
+  await panel.waitForSelector('body.standby[data-ready=yes] #quickCommand')
+  const state = await panel.evaluate(() => window.sky.call('boot'))
+  assert.equal(state.defaultVisionSlot, 'deepseek')
+  assert.equal(state.settings.desktop, false)
+  assert(await panel.locator('#welcome').isHidden())
+  await panel.locator('#launchBack').click()
+  await panel.locator('#welcome').waitFor()
+  assert.equal(await panel.evaluate(async () => (await window.sky.call('boot')).standby), false)
   console.log('Session-only setup, URL validation, model consent, secret isolation and restore passed')
 } finally {
   await app?.close()

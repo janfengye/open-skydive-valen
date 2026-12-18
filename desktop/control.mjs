@@ -136,6 +136,26 @@ export class Control {
       if (contains(panel, p)) throw Error('操作位置被控制条遮挡，请拖动控制条后重试')
       if (!contains(this.area, p)) throw Error('请将鼠标移回工作区')
     }
+    const targetPoint = a.x != null ? toPoint(a, this.area) : null
+    const ownerAtTarget =
+      this.os === 'darwin' && targetPoint ? (this.driver.windowOwnerAt?.(targetPoint) ?? null) : null
+    if (this.os === 'darwin' && a.messageReview && ownerAtTarget && this.target && ownerAtTarget !== this.target) {
+      throw Error('无法确认目标窗口，已取消输入')
+    }
+    // On macOS, inactive windows (such as Electron/Qt apps) often swallow the
+    // first synthetic click to activate the window instead of firing the control.
+    // Restore focus to the target app before moving/clicking when the panel holds
+    // focus and the target app owns the click location (or owner lookup is absent).
+    if (
+      this.os === 'darwin' &&
+      this.panel.isFocused() &&
+      this.target &&
+      (!ownerAtTarget || ownerAtTarget === this.target)
+    ) {
+      await this.restore(signal)
+      signal.throwIfAborted()
+      await delay(25, signal)
+    }
     const fastSingle =
       this.os === 'linux' && cfg.speed === 'fast' && a.name === 'click' && !a[ocrTarget] && !axClick
     const move = async (dest, dragging) => {
@@ -216,6 +236,7 @@ export class Control {
       return a.dx ? this.driver.wheel(a.dy ?? 0, a.dx) : this.driver.wheel(a.dy)
     }
     const button = a.name === 'rightClick' ? 'right' : 'left'
+    let activatedOwner = null
     for (let count = 1; count <= (a.name === 'doubleClick' ? 2 : 1); count++) {
       if (count > 1) await delay(55, signal)
       if (count > 1 || verifyAx?.checkProtected) this.observe()
@@ -224,7 +245,45 @@ export class Control {
       guard(this.sample)
       if (verifyAx?.checkProtected?.(this.sample)) throw Error('落点位于受保护区域，已取消点击')
       if (this.sample.buttons) throw Error('请先松开鼠标按键')
-      assertFocus?.()
+      if (activatedOwner) {
+        if (this.driver.foreground() !== activatedOwner) throw Error('无法确认目标窗口，已取消输入')
+      } else {
+        assertFocus?.()
+      }
+      if (
+        count === 1 &&
+        this.os === 'darwin' &&
+        !axClick &&
+        !a.messageReview &&
+        ownerAtTarget &&
+        (this.panel.isFocused() || this.driver.foreground() !== ownerAtTarget)
+      ) {
+        if (this.panel.isFocused()) this.panel.blur()
+        try {
+          this.driver.activate(ownerAtTarget)
+          for (let i = 0; i < 16; i++) {
+            await delay(25, signal)
+            if (!this.panel.isFocused() && this.driver.foreground() === ownerAtTarget) {
+              activatedOwner = ownerAtTarget
+              break
+            }
+          }
+        } catch {
+          signal.throwIfAborted()
+        }
+        if (activatedOwner) await delay(30, signal)
+        signal.throwIfAborted()
+        this.observe()
+        signal.throwIfAborted()
+        this.assertDisplay()
+        guard(this.sample)
+        if (verifyAx?.checkProtected?.(this.sample)) throw Error('落点位于受保护区域，已取消点击')
+        if (this.sample.buttons) throw Error('请先松开鼠标按键')
+        if (targetPoint && distance(targetPoint, this.sample) > 3) throw Error('指针偏离目标，已停止')
+        if (activatedOwner && this.driver.foreground() !== activatedOwner) {
+          throw Error('无法确认目标窗口，已取消输入')
+        }
+      }
       this.held = { button, count }
       try {
         this.driver.button(button, true, this.sample, count)

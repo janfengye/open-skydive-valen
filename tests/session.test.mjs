@@ -1873,6 +1873,62 @@ test('autoOrdinary runs routine typed desktop actions without prompts while keep
   }
 })
 
+test('turbo auto-runs typed clicks, typing, drag, enter and messageReview sends without prompts while keeping flagged review and voice manual', async () => {
+  const messageReview = { recipient: 'Alex', text: 'Sounds good' }
+  const sendClick = { name: 'click', x: 960, y: 950, messageReview }
+  const sendEnter = { name: 'key', key: 'enter', messageReview }
+  const drag = { name: 'drag', x: 200, y: 200, x2: 400, y2: 200 }
+  const riskyClick = { name: 'click', x: 500, y: 500, review: 'Delete permanently' }
+  const rounds = [
+    [{ name: 'rightClick', x: 480, y: 630 }],
+    [{ name: 'click', x: 520, y: 650 }, { name: 'type', text: 'Sounds good' }],
+    [sendClick],
+    [sendEnter],
+    [drag],
+    [riskyClick],
+    [done],
+  ]
+  const { session, states, actions } = harness(
+    {
+      plan(task) {
+        task.observe({ hash: 'turbo-frame-' + task.rounds })
+        return rounds[task.rounds - 1] ?? [done]
+      },
+    },
+    { desktop: true, mode: 'vision', brain: 'single', speed: 'fast', turbo: true, countdown: false, quick: false },
+  )
+  const work = session.submit('Reply to Alex and send')
+  try {
+    for (let i = 0; i < 120 && session.state.phase !== 'review'; i++) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    assert.equal(session.state.phase, 'review')
+    assert.equal(session.state.countdownMs, 0)
+    assert.equal(actions.length, 6)
+    session.review(session.state.id, true)
+    await work
+    assert.equal(session.state.phase, 'done')
+    assert.equal(actions.length, 7)
+    assert.equal(states.filter((s) => s.phase === 'review').length, 1)
+  } finally {
+    session.stop()
+    await work
+  }
+  const voiceHarness = harness(
+    { plan: (task) => (task.rounds === 1 ? [sendClick] : [done]) },
+    { desktop: true, mode: 'vision', brain: 'single', turbo: true, countdown: false, quick: false },
+  )
+  const spoken = voiceHarness.session.submit('Send now', { voice: true })
+  try {
+    await tick()
+    assert.equal(voiceHarness.session.state.phase, 'review')
+    assert.equal(voiceHarness.actions.length, 0)
+  } finally {
+    voiceHarness.session.stop()
+    await spoken
+  }
+})
+
 test('desktop vision self-corrects a repeated field click once via validationFeedback and stops if repeated again', async () => {
   const feedbacks = []
   const { session, actions } = harness(
@@ -1985,6 +2041,33 @@ test('visibly advancing scroll and arrow keys can repeat up to 6 times and stop 
   await session.submit('Scroll down to bottom')
   assert.equal(session.state.phase, 'done')
   assert.equal(actions.length, 4)
+})
+
+test('oscillating up/down scroll triggers validationFeedback so the planner recovers instead of looping', async () => {
+  const feedbacks = []
+  const seq = [-500, 500, -500, 500, -500]
+  const { session, actions } = harness(
+    {
+      async plan(task) {
+        await task.observeAfterInput(async () => 'osc-' + task.history.length, String)
+        if (task.validationFeedback) {
+          feedbacks.push(task.validationFeedback)
+          return [{ name: 'click', x: 500, y: 300, note: 'replied 3/4' }]
+        }
+        if (task.history.length < seq.length) {
+          return [{ name: 'scroll', dy: seq[task.history.length], note: 'finding msg 3' }]
+        }
+        return [done]
+      },
+    },
+    { desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false },
+  )
+  await session.submit('Reply to 4 messages')
+  assert.equal(session.state.phase, 'done')
+  assert.equal(feedbacks.length, 1)
+  assert.match(feedbacks[0].reason, /scrolling back and forth/i)
+  assert.equal(actions.at(-1).name, 'click')
+  assert.equal(actions.at(-1).note, 'replied 3/4')
 })
 
 test('an unchanged desktop frame allows one corrective input with validationFeedback, still rejects done and double stall', async () => {

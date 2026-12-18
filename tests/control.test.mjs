@@ -1335,3 +1335,129 @@ test('Control.perform skips verifyOcrClick for advisory observedLabel clicks', a
   assert.equal(locateCalls, 0)
   assert.equal(state.events.filter((e) => e[0] === 'button' && e[2] === true).length, 1)
 })
+
+test('Control.perform on macOS activates the clicked window before posting pointer clicks', async (t) => {
+  // 1. Panel focused + click lands on existing target app: restores target BEFORE move/button.
+  {
+    const order = []
+    const { state, control } = harness(t, {
+      os: 'darwin',
+      driver: {
+        windowOwnerAt: () => 10,
+        activate(id) {
+          order.push(['activate', id])
+          state.foreground = id
+        },
+        move(pos) {
+          order.push(['move', state.panelFocused, state.foreground])
+          state.sample = { ...state.sample, ...pos }
+        },
+        button(which, down) {
+          order.push(['button', which, down, state.panelFocused, state.foreground])
+        },
+      },
+    })
+    state.panelFocused = true
+    state.foreground = null
+    await control.perform(
+      { name: 'click', x: 300, y: 300 },
+      { guide: false, speed: 'fast' },
+      new AbortController().signal,
+      () => assert.equal(state.panelFocused ? control.target : state.foreground, 10),
+    )
+    assert.deepEqual(order[0], ['activate', 10])
+    assert.deepEqual(order[1], ['move', false, 10])
+    assert.deepEqual(order[2], ['button', 'left', true, false, 10])
+  }
+
+  // 2. Panel focused + control.target is null (just entered desktop mode): activates window under click point after assertFocus.
+  {
+    const order = []
+    const { state, control } = harness(t, {
+      os: 'darwin',
+      driver: {
+        windowOwnerAt: () => 42,
+        activate(id) {
+          order.push(['activate', id])
+          state.foreground = id
+        },
+        button(which, down) {
+          order.push(['button', which, down, state.panelFocused, state.foreground])
+        },
+      },
+    })
+    control.target = null
+    state.panelFocused = true
+    state.foreground = null
+    let focusChecked = 0
+    await control.perform(
+      { name: 'doubleClick', x: 300, y: 300 },
+      { guide: false, speed: 'fast' },
+      new AbortController().signal,
+      () => {
+        focusChecked++
+        assert.equal(state.panelFocused ? control.target : state.foreground, null)
+      },
+    )
+    assert.equal(focusChecked, 1)
+    assert.deepEqual(order, [
+      ['activate', 42],
+      ['button', 'left', true, false, 42],
+      ['button', 'left', false, false, 42],
+      ['button', 'left', true, false, 42],
+      ['button', 'left', false, false, 42],
+    ])
+  }
+
+  // 3. Panel focused + click targets a DIFFERENT visible window (pid 77) than previous target (pid 10):
+  // never raises pid 10 over pid 77; activates pid 77 right before pressing mouse down.
+  {
+    const order = []
+    const { state, control } = harness(t, {
+      os: 'darwin',
+      driver: {
+        windowOwnerAt: () => 77,
+        activate(id) {
+          order.push(['activate', id])
+          state.foreground = id
+        },
+        button(which, down) {
+          order.push(['button', which, down, state.panelFocused, state.foreground])
+        },
+      },
+    })
+    state.panelFocused = true
+    state.foreground = null
+    await control.perform(
+      { name: 'click', x: 300, y: 300 },
+      { guide: false, speed: 'fast' },
+      new AbortController().signal,
+      () => assert.equal(state.panelFocused ? control.target : state.foreground, 10),
+    )
+    assert.deepEqual(order, [
+      ['activate', 77],
+      ['button', 'left', true, false, 77],
+      ['button', 'left', false, false, 77],
+    ])
+  }
+
+  // 4. messageReview send click refuses to click if another window (pid 77) covers target (pid 10).
+  {
+    const { state, control } = harness(t, {
+      os: 'darwin',
+      driver: {
+        windowOwnerAt: () => 77,
+      },
+    })
+    state.panelFocused = true
+    await assert.rejects(
+      control.perform(
+        { name: 'click', x: 300, y: 300, messageReview: { recipient: 'Alex', text: 'Hi' } },
+        { guide: false, speed: 'fast' },
+        new AbortController().signal,
+      ),
+      /无法确认目标窗口/,
+    )
+    assert.equal(state.events.filter((e) => e[0] === 'button').length, 0)
+  }
+})

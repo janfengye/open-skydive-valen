@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join, dirname } from 'node:path'
 import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { createSetup } from './setup.mjs'
 import { probeConnection } from './probe.mjs'
@@ -89,6 +90,8 @@ const primaryInstance = claimSingleInstance(app, () => revealWindow(win))
 const speech = new SpeechPool()
 const ocr = createOcrReader()
 let mic = false,
+  testingMic = false,
+  standby = false,
   openedMicAt = -Infinity,
   utteranceId = 0,
   onset,
@@ -837,22 +840,21 @@ const host = {
       if (!control) throw Error('桌面控制已退出')
       mark({ name: 'clearPreview' })
       await dodgePanelFor(a, signal)
-      if (process.platform === 'darwin' && a.messageReview && win.isFocused() && control.target) {
-        await control.restore(signal)
-      }
       await control.perform(a, cfg, signal, assertFocus, beforePress, verifyAx)
       if (cfg.mode === 'vision' && !cfg.guide && !session.task?.voice && !session.task?.flow) {
         const settleMs =
           a.name === 'type' || (a.name === 'key' && (a.key === 'primary+k' || a.key === 'primary+f'))
             ? 260
-            : a.name === 'click' || a.name === 'move' || a.name === 'rightClick'
-              ? 220
-              : 0
-        // Give desktop UI transitions, search popovers and dropdown results a brief window to paint.
+            : a.name === 'scroll'
+              ? 240
+              : a.name === 'click' || a.name === 'move' || a.name === 'rightClick'
+                ? 220
+                : 0
+        // Give desktop UI transitions, smooth scrolling, search popovers and dropdown results a brief window to paint.
         if (settleMs) await delay(settleMs, signal)
       }
       if (stream.active) stream.invalidate()
-      timing(a.name, started)
+      timing(a.name === 'scroll' ? `scroll(dy=${a.dy ?? 0},dx=${a.dx ?? 0})` : a.name, started)
       return
     }
     await request('perform', { action: a, speed: cfg.speed }, signal)
@@ -1042,6 +1044,7 @@ const turns = new SpeechTurns({
 })
 
 function stopMic() {
+  testingMic = false
   targets.clear()
   stream.stop()
   if (session.task?.flow && session.controller) session.stop()
@@ -1163,7 +1166,7 @@ async function dodgePanelFor(a, signal) {
   await delay(70, signal)
 }
 
-function makePanel() {
+function positionPanel(height) {
   const { workArea } = screen.getPrimaryDisplay()
   const width = Math.min(510, workArea.width)
   win.setMinimumSize(300, 60)
@@ -1174,8 +1177,13 @@ function makePanel() {
     x: workArea.x + Math.max(0, workArea.width - width - 16),
     y: workArea.y + 14,
     width,
-    height: 144,
+    height: Math.min(height, workArea.height),
   })
+}
+
+function makePanel() {
+  standby = false
+  positionPanel(144)
   overlay = new BrowserWindow({
     ...control.area,
     frame: false,
@@ -1195,6 +1203,7 @@ function makePanel() {
 }
 
 function makeStudio() {
+  standby = false
   const area = screen.getPrimaryDisplay().workArea
   const width = Math.min(1120, area.width)
   const height = Math.min(820, area.height)
@@ -1320,7 +1329,8 @@ async function startMic(inStudio = false) {
 
 function permissionHandlers() {
   const profile = win.webContents.session
-  const audioOnly = (wc, permission) => wc === win.webContents && permission === 'media' && mic
+  const audioOnly = (wc, permission, _origin, details) =>
+    wc === win.webContents && permission === 'media' && (mic || testingMic) && details?.mediaType !== 'video'
   profile.setPermissionCheckHandler(audioOnly)
   profile.setPermissionRequestHandler((wc, permission, callback, details) => {
     callback(!!(audioOnly(wc, permission) && details.mediaTypes?.every((t) => t === 'audio')))
@@ -1331,6 +1341,7 @@ function capabilities() {
   const axSupported = supportsAxTree()
   return {
     connection: setup.status(),
+    standby,
     updater: updater ? updater.status() : null,
     canInstallVoice: !config.voicePath,
     mode: session.config.mode,
@@ -1380,6 +1391,19 @@ function register() {
       switch (op) {
         case 'boot':
           return capabilities()
+        case 'expand':
+          if (standby) makeStudio()
+          break
+        case 'testMic':
+          // The volume meter runs locally. Keep the PCM / speech planner gate closed.
+          testingMic = data === true && !mic && !control
+          return testingMic
+        case 'permissions':
+          if (process.platform === 'darwin') return {
+            accessibility: systemPreferences.isTrustedAccessibilityClient(false),
+            screen: systemPreferences.getMediaAccessStatus('screen') === 'granted',
+          }
+          break
         case 'doctor':
           return await runDoctor({ systemPreferences, config })
         case 'checkUpdate':
@@ -1393,6 +1417,10 @@ function register() {
           return updater.status()
         }
         case 'openSettings':
+          if (process.platform === 'win32' && data === 'microphone')
+            await shell.openExternal('ms-settings:privacy-microphone')
+          if (process.platform === 'darwin' && Object.hasOwn(MAC_SETTINGS_URLS, data))
+            await shell.openExternal(MAC_SETTINGS_URLS[data])
           if (
             process.platform === 'darwin' &&
             typeof data === 'string' &&
@@ -1436,12 +1464,17 @@ function register() {
           if (!modelFiles()) {
             installing = true
             try {
-              await promisify(execFile)(process.execPath, [join(root, 'tools', 'voice-install.mjs')], {
+              const download = promisify(execFile)(process.execPath, [join(root, 'tools', 'voice-install.mjs')], {
                 env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
                 windowsHide: true,
                 timeout: 900000,
                 maxBuffer: 4 * 1024 * 1024,
               })
+              createInterface({ input: download.child.stdout }).on('line', (line) => {
+                const match = /^已下载 (\d+\.\d MB(?: \d+%)?)$/.exec(line)
+                if (match) send('voiceProgress', match[1])
+              })
+              await download
               if (!modelFiles()) throw Error()
             } catch {
               throw Error('下载失败，请检查网络或镜像后重试')
@@ -1453,7 +1486,7 @@ function register() {
         case 'selectRegion':
           return await chooseRegion(data)
         case 'layout':
-          if (control && Number.isFinite(data)) {
+          if ((control || standby) && Number.isFinite(data)) {
             const area = screen.getPrimaryDisplay().workArea
             const bounds = win.getBounds()
             const height = Math.min(area.height, Math.max(82, Math.ceil(data)))
@@ -1564,7 +1597,11 @@ else app.whenReady().then(async () => {
     webPreferences: prefs('preload.cjs'),
   })
   restrict(win)
-  makeStudio()
+  const { source, unreadable } = setup.status()
+  // Size the window before first paint. Only explicit consent constructs Control or an overlay.
+  standby = !unreadable && (source === 'locked' || !!defaultVisionSlot(config))
+  if (standby) positionPanel(245)
+  else makeStudio()
   permissionHandlers()
   register()
   const shortcuts = shortcutCandidates(process.platform)

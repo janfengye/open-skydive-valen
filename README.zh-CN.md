@@ -28,7 +28,8 @@
 
 ## News · 版本动态
 
-- **[v0.6.0](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.0)** · 2026-12-17　首页可直接连接并测试视觉模型。明确指定的网址可直接打开，单脑文字任务可选合并确认连续键盘输入。
+- **[v0.6.1](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.1)** · 2026-12-18　点「一键体验」即可离线试用。首页可下载语音包、检测麦克风或连接桌面。已配置用户直接进入悬浮控制栏。
+- **[v0.6.0](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.0)** · 2026-12-17　首页可直接连接并测试视觉模型。明确指定的网址可直接打开，文字任务可选合并确认连续键盘输入。
 - **[v0.5.0](https://github.com/Valen-Team/open-skydive/releases/tag/v0.5.0)** · 2026-12-17　用中文下指令时，可以停顿后继续说，也可以中途改口。改进了 Windows 高分屏截图和输入焦点处理。
 - **[v0.4.1 预览版](https://github.com/Valen-Team/open-skydive/releases/tag/v0.4.1)** · 2026-12-16　启动页可选单脑或双脑，也可以直接进入离线练习，无需密钥。
 - **[v0.4.0](https://github.com/Valen-Team/open-skydive/releases/tag/v0.4.0)** · 2026-12-15　新增「夜航现场」练习、语音包安装引导和模型连接测试。
@@ -37,15 +38,15 @@
 
 ## 下载安装
 
-安装 **Open Skydive 0.6.0** 后，点 **进入练习画布**。离线文字练习无需 API 密钥或桌面权限。
+安装 **Open Skydive 0.6.1** 后，点 **一键体验**，看画布换配色、改标题、圈出收藏。无需 API 密钥或桌面权限。
 
 | 平台 | 安装包 | 首次打开 |
 | --- | --- | --- |
-| macOS · Apple 芯片 | [下载 DMG](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/Open-Skydive-0.6.0-mac-arm64.dmg) | 打开磁盘映像，把 **Open Skydive** 拖入「应用程序」。本版未经 Apple 公证。如果系统拦截，按 [macOS 首次打开步骤](docs/packaging.md#macos-first-launch)操作。 |
-| Windows · x64 | [下载 EXE](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/Open-Skydive-0.6.0-windows-x64.exe) | 运行安装程序，再从「开始」菜单打开 **Open Skydive**。安装程序未签名，系统可能显示 SmartScreen 提示。 |
-| Debian / Ubuntu · x64 | [下载 DEB](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/open-skydive_0.6.0_amd64.deb) | 安装后从应用菜单打开 **Open Skydive**。控制桌面需要 X11。 |
+| macOS · Apple 芯片 | [下载 DMG](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.1/Open-Skydive-0.6.1-mac-arm64.dmg) | 打开磁盘映像，把 **Open Skydive** 拖入「应用程序」。本版未经 Apple 公证。如果系统拦截，按 [macOS 首次打开步骤](docs/packaging.md#macos-first-launch)操作。 |
+| Windows · x64 | [下载 EXE](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.1/Open-Skydive-0.6.1-windows-x64.exe) | 运行安装程序，再从「开始」菜单打开 **Open Skydive**。安装程序未签名，系统可能显示 SmartScreen 提示。 |
+| Debian / Ubuntu · x64 | [下载 DEB](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.1/open-skydive_0.6.1_amd64.deb) | 安装后从应用菜单打开 **Open Skydive**。控制桌面需要 X11。 |
 
-[0.6.0 全部下载](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.0) · [SHA-256 校验和](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/SHA256SUMS.txt) · [代码签名策略](docs/packaging.md#code-signing-policy) · [隐私策略](#privacy) · [安装和排障](docs/packaging.md) · [历史版本](https://github.com/Valen-Team/open-skydive/releases)
+[0.6.1 全部下载](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.1) · [SHA-256 校验和](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.1/SHA256SUMS.txt) · [代码签名策略](docs/packaging.md#code-signing-policy) · [隐私策略](#privacy) · [安装和排障](docs/packaging.md) · [历史版本](https://github.com/Valen-Team/open-skydive/releases)
 
 终端一行命令安装（自动校验 Release 的 SHA-256 摘要后落盘）：
 
@@ -67,7 +68,7 @@ irm https://raw.githubusercontent.com/Valen-Team/open-skydive/main/scripts/insta
 
 ## 一分钟上手
 
-在桌面应用的练习画布中打开 **♫ 夜航现场**，也可以[直接打开在线画布](https://valen-team.github.io/open-skydive/demo/)或[下载单文件 HTML](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.0/open-skydive.html)离线体验。
+在桌面应用的练习画布中打开 **♫ 夜航现场**，也可以[直接打开在线画布](https://valen-team.github.io/open-skydive/demo/)或[下载单文件 HTML](https://github.com/Valen-Team/open-skydive/releases/download/v0.6.1/open-skydive.html)离线体验。
 
 1. **改海报。** 点 **♫ 夜航现场 → 海报**，粘贴指令后按 **Enter**。
 
@@ -88,7 +89,7 @@ irm https://raw.githubusercontent.com/Valen-Team/open-skydive/main/scripts/insta
 
 ## 使用视觉模型
 
-1. **连接模型**　默认使用 DeepSeek 视觉，也可以点 **OpenAI**，或在 **自定义服务** 填写兼容端点的地址、协议、模型 ID 和密钥。[模型配置指南](docs/getting-started.zh-CN.md#model-setup)
+1. **连接模型**　点 **连接真实桌面**，默认选中 **OpenAI**。也可以切换到 **DeepSeek** 或 **自定义服务**。[模型配置指南](docs/getting-started.zh-CN.md#model-setup)
 2. **选模式和共享范围**　建议先选 **单脑**。**双脑** 默认还会把工作区截图和语音转写发给 Valen，核对意图、点击位置和操作结果。共享前先关闭敏感窗口。点 **允许截图并开启桌面控制** 会共享整个主屏。也可以在设置里点 **框选工作区**，只共享选区。
 3. **下指令**　可以直接打字。想用语音，先下载约 134 MB 的中英文语音包，再点麦克风。让目标窗口获得焦点，先试试 `圈出搜索框`。
 

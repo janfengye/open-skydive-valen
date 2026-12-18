@@ -376,6 +376,7 @@ export function action(input) {
     if (input.label) a.label = string(input.label, 100)
   }
   if (input.expectedEffect && !visibleOnly.has(a.name)) a.expectedEffect = string(input.expectedEffect, 240)
+  if (input.note && a.name !== 'done') a.note = string(input.note, 200)
   if (input.review) a.review = string(input.review, 160)
   if (input.messageReview !== undefined) {
     if (a.name !== 'click' && !(a.name === 'key' && a.key === 'enter')) throw Error('无效的消息发送动作')
@@ -521,6 +522,13 @@ export function canAutoRunOrdinary(a) {
   if (!a || a.review || a.messageReview || a[ocrTarget] || isAxClick(a)) return false
   if (ordinaryActions.has(a.name) || a.name === 'type') return true
   return a.name === 'key' && safeAutoKeys.has(a.key)
+}
+
+export function canAutoRunTurbo(a) {
+  if (!a || a.review || a[ocrTarget] || isAxClick(a)) return false
+  if (canAutoRunOrdinary(a)) return true
+  if (a.name === 'drag' || a.name === 'key') return true
+  return a.name === 'click' && !!a.messageReview
 }
 
 export function delay(ms, signal) {

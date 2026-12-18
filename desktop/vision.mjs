@@ -19,7 +19,7 @@ function historyPayload(history) {
   const offset = earlier.length - kept.length
   const earlierActionsSummary = [
     ...(offset > 0 ? [`(${offset} earlier steps omitted)`] : []),
-    ...kept.map((item, i) => `${offset + i + 1}. ${describe(item)}`),
+    ...kept.map((item, i) => `${offset + i + 1}. ${describe(item)}${item.note ? ' [' + item.note + ']' : ''}`),
   ]
   return {
     earlierActionsSummary,
@@ -35,7 +35,7 @@ export const instructions = [
   'Return ONLY valid minified JSON. Format {"actions":[{"name":"click","x":500,"y":320}]}.',
   'Use integer coordinates 0..1000 relative to the entire newest image. x from left, y from top. When practiceCanvasControls is available, use the exact control ID as target for a click or mark (sea=Sky, dusk=Sunset, forest=Forest, star=Favorite). Otherwise center on the visible target. Ignore the assistant panel.',
   'If currentRequest contains originalRequest and revisions, apply the revisions in order. Later revisions replace only conflicting requirements. Preserve the other requirements. Follow the requested step order.',
-  'For multi-step requests, track progress against earlierActionsSummary, completedActions, and the latest screenshot; skip already completed sub-steps and return done only after every requested sub-step is visibly complete.',
+  'For multi-step requests, track progress against earlierActionsSummary, completedActions, and the latest screenshot; skip already completed sub-steps and return done only after every requested sub-step is visibly complete. When working through a multi-item or scrolled task (such as replying to N messages or processing a list across scrolls), include a short "note" field on key actions summarizing completed items and the next remaining target (e.g. "note":"replied 2/4: msgA, msgB; scrolling up for #3") so you retain progress even after earlier items scroll off-screen. Never oscillate scrolling up and down without acting.',
   'Do one UI interaction per turn. If typing in a field, you may output up to THREE actions: click the field, optional primary+a, then type. If you already clicked a text field in completedActions (even if the focus ring or caret is subtle), emit primary+a (if replacing) and type directly without clicking it again. Never fill multiple fields in the same response. Never retype the same value after a completed type unless a clearly visible value disagrees. Do not add done until the result is visible.',
   'For toggles and seats, read the selected states and count before acting. Never click a selected target again unless asked to deselect it. Verify each requested change in the newest image. Report uncertainty if a change is missing. Do not repeat a drag or a click to check progress.',
   'Actions: move/click/doubleClick/rightClick {x,y}; drag {x,y,x2,y2}; scroll {dy,dx,x,y} dy positive down/negative up, optional dx positive right/negative left, up to 1200 pixels; type {text} single line, max 500 chars (use key shift+enter for a newline without submitting); key {key} allowed ' +

@@ -23,65 +23,91 @@
       <button class="outline" id="computer"><i data-icon="display"></i>控制电脑</button>
     </div>
   </header>
-  <section id="launch" aria-labelledby="launchTitle" hidden>
+  <section id="launch" aria-label="启动引导" hidden>
+    <div id="launchArt" aria-hidden="true">
+      <canvas id="launchLandscape"></canvas>
+      <div class="launchCaption">
+        <div><i data-icon="ridge"></i> THE ALPINE JOURNAL</div>
+        <strong>Above it all</strong>
+        <span><i data-icon="mic"></i>把配色换成日落</span>
+      </div>
+    </div>
+    <div class="launchPane">
     <div class="launchContent">
-      <div class="launchBrand">
-        <svg viewBox="0 0 224 60" aria-hidden="true">
-          <g fill="none" stroke-linecap="round" stroke-width="3">
-            <path stroke="#c7dcff" d="M4 30h.1M11 29v2M18 27v6M25 29v2M32 24v12M39 19v22M46 25v10M53 28v4M60 22v16M67 26v8M74 30h.1M150 30h.1M157 25v10M164 21v18M171 26v8M178 28v4M185 17v26M192 22v16M199 26v8M206 29v2M213 28v4M220 30h.1"/>
-            <path stroke="#74a7ff" d="M39 19v22M46 25v10M60 22v16M164 21v18M185 17v26M192 22v16"/>
-          </g>
-          <g transform="translate(82) scale(2.5)" fill="currentColor">
-            <path d="M2 11.4C2.4 5.8 6.5 2.2 12 2.2S21.6 5.8 22 11.4c-2.3-1.9-4.5-1.6-6.5 0-2.1-1.9-4.8-1.9-7 0-2-1.6-4.3-1.9-6.5 0Z"/>
-            <path d="m3.2 13 7.6 7.3a1.6 1.6 0 0 0 2.4 0l7.6-7.3M9 13l3 7 3-7" stroke="currentColor" fill="none" stroke-linecap="round" stroke-width="1.35"/>
-          </g>
-        </svg>
-        <h1 id="launchTitle">Open Skydive</h1>
-        <p>边说边操作，随时接管桌面。</p>
-      </div>
-      <div class="launchPractice">
-        <button id="launchPractice" class="outline" aria-describedby="launchPracticeHint">进入练习画布</button>
-        <p id="launchPracticeHint">无需 API 密钥或桌面权限。</p>
-      </div>
-      <div class="launchProviders" role="group" aria-label="模型连接">
-        <button id="launchDeepSeek" type="button" class="outline" aria-controls="modelHelp">DeepSeek</button>
-        <button id="launchOpenAI" type="button" class="outline" aria-controls="modelHelp">OpenAI</button>
-        <button id="launchCustom" type="button" class="outline" aria-controls="modelHelp">自定义服务</button>
-      </div>
-      <div id="launchCredentials">
-        <label for="launchKey">DeepSeek API 密钥</label>
-        <input id="launchKey" type="password" maxlength="4096" autocomplete="off" spellcheck="false" placeholder="粘贴 API 密钥" aria-describedby="launchKeyHint">
-        <p id="launchKeyHint">默认使用 DeepSeek V4.1 Flash。粘贴 DeepSeek 开放平台创建的 API 密钥。</p>
-        <div class="between launchConnectionActions">
-          <button id="launchDeepSeekKeys" type="button" class="setupLink">创建 DeepSeek API 密钥</button>
-          <button id="launchTest" type="button" class="outline" aria-describedby="launchTestNote" disabled>测试连接</button>
+      <button id="launchBack" hidden><i data-icon="back"></i>返回首页</button>
+      <section id="welcome">
+        <h1 id="launchTitle">欢迎使用<br>Open Skydive</h1>
+        <p class="lead">说一句话，或输入一条指令，让电脑跟上你的想法。</p>
+        <button id="launchDemo" class="solid" aria-describedby="launchPracticeHint"><i data-icon="play"></i>一键体验</button>
+        <p id="launchPracticeHint">试着换配色、改标题、圈出收藏。无需密钥或桌面权限。</p>
+        <button id="welcomeVoice" class="launchPath"><i data-icon="mic"></i><span><b>设置语音</b><small>下载离线语音包，测试麦克风</small></span><i data-icon="next"></i></button>
+        <button id="welcomeDesktop" class="launchPath"><i data-icon="display"></i><span><b>连接真实桌面</b><small>选择视觉模型，设置桌面权限</small></span><i data-icon="next"></i></button>
+      </section>
+      <section id="launchAudio" hidden>
+        <h1>设置语音</h1>
+        <p class="lead">语音在本机识别。只想打字？可以跳过这一步。</p>
+        <div id="launchSpeech" class="between">
+          <strong>1 · 离线中英语音</strong>
+          <button id="launchVoice">下载语音包</button>
+          <span id="launchVoiceState" role="status"></span>
         </div>
-        <p id="launchTestNote">测试只发送内置图片和固定短文本，可能产生 API 费用。</p>
-        <p id="launchTestResult" role="status" hidden></p>
-        <label id="rememberRow" class="launchCheck"><input type="checkbox" id="launchPersist" autocomplete="off">使用系统加密存储记住密钥</label>
-      </div>
-      <div id="launchConnected" class="between" hidden>
-        <strong id="launchModel"></strong>
-        <span id="launchReady">已配置</span>
-        <button id="launchUnlock" hidden>解锁已保存的连接</button>
-      </div>
-      <div role="group" aria-label="执行模式" class="launchModes">
-        <button id="brainSingle" aria-pressed="true"><i data-icon="single"></i>单脑</button>
-        <button id="brainDual" aria-pressed="false"><i data-icon="dual"></i>双脑</button>
-      </div>
-      <p id="brainHint" aria-live="polite"></p>
-      <div class="between" id="launchSpeech">
-        <span><i data-icon="mic"></i>本地中英语音</span>
-        <button id="launchVoice">下载语音包</button>
-        <span id="launchVoiceState" role="status"></span>
-      </div>
-      <label id="launchGuideRow" class="launchCheck"><input type="checkbox" id="launchGuide" autocomplete="off">只标注，不操作</label>
-      <label id="launchPrelocateRow" class="launchCheck"><input type="checkbox" id="launchPrelocate" autocomplete="off">开麦时先发一张主屏截图给 DeepSeek，提前定位控件</label>
-      <label id="launchAxRow" class="launchCheck" hidden><input type="checkbox" id="launchAx" autocomplete="off">同时共享当前窗口可见控件信息（辅助功能）</label>
-      <label id="launchAutoOrdinaryRow" class="launchCheck" hidden><input type="checkbox" id="launchAutoOrdinary" autocomplete="off">自动执行常规操作（仅发送与高风险前确认）</label>
-      <p id="launchDisclosure"></p>
+        <p class="launchNote">从 GitHub 下载并校验，安装后可离线使用。</p>
+        <div class="between micCheck">
+          <strong>2 · 测试麦克风</strong>
+          <button id="checkMic" class="outline"><i data-icon="mic"></i><span id="checkMicLabel">开始检测</span></button>
+        </div>
+        <meter id="micLevel" min="0" max="1" value="0" aria-label="输入音量"></meter>
+        <p id="micResult" class="launchNote" role="status">点击检测后，请允许麦克风访问并说几句话。只检测音量，6 秒后自动停止。</p>
+        <button id="micPermission" class="setupLink" hidden>打开麦克风设置</button>
+        <button id="voiceTry" class="solid">去画布试一试<i data-icon="next"></i></button>
+        <button id="voiceDesktop" class="setupLink">继续连接真实桌面</button>
+      </section>
+      <section id="launchDesktop" hidden>
+        <h1>连接真实桌面</h1>
+        <p id="modelIntro" class="lead">选一个服务商，填入密钥即可开始。语音包可稍后安装。</p>
+        <div class="launchProviders" role="group" aria-label="模型连接">
+          <button id="launchOpenAI" type="button" class="outline" aria-controls="launchCredentials">OpenAI</button>
+          <button id="launchDeepSeek" type="button" class="outline" aria-controls="launchCredentials">DeepSeek</button>
+          <button id="launchCustom" type="button" class="outline" aria-controls="modelHelp">自定义服务</button>
+        </div>
+        <div id="launchCredentials">
+          <label id="launchKeyLabel" for="launchKey">OpenAI API 密钥</label>
+          <input id="launchKey" type="password" maxlength="4096" autocomplete="off" spellcheck="false" placeholder="粘贴 API 密钥" aria-describedby="launchKeyHint">
+          <p id="launchKeyHint"></p>
+          <div class="between launchConnectionActions">
+            <button id="launchCreateKey" type="button" class="setupLink">创建 OpenAI API 密钥</button>
+            <button id="launchTest" type="button" class="outline" aria-describedby="launchTestNote" disabled>测试连接</button>
+          </div>
+          <p id="launchTestNote">测试只发送内置图片和固定短文本，可能产生 API 费用。</p>
+          <p id="launchTestResult" role="status" hidden></p>
+          <label id="rememberRow" class="launchCheck"><input type="checkbox" id="launchPersist" autocomplete="off">使用系统加密存储记住密钥</label>
+        </div>
+        <div id="launchConnected" class="between" hidden>
+          <strong id="launchModel"></strong>
+          <span id="launchReady">已配置</span>
+          <button id="launchUnlock" hidden>解锁已保存的连接</button>
+        </div>
+        <div id="launchPermissions" class="launchNote"></div>
+        <label id="launchGuideRow" class="launchCheck"><input type="checkbox" id="launchGuide" autocomplete="off">只标注，不操作</label>
+        <label id="launchAutoOrdinaryRow" class="launchCheck" hidden><input type="checkbox" id="launchAutoOrdinary" autocomplete="off">自动执行常规操作（仅发送与高风险前确认）</label>
+        <label id="launchTurboRow" class="launchCheck launchTurbo" hidden><input type="checkbox" id="launchTurbo" autocomplete="off">Turbo 全自动（含发送与 Enter，仅本次生效）</label>
+        <details id="launchOptions">
+          <summary>执行选项</summary>
+          <div role="group" aria-label="执行模式" class="launchModes">
+            <button id="brainSingle" aria-pressed="true"><i data-icon="single"></i>单脑</button>
+            <button id="brainDual" aria-pressed="false"><i data-icon="dual"></i>双脑</button>
+          </div>
+          <p id="brainHint" aria-live="polite"></p>
+          <label id="launchPrelocateRow" class="launchCheck"><input type="checkbox" id="launchPrelocate" autocomplete="off">开麦时先发一张主屏截图给 DeepSeek，提前定位控件</label>
+          <label id="launchAxRow" class="launchCheck" hidden><input type="checkbox" id="launchAx" autocomplete="off">同时共享当前窗口可见控件信息（辅助功能）</label>
+        </details>
+        <p id="launchDisclosure"></p>
+        <input id="quickCommand" type="text" placeholder="输入第一条桌面指令（可选）" aria-label="桌面指令" maxlength="2500" autocomplete="off" hidden>
+        <button id="launchStart" class="solid" aria-describedby="launchDisclosure"><i data-icon="display"></i><span id="launchStartLabel">允许截图并开启桌面控制</span></button>
+      </section>
       <p id="launchError" role="alert" hidden></p>
-      <button id="launchStart" class="solid" aria-describedby="launchDisclosure"><i data-icon="display"></i><span id="launchStartLabel">允许截图并开启桌面控制</span></button>
+      <button id="launchPractice"><i data-icon="ridge"></i>进入练习画布</button>
+    </div>
     </div>
   </section>
   <section class="studio practice">
@@ -154,8 +180,8 @@
         <form id="providerForm" autocomplete="off">
           <label for="provider">服务商</label>
           <select id="provider">
-            <option value="deepseek">DeepSeek 视觉</option>
             <option value="openai">OpenAI</option>
+            <option value="deepseek">DeepSeek 视觉</option>
             <option value="anthropic">Anthropic Claude</option>
             <option value="openrouter">OpenRouter</option>
             <option value="ollama">Ollama（本地免密）</option>
@@ -221,6 +247,7 @@
         <label class="setting" id="ocrBox" for="localOcr" hidden>本地文字定位<input type="checkbox" id="localOcr"></label>
         <label class="setting" for="guide">只标注，不操作<input type="checkbox" id="guide"></label>
         <label class="setting" id="autoOrdinaryBox" hidden for="autoOrdinary">自动执行常规操作（仅发送与高风险前确认）<input type="checkbox" id="autoOrdinary"></label>
+        <label class="setting turboSetting" id="turboBox" hidden for="turbo">Turbo 全自动（含发送与 Enter，仅本次生效）<input type="checkbox" id="turbo" autocomplete="off"></label>
         <label class="setting" id="taskReviewBox" hidden for="taskReview">合并确认连续键盘输入<input type="checkbox" id="taskReview"></label>
         <label class="setting" id="fastBox" hidden for="fastClicks">允许普通单击免确认<input type="checkbox" id="fastClicks"></label>
         <label class="setting" id="verifyGoalBox" hidden for="verifyGoal">用决策模型核对任务结果<input type="checkbox" id="verifyGoal"></label>
@@ -265,6 +292,7 @@
         <span id="grip"><i data-icon="drag"></i></span>
         <i class="dot"></i><span id="scope">主屏幕</span>
         <button id="panelBrain" title="切换执行模式" hidden></button>
+        <button id="panelTurbo" title="切换 Turbo 全自动（含发送与 Enter，仅本次生效）" aria-pressed="false" hidden>Turbo</button>
         <button id="erase" title="清除标注"><i data-icon="eraser"></i></button>
         <button id="leave" title="退出控制">退出 <kbd>Esc ×2</kbd></button>
       </div>

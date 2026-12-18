@@ -61,6 +61,24 @@ function macApi({ systemPreferences }) {
   const pressed = cg.func('bool CGEventSourceKeyState(int, uint16_t)')
   const held = cg.func('bool CGEventSourceButtonState(int, uint32_t)')
   const counter = cg.func('uint32_t CGEventSourceCounterForEventType(int, uint32_t)')
+  const copyWindowInfo = cg.func('void *CGWindowListCopyWindowInfo(uint32_t, uint32_t)')
+  const rectFromDict = cg.func('bool CGRectMakeWithDictionaryRepresentation(void *, void *)')
+  const arrayCount = cf.func('long CFArrayGetCount(void *)')
+  const arrayValue = cf.func('void *CFArrayGetValueAtIndex(void *, long)')
+  const dictValue = cf.func('void *CFDictionaryGetValue(void *, void *)')
+  const cfString = cf.func('void *CFStringCreateWithCString(void *, str, uint32_t)')
+  const cfStringChars = cf.func('bool CFStringGetCString(void *, void *, long, uint32_t)')
+  const cfNumber = cf.func('bool CFNumberGetValue(void *, int, void *)')
+  const utf8Encoding = 0x08000100
+  const kLayer = cfString(null, 'kCGWindowLayer', utf8Encoding)
+  const kPid = cfString(null, 'kCGWindowOwnerPID', utf8Encoding)
+  const kOwner = cfString(null, 'kCGWindowOwnerName', utf8Encoding)
+  const kBounds = cfString(null, 'kCGWindowBounds', utf8Encoding)
+  const kAlpha = cfString(null, 'kCGWindowAlpha', utf8Encoding)
+  const intBuf = Buffer.alloc(4)
+  const doubleBuf = Buffer.alloc(8)
+  const rectBuf = Buffer.alloc(32)
+  const strBuf = Buffer.alloc(256)
   const cls = objc.func('void *objc_getClass(const char *)')
   const sel = objc.func('void *sel_registerName(const char *)')
   const object = objc.func('objc_msgSend', 'void *', ['void *', 'void *'])
@@ -87,7 +105,50 @@ function macApi({ systemPreferences }) {
     }
   }
   return {
-    close: () => release(source),
+    close() {
+      release(source)
+      for (const ref of [kLayer, kPid, kOwner, kBounds, kAlpha]) {
+        if (ref) release(ref)
+      }
+    },
+    windowOwnerAt(pos) {
+      if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y)) return null
+      // kCGWindowListOptionOnScreenOnly (1) | kCGWindowListExcludeDesktopElements (16)
+      const list = copyWindowInfo(17, 0)
+      if (!list) return null
+      try {
+        const count = arrayCount(list)
+        for (let i = 0; i < count; i++) {
+          const dict = arrayValue(list, i)
+          if (!dict) continue
+          const layerRef = kLayer && dictValue(dict, kLayer)
+          if (!layerRef || !cfNumber(layerRef, 3, intBuf) || intBuf.readInt32LE(0) !== 0) continue
+          const pidRef = kPid && dictValue(dict, kPid)
+          if (!pidRef || !cfNumber(pidRef, 3, intBuf)) continue
+          const ownerPid = intBuf.readInt32LE(0)
+          if (!ownerPid || ownerPid === process.pid) continue
+          const alphaRef = kAlpha && dictValue(dict, kAlpha)
+          if (alphaRef && cfNumber(alphaRef, 6, doubleBuf) && doubleBuf.readDoubleLE(0) <= 0) continue
+          const boundsRef = kBounds && dictValue(dict, kBounds)
+          if (!boundsRef || !rectFromDict(boundsRef, rectBuf)) continue
+          const x = rectBuf.readDoubleLE(0)
+          const y = rectBuf.readDoubleLE(8)
+          const w = rectBuf.readDoubleLE(16)
+          const h = rectBuf.readDoubleLE(24)
+          if (w < 2 || h < 2 || pos.x < x || pos.x >= x + w || pos.y < y || pos.y >= y + h) continue
+          const ownerRef = kOwner && dictValue(dict, kOwner)
+          if (ownerRef && cfStringChars(ownerRef, strBuf, strBuf.length, utf8Encoding)) {
+            const nul = strBuf.indexOf(0)
+            const owner = strBuf.toString('utf8', 0, nul >= 0 ? nul : strBuf.length)
+            if (owner === 'WindowManager') continue
+          }
+          return ownerPid
+        }
+        return null
+      } finally {
+        release(list)
+      }
+    },
     foreground() {
       const current = workspace && object(workspace, frontSel)
       return (current && pid(current, pidSel)) || 0
@@ -169,6 +230,7 @@ export function openMac(platform, _display, api = macApi(platform)) {
 
   return {
     foreground,
+    windowOwnerAt: (pos) => (!closed && typeof api.windowOwnerAt === 'function' ? api.windowOwnerAt(pos) : null),
     focusName: (id) => !closed && api.focusName?.(id),
     activate(id) {
       if (

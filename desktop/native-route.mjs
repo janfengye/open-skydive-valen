@@ -83,7 +83,8 @@ export function executionSettings(options, config, textVerifier = false, fastDec
     reviseGoal: !!(vision && !options.guide && (provider.textOnly || fastDecision)),
     fastClicks: desktop && (!dual || fastDecision) && options.fastClicks === true,
     taskReview: desktop && vision && !options.guide && options.taskReview === true,
-    autoOrdinary: desktop && vision && !dual && !options.guide && options.autoOrdinary === true,
+    autoOrdinary: desktop && vision && !dual && !options.guide && options.turbo !== true && options.autoOrdinary === true,
+    turbo: desktop && vision && !dual && !options.guide && options.turbo === true,
     countdown: !dual && options.countdown !== false,
   }
   settings.incremental = !axTree && vision && !settings.verifyGoal && (options.incremental ?? native) === true
@@ -96,7 +97,7 @@ export function executionSettings(options, config, textVerifier = false, fastDec
     !settings.guide &&
     options.prelocate === true
   if (settings.continuous || (settings.taskReview && dual && !fastDecision)) settings.fastClicks = false
-  if (settings.continuous || settings.taskReview || settings.autoOrdinary) settings.countdown = false
+  if (settings.continuous || settings.taskReview || settings.autoOrdinary || settings.turbo) settings.countdown = false
   return settings
 }
 

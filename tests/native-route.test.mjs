@@ -461,3 +461,23 @@ test('executionSettings enables autoOrdinary only as single-brain desktop vision
     assert.equal(executionSettings(opts, visionCfg).autoOrdinary, false, JSON.stringify(opts))
   }
 })
+
+test('executionSettings enables turbo only as single-brain desktop vision opt-in, supersedes autoOrdinary, and disables countdown', () => {
+  const visionCfg = loadConfig('/missing', { OPENAI_API_KEY: 'key-openai', SKYDIVE_MODEL: 'gpt-6.1-terra' })
+  assert.equal(executionSettings({ desktop: true, mode: 'vision', modelSlot: 'primary' }, visionCfg).turbo, false)
+  const enabled = executionSettings(
+    { desktop: true, mode: 'vision', modelSlot: 'primary', brain: 'single', autoOrdinary: true, turbo: true, continuous: true, countdown: true },
+    visionCfg,
+  )
+  assert.equal(enabled.turbo, true)
+  assert.equal(enabled.autoOrdinary, false)
+  assert.equal(enabled.countdown, false)
+  for (const opts of [
+    { desktop: false, mode: 'vision', modelSlot: 'primary', turbo: true },
+    { desktop: true, mode: 'local', turbo: true },
+    { desktop: true, mode: 'vision', modelSlot: 'primary', brain: 'dual', turbo: true },
+    { desktop: true, mode: 'vision', modelSlot: 'primary', guide: true, turbo: true },
+  ]) {
+    assert.equal(executionSettings(opts, visionCfg).turbo, false, JSON.stringify(opts))
+  }
+})

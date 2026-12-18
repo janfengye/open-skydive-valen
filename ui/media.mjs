@@ -95,10 +95,12 @@ export async function openMic(rate, options = {}) {
   const silent = context.createGain()
   silent.gain.value = 0
   processor.port.onmessage = ({ data }) => {
-    if (run === deviceRun) window.sky.audio(data)
+    if (run !== deviceRun) return
+    if (options.onSamples) options.onSamples(data)
+    else window.sky.audio(data)
   }
   const [track] = stream.getAudioTracks()
-  if (track) track.onended = () => window.sky.call('mic', false)
+  if (track) track.onended = options.onEnded ?? (() => window.sky.call('mic', false))
   source.connect(processor).connect(silent).connect(context.destination)
   await context.resume()
   return true

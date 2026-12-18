@@ -4,7 +4,9 @@
 
 ## 1. Edit a poster offline
 
-**No account, key, speech pack or desktop permissions needed.** Launch 0.6.0 and choose **Open practice canvas**. The [standalone HTML](open-skydive.html?raw=true) supports in-page exercises only.
+**No account, key, speech pack or desktop permissions needed.** Launch 0.6.1 and click **Try the demo**. Watch the canvas change colors, rename the poster to Golden Hour and circle the favorite button. Choose **Open practice canvas** to try your own commands. The [standalone HTML](open-skydive.html?raw=true) supports in-page exercises only.
+
+<img src="media/launch-en.png" width="560" alt="Welcome with the demo, speech setup and desktop connection options">
 
 Open **♫ Moon Beat → Poster**, paste this command and press Enter.
 
@@ -31,30 +33,28 @@ With desktop control and local shortcuts enabled, a direct request such as `Open
 
 ### Configure your vision model
 
-From the practice canvas, click **Home** to return to the launch screen. The launch screen keeps **DeepSeek**, **OpenAI** and **Custom endpoint** available after you connect a model. Open **More settings → Model connection** to see all providers.
+Choose **Connect your desktop** on the welcome screen. From the practice canvas, click **Home** first. Switching providers clears the key you just entered.
 
-- **DeepSeek Vision** is the default at first launch. The app selects DeepSeek V4.1 Flash (`deepseek-flash`) automatically. Click **Create a DeepSeek API key**, paste the key itself and click **Test connection**. You can also choose **DeepSeek Vision** in **Model connection**. [DeepSeek API keys](https://platform.deepseek.com/api_keys)
-- For **OpenAI**, click **OpenAI** at launch or select **OpenAI** in **Model connection**. Choose `gpt-6.1-terra` (default), `gpt-6-luna`, `gpt-6.2-sol`, or **Enter model ID**. Custom models need image input and JSON output on the Responses API. Paste the API key itself, usually beginning with `sk-`. Use a project with access to that model. Usage is billed through the API platform. [OpenAI API keys](https://platform.openai.com/api-keys)
+- **OpenAI** is selected by default with `gpt-6.1-terra`. Click **Create an OpenAI API key**, paste your [OpenAI API key](https://platform.openai.com/api-keys) and click **Test connection**. Use a project with access to the selected model. To choose `gpt-6-luna`, `gpt-6.2-sol` or **Enter model ID**, open **More settings → Model connection**. Custom models need image input and JSON output on the Responses API.
+- Choose **DeepSeek** to use DeepSeek V4.1 Flash (`deepseek-flash`). Paste your [DeepSeek API key](https://platform.deepseek.com/api_keys) and click **Test connection**.
 - For a third-party service, choose **Custom endpoint**. Enter its **Base URL** (for example, `https://api.example.com/v1`), exact **Model ID** and **API key**. Select the **API protocol** documented by the service. **Responses** uses `/v1/responses` for vision and **Chat Completions** uses `/v1/chat/completions`. The model must accept images and return JSON for desktop vision. Use HTTPS for public endpoints. HTTP is allowed on localhost and private IP addresses, but it sends the API key and request data unencrypted.
 - **Anthropic Claude**, **OpenRouter**, **Ollama** and **LM Studio** each have their own provider option. Start Ollama or LM Studio locally, enter the installed vision model ID and use the prefilled local URL. Leave the key blank if your local server allows it.
 
-**Upgrading from 0.5.0?** Check any OpenAI model ID you entered manually. If the model is unavailable, choose **OpenAI** at launch, select a model you can access, run **Test connection**, then choose **Apply connection**.
+With a vision model configured, the app opens at the floating bar. Unlock your saved connection if prompted. Check the recipient and optionally type a command before granting access. Opening the bar and unlocking the key leave screen capture and the microphone off. Click **Home** to revisit Welcome.
 
 ### Test the connection and choose what to share
 
-1. In **Model connection**, click **Test connection**, then **Use connection** when the test passes. Official DeepSeek and OpenAI connections and custom **Chat Completions** endpoints are tested with a built-in image and a fixed text prompt. Other connection tests use text.
-2. Set **Target** to **Primary display**. Use **Select area** to limit screenshots to an area or leave the full primary display selected. Review the sharing scope, then click **Allow screenshots & control**. To share the full primary display from the DeepSeek launch form, click **Allow screenshots and desktop control** after the image test.
+1. Click **Test connection**. OpenAI, DeepSeek and custom **Chat Completions** endpoints receive a built-in image and a fixed prompt. Other tests use text. API fees may apply.
+2. To share the full primary display, review the recipient and permissions, then click **Allow screenshots and desktop control**. To limit sharing, open **More settings**, set up the model in **Model connection** and click **Use connection**. Choose **Select area**, review the selection and click **Allow screenshots & control**.
 3. With the field guide visible, try `Circle the start time`. Review each proposed click before approving.
 
 Keys last until you quit by default. If system encryption is available, you can choose to remember the key. Applying a new connection replaces any saved one. [Launch-time configuration](../.env.example)
 
 **Privacy** — Vision tasks share screenshots, commands, partial transcripts and recent actions with your provider. Enabling early location sends DeepSeek a screenshot when the mic opens. On macOS in Single vision mode, opting into **Share visible control metadata (Accessibility)** for the current session also sends visible control names, parent context, roles, states and normalized geometry within the active workspace to the selected model endpoint; input values and password fields stay local, and each control click requires confirmation. Turning the toggle off, changing scope/model/connection, or setting `SKYDIVE_AX_TREE=0` stops accessibility collection. API fees may apply.
 
-<img src="media/launch-en.png" width="560" alt="Launch screen with Single, Dual, speech download and practice canvas">
-
 ### Choose Single or Dual
 
-Start with **Single** to let one vision model plan the next step. Set the mode on the launch screen or under **Execution mode** in the controls.
+Start with **Single** to let one vision model plan the next step. Expand **Execution options** on the connection screen or use **Execution mode** in settings.
 
 **Group keyboard approvals** is off by default. You can turn it on under **Speech and action options** for typed requests in Single and Dual desktop modes. Choose **Allow typing** or **Confirm click and allow typing** to approve consecutive text entry, Select All and navigation keys such as Tab or the arrow keys while the same app stays focused. Each click, Enter and any flagged action has its own prompt. A new instruction, a focus change or taking over resets approval.
 
@@ -77,7 +77,9 @@ When goal checks are enabled, the app can verify favorite, unfavorite and reset 
 
 ## 4. Optional English and Mandarin speech
 
-Choose **Set up speech → Download speech pack** on the canvas or **Download · 134 MB** on the launch screen. Click the mic, allow access and speak. Click the waveform to stop. Audio stays local. Scrolling can start as you finish saying “Scroll down, then circle the start time.”
+From Welcome, choose **Set up speech → Download · 134 MB**. The app verifies the download. Click **Test mic**, allow access and speak. The meter checks volume locally and stops after six seconds. If access was denied, allow microphone access in system settings and try again.
+
+Select **Try the practice canvas**, click the mic and say a command. Click the waveform to stop. Audio stays local. Skip speech setup if you prefer typing.
 
 <a id="demos"></a>
 
