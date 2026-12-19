@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { toPoint } from '../src/actions.mjs'
-import { clearPanelPosition, maskScreenRect, viewport } from '../src/viewport.mjs'
-import { snapshot, snapshotWithMeta } from '../desktop/capture.mjs'
+import { clearPanelPosition, maskScreenRect, panelCornerPosition, panelPointsFor, viewport } from '../src/viewport.mjs'
+import { snapshot, snapshotWithMeta, targetPadding } from '../desktop/capture.mjs'
 import { textPlan } from '../desktop/text-model.mjs'
-import { withScreenshotCoordinates } from '../desktop/vision.mjs'
+import { requestText, withScreenshotCoordinates } from '../desktop/vision.mjs'
 
 test('only the chosen display and crop reach the encoder, with both panel positions masked', async () => {
   const region = { x: 75, y: 45, width: 180, height: 125 }
@@ -74,6 +74,72 @@ test('clearPanelPosition relocates the floating panel away from covered target p
   assert.deepEqual(dragMoved, { x: 16, y: 39 })
   // Panel larger than workArea returns null cleanly.
   assert.equal(clearPanelPosition({ x: 0, y: 0, width: 2000, height: 1000 }, [{ x: 10, y: 10 }], workArea), null)
+})
+
+test('panelPointsFor covers coordinate-less scroll cursor and drag paths crossing the floating panel', () => {
+  const workArea = { x: 0, y: 25, width: 1440, height: 875 }
+  const area = { x: 0, y: 0, width: 1440, height: 900 }
+  const panel = { x: 914, y: 39, width: 510, height: 144 }
+
+  // Coordinate-less scroll while pointer rests on the floating panel yields the pointer sample so clearPanelPosition dodges.
+  const scrollPts = panelPointsFor({ name: 'scroll', dy: -380 }, area, { x: 1120, y: 90 })
+  assert.deepEqual(scrollPts, [{ x: 1120, y: 90 }])
+  const scrollDodged = clearPanelPosition(panel, scrollPts, workArea)
+  assert.ok(scrollDodged)
+  assert.equal(clearPanelPosition({ ...panel, ...scrollDodged }, scrollPts, workArea), null)
+
+  // Drag whose endpoints are outside the panel but whose midpoint crosses through it still triggers dodge.
+  const dragPts = panelPointsFor({ name: 'drag', x: 550, y: 100, x2: 999, y2: 100 }, area, { x: 200, y: 200 })
+  for (const point of [dragPts[0], dragPts.at(-1)])
+    assert.equal(clearPanelPosition(panel, [point], workArea), null)
+  const dragDodged = clearPanelPosition(panel, dragPts, workArea)
+  assert.ok(dragDodged)
+  assert.equal(clearPanelPosition({ ...panel, ...dragDodged }, dragPts, workArea), null)
+
+  // panelCornerPosition moves to a requested corner or diagonally opposite corner when omitted.
+  assert.deepEqual(panelCornerPosition(panel, workArea, 'bottom-left'), { x: 16, y: 740 })
+  assert.deepEqual(panelCornerPosition(panel, workArea), { x: 16, y: 740 })
+  assert.equal(panelCornerPosition(panel, workArea, 'top-right'), null)
+  assert.deepEqual(panelCornerPosition({ ...panel, x: 16, y: 740 }, workArea), { x: 914, y: 39 })
+  assert.equal(panelCornerPosition({ x: 0, y: 0, width: 2000, height: 1000 }, workArea, 'bottom-left'), null)
+})
+
+test('target padding includes the verification patch and mask border in screen coordinates', () => {
+  const work = { x: -3840, y: 0, width: 3840, height: 2160 }
+  const panel = { x: -526, y: 14, width: 510, height: 144 }
+  const targets = [{ x: -600, y: 70 }]
+  const evidence = { width: 768, height: 432, sourceWidth: 1440, sourceHeight: 810 }
+  const padding = targetPadding(work, evidence)
+  assert.ok(padding >= 2160 * 0.04)
+  assert.equal(clearPanelPosition(panel, targets, work), null)
+  const next = clearPanelPosition(panel, targets, work, padding)
+  assert.ok(next)
+  assert.equal(clearPanelPosition({ ...panel, ...next }, targets, work, padding), null)
+  assert.equal(targetPadding({ width: 160, height: 120 }, { width: 320, height: 240, sourceWidth: 320, sourceHeight: 240 }), 10)
+})
+
+test('panel dodging catches a short diagonal crossing between samples on a large display', () => {
+  const area = { x: 0, y: 0, width: 7681, height: 4321 }
+  const panel = { x: 3870, y: 2050, width: 510, height: 144 }
+  const path = panelPointsFor({ name: 'drag', x: 0, y: 0, x2: 1000, y2: 1000 }, area)
+  const moved = clearPanelPosition(panel, path, area)
+  assert.ok(moved)
+  assert.equal(clearPanelPosition({ ...panel, ...moved }, path, area), null)
+  assert.equal(clearPanelPosition({ ...panel, y: 1900 }, path, area), null)
+  assert.deepEqual(panelPointsFor({ name: 'scroll', dy: 200 }, area, { x: null, y: null }), [])
+})
+
+test('movePanel fits a narrow secondary work area even without room for margins', () => {
+  const work = { x: -510, y: 32, width: 510, height: 760 }
+  const panel = { x: -510, y: 46, width: 510, height: 144 }
+  assert.deepEqual(panelCornerPosition(panel, work), { x: -510, y: 632 })
+  assert.equal(panelCornerPosition(panel, work, 'top-left'), null)
+})
+
+test('desktop guide instructions allow movePanel without allowing clicks', () => {
+  const { mode } = JSON.parse(requestText({ config: { desktop: true, guide: true }, history: [] }))
+  assert.match(mode, /movePanel/)
+  assert.doesNotMatch(mode, /click/)
 })
 
 test('viewport and frameLayout reject invalid selection objects and non-finite video dimensions', async () => {

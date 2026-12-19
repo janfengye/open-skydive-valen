@@ -113,7 +113,12 @@ export function requestText(task) {
       : uiControls
         ? 'When the requested control is in uiControls, use only its exact id as target for click or mark, e.g. {"actions":[{"name":"click","target":"c1"}]}. Disambiguate duplicate names using context. Return one interaction per turn. Only use x,y coordinates for targets absent from uiControls. For a mark include width and height.'
         : 'Return a JSON object with actions. For a mark, include both x and y, width and height.',
-    mode: task.config.guide ? 'Guide only. ONLY mark, draw, arrow, clear or done are permitted.' : 'Operate',
+    mode: task.config.guide
+      ? 'Guide only. ONLY mark, draw, arrow, clear, ' + (task.config.desktop ? 'movePanel, ' : '') + 'or done are permitted.'
+      : 'Operate',
+    panel: task.config.desktop
+      ? 'If the masked panel hides the target, return movePanel alone. Optional corner: top-left, top-right, bottom-left or bottom-right. Omit for the opposite corner. Inspect the next frame before acting.'
+      : undefined,
     userPreferences: task.config.instructions,
     recentTasks: task.memory,
     practiceCanvasControls: task.controls,

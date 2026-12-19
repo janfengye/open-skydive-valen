@@ -49,6 +49,9 @@ function fixture() {
     unicode(utf16, length, down) {
       env.events.push(['unicode', utf16.toString('utf16le'), length, down])
     },
+    windowBounds(id) {
+      return id === env.active ? env.windowBounds : null
+    },
     close() {
       env.closed++
     },
@@ -57,8 +60,29 @@ function fixture() {
   return { env, monitor, driver, api }
 }
 
+test('macOS lock blocks new input and activation but permits releasing a held button', async () => {
+  const { driver, env, api } = fixture()
+  driver.button('left', true)
+  api.screenLocked = () => true
+  assert.throws(() => driver.move({ x: 80, y: 40 }, true), /屏幕已锁定/)
+  assert.throws(() => driver.key('primary+tab'), /屏幕已锁定/)
+  assert.throws(() => driver.wheel(100), /屏幕已锁定/)
+  assert.throws(() => driver.activate(process.pid + 2), /屏幕已锁定/)
+  await assert.rejects(driver.type('hello', new AbortController().signal), /屏幕已锁定/)
+  driver.close()
+  assert.deepEqual(env.events.map((e) => e.slice(0, 2)), [['button', 1], ['button', 2]])
+})
+
+test('macOS lock between unicode chunks stops further typing without dropping key-up', async () => {
+  const { driver, env, api } = fixture()
+  api.screenLocked = () => env.events.length > 0
+  await assert.rejects(driver.type('abcdefghijk', new AbortController().signal), /屏幕已锁定/)
+  assert.deepEqual(env.events, [['unicode', 'abcdefghij', 10, true], ['unicode', 'abcdefghij', 10, false]])
+  driver.close()
+})
+
 test('macOS pointer actions track button state, support right-drag and release on close once', () => {
-  const { env, driver } = fixture()
+  const { env, driver, api } = fixture()
   driver.button('left', true, { x: 10, y: 15 }, 1)
   driver.move({ x: 50, y: 120 }, true)
   driver.button('left', false, { x: 50, y: 120 }, 1)
@@ -78,8 +102,12 @@ test('macOS pointer actions track button state, support right-drag and release o
     ['wheel', -0, -240],
   ])
   driver.button('left', true, { x: 30, y: 40 }, 1)
+  assert.equal(driver.screenLocked(), false)
+  api.screenLocked = () => true
+  assert.equal(driver.screenLocked(), true)
   driver.close()
   driver.close()
+  assert.equal(driver.screenLocked(), false)
   assert.equal(env.closed, 1)
   assert.deepEqual(env.events.at(-1), ['button', 2, 30, 40, 0, 1])
   assert.throws(() => driver.sample(), /Mac/)
@@ -121,11 +149,20 @@ test('macOS shortcuts enforce the allowlist and refuse delivery while modifiers 
   for (const key of keys) driver.key(key)
   driver.key('shift+enter')
   driver.key('primary+x')
-  assert.deepEqual(env.events.slice(-4), [
+  driver.key('primary+tab')
+  driver.key('primary+shift+tab')
+  driver.key('primary+t')
+  assert.deepEqual(env.events.slice(-10), [
     ['key', 36, true, 1 << 17],
     ['key', 36, false, 1 << 17],
     ['key', 7, true, 1 << 20],
     ['key', 7, false, 1 << 20],
+    ['key', 48, true, 1 << 18],
+    ['key', 48, false, 1 << 18],
+    ['key', 48, true, (1 << 18) | (1 << 17)],
+    ['key', 48, false, (1 << 18) | (1 << 17)],
+    ['key', 17, true, 1 << 20],
+    ['key', 17, false, 1 << 20],
   ])
 })
 
@@ -235,4 +272,17 @@ test('macOS handles negative-origin secondary display coordinates and cross-disp
     ['button', 2, -960, -200, 0, 1],
     ['move', 5, 400, 300, 0],
   ])
+})
+
+test('macOS driver forwards windowBounds for the focused target and fails closed after close', () => {
+  const { env, driver, api } = fixture()
+  env.windowBounds = { x: 120, y: 80, width: 640, height: 480 }
+  const target = driver.foreground()
+  assert.deepEqual(driver.windowBounds(target), env.windowBounds)
+  assert.equal(driver.windowBounds(target + 1), null)
+  delete api.windowBounds
+  assert.equal(driver.windowBounds(target), null)
+  api.windowBounds = () => env.windowBounds
+  driver.close()
+  assert.equal(driver.windowBounds(target), null)
 })

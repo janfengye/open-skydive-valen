@@ -59,6 +59,11 @@
         <meter id="micLevel" min="0" max="1" value="0" aria-label="输入音量"></meter>
         <p id="micResult" class="launchNote" role="status">点击检测后，请允许麦克风访问并说几句话。只检测音量，6 秒后自动停止。</p>
         <button id="micPermission" class="setupLink" hidden>打开麦克风设置</button>
+        <div class="between micCheck">
+          <strong>3 · 测试短语（本机识别）</strong>
+          <button id="checkPhrase" class="outline" disabled aria-describedby="phraseResult"><i data-icon="mic"></i><span id="checkPhraseLabel">开始测试</span></button>
+        </div>
+        <p id="phraseResult" class="launchNote" role="status"></p>
         <button id="voiceTry" class="solid">去画布试一试<i data-icon="next"></i></button>
         <button id="voiceDesktop" class="setupLink">继续连接真实桌面</button>
       </section>
@@ -70,8 +75,10 @@
           <button id="launchDeepSeek" type="button" class="outline" aria-controls="launchCredentials">DeepSeek</button>
           <button id="launchGemini" type="button" class="outline" aria-controls="launchCredentials">Gemini</button>
           <button id="launchLocal" type="button" class="outline" aria-controls="launchLocalPanel">本机模型</button>
+          <button id="launchCodex" type="button" class="outline" aria-controls="modelHelp">Codex</button>
           <button id="launchCustom" type="button" class="outline" aria-controls="modelHelp">自定义服务</button>
         </div>
+        <div id="launchSummary" class="launchSummary" role="status" hidden></div>
         <div id="launchCredentials">
           <label id="launchKeyLabel" for="launchKey">OpenAI API 密钥</label>
           <input id="launchKey" type="password" maxlength="4096" autocomplete="off" spellcheck="false" placeholder="粘贴 API 密钥" aria-describedby="launchKeyHint">
@@ -201,6 +208,7 @@
           <option value="vision">视觉模型</option>
           <option value="anthropic" disabled hidden>Anthropic Claude</option>
           <option value="chat" disabled hidden>兼容视觉模型</option>
+          <option value="codex" disabled hidden>Codex</option>
         </select></div>
       <div class="setting" id="brainBox" hidden><label for="brain">执行模式</label>
         <select id="brain"><option value="single">单脑</option><option value="dual">双脑</option></select>
@@ -222,6 +230,7 @@
             <option value="openrouter">OpenRouter</option>
             <option value="ollama">Ollama（本地免密）</option>
             <option value="lmstudio">LM Studio（本地免密）</option>
+            <option value="codex">Codex（本机 CLI）</option>
             <option value="proxy">自定义服务</option>
           </select>
           <label id="baseLabel" for="baseUrl" hidden>服务地址</label>
@@ -246,9 +255,17 @@
           <input id="modelId" required maxlength="160" spellcheck="false">
           <label id="secondLabel" for="secondModel">备选模型</label>
           <input id="secondModel" maxlength="160" placeholder="可选">
-          <label for="apiKey">API 密钥</label>
+          <label id="apiKeyLabel" for="apiKey">API 密钥</label>
           <input id="apiKey" type="password" autocomplete="off" spellcheck="false" required maxlength="4096" placeholder="输入新密钥">
           <div class="wide keyDetect" id="providerKeyDetect" role="status" hidden></div>
+          <div class="wide" id="codexPanel" hidden>
+            <p id="codexStatusText" role="status"></p>
+            <div class="row" id="codexActions">
+              <button id="codexLogin" type="button" class="outline" hidden>登录 Codex 账号</button>
+              <button id="codexRefresh" type="button" class="outline">刷新状态</button>
+            </div>
+            <p id="codexNote">本机 Codex CLI 会读取现有配置和登录状态。仅支持通过 ChatGPT 账号连接 OpenAI。执行任务时会发送指令、近期操作和所选屏幕的截图。</p>
+          </div>
           <div class="wide" id="providerKeyHelp" hidden>
             <p id="providerKeyHint"></p>
             <button id="createProviderKey" class="setupLink" type="button"></button>
@@ -268,10 +285,29 @@
         <button id="downloadVoice" class="outline">下载语音包</button>
       </div>
       <p id="voiceNote" role="status" hidden></p>
+      <details id="liveBox" hidden>
+        <summary>Gemini Live 实时语音<span id="liveBadge"></span></summary>
+        <div id="liveDisclosure" class="disclosure"></div>
+        <div class="setting">
+          <span id="liveStatus" role="status">未连接</span>
+          <div class="row">
+            <button id="liveInterrupt" type="button" class="outline" hidden>打断播报</button>
+            <button id="liveVoiceToggle" type="button" class="outline">开启实时语音</button>
+          </div>
+        </div>
+        <label class="setting" id="liveScreenRow" for="liveScreenToggle">共享选区画面（允许受控桌面动作）<input type="checkbox" id="liveScreenToggle" autocomplete="off" disabled></label>
+        <p id="liveNote" role="status"></p>
+      </details>
       <details id="advanced">
         <summary>语音与操作选项<span id="advancedMode"></span></summary>
         <div class="setting" id="micDeviceBox" hidden><label for="micDevice">麦克风</label>
           <select id="micDevice"><option value="">系统默认</option></select></div>
+        <div class="setting" id="voiceTriggerBox" hidden><label for="voiceTriggerMode">语音触发方式</label>
+          <select id="voiceTriggerMode">
+            <option value="toggle">按键切换（默认）</option>
+            <option value="ptt">面板内按住说话（PTT）</option>
+          </select></div>
+        <p id="pttNote" hidden></p>
         <label class="setting" id="speechWarmupBox" for="speechWarmup" hidden>待命时预热本地语音<input type="checkbox" id="speechWarmup" checked autocomplete="off"></label>
         <div id="ttsSection" hidden>
           <label class="setting" for="ttsEnabled">本机离线语音播报<input type="checkbox" id="ttsEnabled" autocomplete="off" aria-describedby="ttsNote"></label>
@@ -316,6 +352,14 @@
           <p id="mcpBridgeNote" role="status"></p>
         </div>
       </details>
+      <details id="residentBox" hidden>
+        <summary>托盘与启动选项<span id="traySummary"></span></summary>
+        <label class="setting" id="trayEnabledRow" for="trayEnabled">关闭窗口时常驻系统托盘<input type="checkbox" id="trayEnabled" autocomplete="off"></label>
+        <label class="setting" id="openAtLoginRow" for="openAtLogin" hidden>开机静默自启<input type="checkbox" id="openAtLogin" autocomplete="off"></label>
+        <label class="setting" id="listenOnRevealRow" for="listenOnReveal">唤出时自动开始听<input type="checkbox" id="listenOnReveal" autocomplete="off"></label>
+        <p id="trayNote"></p>
+        <p id="hotkeyStatus" role="status" hidden></p>
+      </details>
       <details id="doctorBox" hidden>
         <summary>环境与权限自检</summary>
         <div id="doctorList"></div>
@@ -344,6 +388,7 @@
       <div id="approvedApp" hidden></div>
       <details id="activity" hidden><summary id="runSummary"></summary><div id="workflow"></div></details>
       <div id="review" hidden>
+        <div id="messageRecipient" hidden></div>
         <p id="why"></p>
         <button id="deny">取消</button><button id="allow" class="solid">确认执行</button>
       </div>
@@ -353,12 +398,15 @@
       <div class="deskbar">
         <span id="grip"><i data-icon="drag"></i></span>
         <i class="dot"></i><span id="scope">主屏幕</span>
+        <span id="panelPolicyBadge" class="statusPill" data-policy="always" hidden></span>
+        <span id="panelAudioState" class="statusPill audioPill" role="status" aria-live="polite" hidden></span>
         <button id="panelBrain" title="切换执行模式" hidden></button>
         <select id="panelPolicy" title="审批档位" aria-label="审批档位" data-policy="smart" hidden>
           <option value="always">每次询问</option>
           <option value="smart">智能</option>
-          <option value="turbo">Turbo</option>
+          <option value="turbo">Turbo（自动发送）</option>
         </select>
+        <button id="panelLive" title="Gemini Live 实时语音状态" hidden></button>
         <button id="erase" title="清除标注"><i data-icon="eraser"></i></button>
         <button id="leave" title="退出控制">退出 <kbd>Esc ×2</kbd></button>
       </div>

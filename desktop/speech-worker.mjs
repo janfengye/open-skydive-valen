@@ -33,6 +33,14 @@ export function runSpeechWorker(port, { path, speed, active }, Decoder = Speech)
       }
       return
     }
+    if (type === 'drain') {
+      if (generation && generation === current && generation === Atomics.load(active, 0)) {
+        speech.drain?.()
+        current = 0
+      }
+      port.postMessage({ generation, drained: true })
+      return
+    }
     if (!generation || generation !== Atomics.load(active, 0)) return
     if (type === 'start') {
       current = generation

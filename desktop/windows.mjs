@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module'
 import { delay, keys } from '../src/actions.mjs'
+import { projectWindowBounds } from '../src/viewport.mjs'
 
 const GUI_THREAD_INFO_SIZE = 72 // Win64 GUITHREADINFO
 
@@ -72,10 +73,24 @@ function user32() {
   const owner = lib.func('uint32_t GetWindowThreadProcessId(uintptr_t, _Out_ uint32_t *)')
   const lastInput = lib.func('int GetLastInputInfo(void *)')
   const guiThread = lib.func('int GetGUIThreadInfo(uint32_t, void *)')
+  const frameBounds = koffi.load('dwmapi.dll').func('int32_t DwmGetWindowAttribute(uintptr_t, uint32_t, void *, uint32_t)')
+  const getRect = lib.func('int GetWindowRect(uintptr_t, void *)')
+  const rectBuf = Buffer.alloc(16)
   const gui = Buffer.alloc(GUI_THREAD_INFO_SIZE)
   const info = Buffer.alloc(8)
   info.writeUInt32LE(info.length)
   return {
+    windowRect(hwnd) {
+      // GetWindowRect can leave an invisible resize border on the previous display.
+      const DWMWA_EXTENDED_FRAME_BOUNDS = 9
+      if (frameBounds(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, rectBuf, rectBuf.length) !== 0 && !getRect(hwnd, rectBuf))
+        return null
+      const left = rectBuf.readInt32LE(0)
+      const top = rectBuf.readInt32LE(4)
+      const right = rectBuf.readInt32LE(8)
+      const bottom = rectBuf.readInt32LE(12)
+      return right > left && bottom > top ? { left, top, right, bottom } : null
+    },
     current: lib.func('uintptr_t GetForegroundWindow()'),
     activate: lib.func('int SetForegroundWindow(uintptr_t)'),
     state: lib.func('int16_t GetAsyncKeyState(int)'),
@@ -164,7 +179,7 @@ function mouse(flags, delta = 0, dx = 0, dy = 0) {
   return packet
 }
 
-export function openWindows({ screen }, _display, api = user32(), now = () => performance.now()) {
+export function openWindows({ screen }, display, api = user32(), now = () => performance.now()) {
   let held = null
   let closed = false
   let previous
@@ -255,6 +270,32 @@ export function openWindows({ screen }, _display, api = user32(), now = () => pe
       if (closed || windowId(hwnd) !== target || (foreground() !== target && !api.activate(hwnd)))
         throw Error('无法确认目标窗口，已取消输入')
       // Control.restore also waits for an exact foreground match before typing.
+    },
+    windowBounds(target) {
+      if (closed || !target) return null
+      try {
+        const hwnd = BigInt(String(target).split(':')[0])
+        if (windowId(hwnd) !== target) return null
+        const bounds = api.windowRect?.(hwnd)
+        if (!bounds) return null
+        const { left, top, right, bottom } = bounds
+        const rect = { x: left, y: top, width: right - left, height: bottom - top }
+        if (display?.bounds && display.scaleFactor && screen.dipToScreenPoint) {
+          const { x, y } = display.bounds
+          return projectWindowBounds(rect, display, screen.dipToScreenPoint({ x, y }))
+        }
+        // The exclusive bottom-right corner can already belong to a different DPI.
+        if (screen.screenToDipRect) return screen.screenToDipRect(null, rect)
+        const topLeft = screen.screenToDipPoint({ x: left, y: top })
+        const bottomRight = screen.screenToDipPoint({ x: right, y: bottom })
+        if (!topLeft || !bottomRight || ![topLeft.x, topLeft.y, bottomRight.x, bottomRight.y].every(Number.isFinite))
+          return null
+        const width = Math.round(bottomRight.x - topLeft.x)
+        const height = Math.round(bottomRight.y - topLeft.y)
+        return width > 0 && height > 0 ? { x: Math.round(topLeft.x), y: Math.round(topLeft.y), width, height } : null
+      } catch {
+        return null
+      }
     },
     sample() {
       if (closed) throw Error(inputError)

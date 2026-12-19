@@ -2,12 +2,14 @@
 
 Use Node.js 22.12+ (or Node 24) and run `npm ci` followed by `npx install-electron`. The desktop tests use a temporary application profile. The browser build is a single HTML document with no remote dependencies.
 
-[CI](../.github/workflows/ci.yml) runs on pull requests targeting `main` and pushes to `main`. It installs the locked dependencies with package scripts disabled, runs `npm test`, checks the three generated HTML files against Git and runs the browser checks in Chrome. No API keys, speech packs or desktop permissions are required.
+[CI](../.github/workflows/ci.yml) runs on pull requests targeting `main` and pushes to `main`. It installs the locked dependencies with package scripts disabled, runs `npm test`, checks both field guides against Git and tests the freshly built offline canvas in Chrome. No API keys, speech packs or desktop permissions are required.
+
+The [release workflow](../.github/workflows/installers.yml) builds `out/open-skydive.html` from the tagged source and publishes it with its SHA-256 checksum on GitHub Releases. Use the [latest standalone HTML](https://github.com/Valen-Team/open-skydive/releases/latest/download/open-skydive.html) to try the released version, or build the current checkout locally.
 
 | Command | Coverage |
 | --- | --- |
 | `npm test` | Validation, cancellation, replay protection, provider isolation, OCR, incremental speech and visual checks |
-| `npm run build:demo` | Rebuilds the standalone HTML under out/. Add `-- --docs` to refresh the three README downloads. |
+| `npm run build:demo` | Builds `out/open-skydive.html`. Add `-- --docs` to also refresh `docs/field-guide.html` and `docs/field-guide-zh.html`. |
 | `npx playwright-core install chromium` and `npm run test:ui` | English and Chinese, desktop and narrow screens, guide mode and takeover |
 | `npm run test:moon` | Switch languages, apply all three poster edits with one command, reset the scene, change seats and check music and session isolation. |
 | `SKYDIVE_POSTER_WAV=/path/to/poster.wav npm run test:moon` | With the local pack installed, play a 16 kHz mono WAV through a virtual microphone. Start with 1.25 seconds of silence, say “把海报底色换成奶油黄，日期改到八月二十四日，把贴纸贴到唱片上”, then leave 3 seconds of silence. Check the resulting date, sticker and color. |

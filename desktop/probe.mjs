@@ -2,12 +2,13 @@ import { draftConfig } from './setup.mjs'
 import { selectModel } from './config.mjs'
 import { ANTHROPIC_URL } from './anthropic.mjs'
 import { isDeepSeekVisionModel } from './chat-vision.mjs'
+import { probeCodex } from './codex-planner.mjs'
 import { extractGeminiText, geminiEndpoint, isGemini25Flash } from './gemini-vision.mjs'
 
 // A blue square on a light background, generated for the probe.
 const testImageData =
   'iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAIAAABt+uBvAAAAn0lEQVR42u3cQQ0AIAwEwfOGfyn8CeGBg/6bTrIKRsDm3KeiIAAECBAgQIAAARIgQIAAAQI0HChrtw4QIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAGaCGSwJECAAAECBAgQIAECBAgQIECt+zccnITkRDBVAAAAAElFTkSuQmCC'
-const testImage = 'data:image/png;base64,' + testImageData
+export const testImage = 'data:image/png;base64,' + testImageData
 
 const imagePrompt = 'What color is the square? Reply in JSON as {"color":"one lowercase English word"}.'
 
@@ -284,8 +285,16 @@ async function checkConnection(config, signal, send, { openai, gemini, customCha
 }
 
 // Validate the draft without accessing a saved connection, desktop, history, or microphone.
-export async function probeConnection(input, { send = fetch, timeout } = {}) {
+export async function probeConnection(input, { send = fetch, timeout, codex } = {}) {
   const config = draftConfig(input)
+  if (input.provider === 'codex') {
+    return await probeCodex({
+      model: config.codexModel,
+      image: testImage,
+      timeout: timeout ?? 30000,
+      ...codex,
+    })
+  }
   const openai = input.provider === 'openai'
   const gemini = input.provider === 'gemini'
   const localChat = input.provider === 'ollama' || input.provider === 'lmstudio'

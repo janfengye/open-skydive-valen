@@ -1,3 +1,29 @@
+import { toPoint } from './actions.mjs'
+
+export function validRect(rect) {
+  return Boolean(rect && [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) &&
+    rect.width > 0 && rect.height > 0)
+}
+
+export function rectsOverlap(a, b) {
+  return validRect(a) && validRect(b) &&
+    a.x < b.x + b.width && b.x < a.x + a.width &&
+    a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+// Project the whole window into the selected display's coordinate system.
+// Its corners may be on different monitors. Keep the off-screen portion so
+// that moves and resizes remain observable even when the crop stays covered.
+export function projectWindowBounds(rect, display, origin) {
+  const { bounds, scaleFactor } = display
+  return {
+    x: bounds.x + (rect.x - origin.x) / scaleFactor,
+    y: bounds.y + (rect.y - origin.y) / scaleFactor,
+    width: rect.width / scaleFactor,
+    height: rect.height / scaleFactor,
+  }
+}
+
 // Display coordinates use Electron DIPs. Screenshots may have a different pixel density.
 export function viewport(bounds, selection) {
   if (selection == null) return { ...bounds }
@@ -79,36 +105,69 @@ export function maskScreenRect({ display, region, panel }, videoWidth, videoHeig
   }
 }
 
-// Find an unobstructed corner inside workArea when a target point lies beneath
-// the floating panel. Returns null if the panel is already clear or no corner fits.
+// Corners are in screen DIPs, including negative secondary-display origins.
+function panelPositions({ width, height }, workArea, margin) {
+  const dx = workArea.width - width
+  const dy = workArea.height - height
+  if (dx < 0 || dy < 0) return {}
+  const left = workArea.x + (dx >= 2 * margin ? margin : 0)
+  const right = workArea.x + dx - (dx >= 2 * margin ? margin : 0)
+  const top = workArea.y + (dy >= 14 + margin ? 14 : 0)
+  const bottom = workArea.y + dy - (dy >= 14 + margin ? margin : 0)
+  return {
+    'top-right': { x: right, y: top },
+    'bottom-left': { x: left, y: bottom },
+    'top-left': { x: left, y: top },
+    'bottom-right': { x: right, y: bottom },
+  }
+}
+
+export function panelCornerPosition(panel, workArea, corner, margin = 16) {
+  if (!corner) {
+    const left = panel.x + panel.width / 2 < workArea.x + workArea.width / 2
+    const top = panel.y + panel.height / 2 < workArea.y + workArea.height / 2
+    corner = (top ? 'bottom-' : 'top-') + (left ? 'right' : 'left')
+  }
+  const next = panelPositions(panel, workArea, margin)[corner]
+  if (!next || (Math.abs(next.x - panel.x) <= 2 && Math.abs(next.y - panel.y) <= 2)) return null
+  return next
+}
+
+export function panelPointsFor(action, area, sample) {
+  if (action.x == null) {
+    return action.name === 'scroll' && Number.isFinite(sample?.x) && Number.isFinite(sample?.y)
+      ? [{ x: sample.x, y: sample.y }]
+      : []
+  }
+  const points = [toPoint(action, area)]
+  if (action.x2 != null) points.push(toPoint({ x: action.x2, y: action.y2 }, area))
+  return points
+}
+
+// Clip the segment to the padded panel on both axes. Sampling can miss a
+// corner crossing between two points on a long drag.
+function intersectsPanel(start, end, pos, panel, padding) {
+  let from = 0, to = 1
+  for (const axis of ['x', 'y']) {
+    const min = pos[axis] - padding
+    const max = pos[axis] + (axis === 'x' ? panel.width : panel.height) + padding
+    const delta = end[axis] - start[axis]
+    if (!delta) {
+      if (start[axis] < min || start[axis] >= max) return false
+      continue
+    }
+    const t1 = (min - start[axis]) / delta
+    const t2 = (max - start[axis]) / delta
+    from = Math.max(from, Math.min(t1, t2))
+    to = Math.min(to, Math.max(t1, t2))
+    if (from > to) return false
+  }
+  return true
+}
+
 export function clearPanelPosition(panel, points, workArea, padding = 10, margin = 16) {
-  const hits = (rect) =>
-    points.some(
-      (p) =>
-        p.x >= rect.x - padding &&
-        p.x < rect.x + rect.width + padding &&
-        p.y >= rect.y - padding &&
-        p.y < rect.y + rect.height + padding,
-    )
-  if (!points.length || !hits(panel)) return null
-  const { width, height } = panel
-  const left = workArea.x + margin
-  const right = workArea.x + Math.max(0, workArea.width - width - margin)
-  const top = workArea.y + 14
-  const bottom = workArea.y + Math.max(0, workArea.height - height - margin)
-  return (
-    [
-      { x: right, y: top },
-      { x: left, y: bottom },
-      { x: left, y: top },
-      { x: right, y: bottom },
-    ].find(
-      (pos) =>
-        pos.x >= workArea.x &&
-        pos.y >= workArea.y &&
-        pos.x + width <= workArea.x + workArea.width &&
-        pos.y + height <= workArea.y + workArea.height &&
-        !hits({ ...pos, width, height }),
-    ) ?? null
-  )
+  const [start, end = start] = points
+  const hits = (pos) => intersectsPanel(start, end, pos, panel, padding)
+  if (!start || !hits(panel)) return null
+  return Object.values(panelPositions(panel, workArea, margin)).find((pos) => !hits(pos)) ?? null
 }

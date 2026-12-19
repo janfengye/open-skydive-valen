@@ -21,6 +21,8 @@ function fixture({
   virtualScreen = { left: 0, top: 0, width: 1920, height: 1080 },
   withMetric = true,
   dipToScreenPoint,
+  screenToDipPoint,
+  display = null,
 } = {}) {
   const monitor = {
     point: { x: 20, y: 42 },
@@ -33,6 +35,7 @@ function fixture({
         x: Math.round(x * 1.5),
         y: Math.round(y * 1.5),
       })),
+    ...(screenToDipPoint ? { screenToDipPoint } : {}),
   }
   const env = {
     batches: [],
@@ -95,7 +98,7 @@ function fixture({
       return env.accepts.shift() ?? n
     },
   }
-  const driver = openWindows({ screen: monitor }, null, api, () => env.clock)
+  const driver = openWindows({ screen: monitor }, display, api, () => env.clock)
   return { env, monitor, driver, api }
 }
 
@@ -615,4 +618,45 @@ test('Windows cross-display borrow/click/return across mixed-DPI primary (2x) an
     [4, 0],
     [MOVE_VIRTUAL, Math.round(((800 - -1920) * 65535) / 4799), Math.round((600 * 65535) / 1799)],
   ])
+})
+
+test('Windows uses the selected monitor scale for a window spanning two monitors', () => {
+  const { driver, api } = fixture({
+    display: { bounds: { x: 0, y: 0, width: 1440, height: 900 }, scaleFactor: 2 },
+    dipToScreenPoint: ({ x, y }) => ({ x: 1920 + x * 2, y: y * 2 }),
+  })
+  api.windowRect = () => ({ left: 1800, top: 500, right: 2200, bottom: 900 })
+  assert.deepEqual(driver.windowBounds(driver.foreground()), { x: -60, y: 250, width: 200, height: 200 })
+  driver.close()
+})
+
+test('Windows converts a whole window rectangle without mapping its exclusive edge to the next display', () => {
+  const { driver, api, monitor } = fixture()
+  api.windowRect = () => ({ left: -500, top: 500, right: 0, bottom: 900 })
+  monitor.screenToDipPoint = ({ x, y }) => x < 0 ? { x, y } : { x: x / 2, y: y / 2 }
+  monitor.screenToDipRect = function (window, rect) {
+    assert.equal(this, monitor)
+    assert.equal(window, null)
+    return rect
+  }
+  assert.deepEqual(driver.windowBounds(driver.foreground()), { x: -500, y: 500, width: 500, height: 400 })
+  driver.close()
+})
+
+test('Windows windowBounds converts physical GetWindowRect bounds to DIPs for the active target', () => {
+  const { driver, env, api } = fixture({
+    screenToDipPoint({ x, y }) {
+      return this.dipToScreenPoint && { x: Math.round(x / 1.5), y: Math.round(y / 1.5) }
+    },
+  })
+  api.windowRect = () => ({ left: 150, top: 90, right: 450, bottom: 390 })
+  const target = driver.foreground()
+  assert.deepEqual(driver.windowBounds(target), { x: 100, y: 60, width: 200, height: 200 })
+  env.pid++
+  assert.equal(driver.windowBounds(target), null)
+  env.pid--
+  api.windowRect = () => null
+  assert.equal(driver.windowBounds(target), null)
+  driver.close()
+  assert.equal(driver.windowBounds(target), null)
 })

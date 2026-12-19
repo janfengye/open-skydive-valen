@@ -7,7 +7,7 @@ For agent-guided setup that reviews configuration and permissions before writing
 ## Source checkout vs packaged desktop app
 
 - **Source checkout (`desktop/mcp.mjs`)**: Requires **Node.js 22.12+**. Provides the stdio MCP server plus `--status` and `--print-config <claude|codex|cursor|opencode>`. Running the desktop app from the current source tree (`npm start`) also includes the opt-in Settings auto-discovery toggle (`bridge.json`).
-- **Packaged desktop installers (`Open Skydive.app`, Windows `.exe`, Linux `.deb`/`.tar.gz`)**: Do **not** bundle `desktop/mcp.mjs` or `skills/`. Published **v0.6.0–v0.6.1** installers support the loopback bridge via **explicit `SKYDIVE_MCP_PORT` and `SKYDIVE_MCP_TOKEN` environment variables only**; Settings auto-discovery (`bridge.json`) is in the current source tree (`main`) and upcoming desktop releases. To connect a coding agent to a packaged desktop app, point the client at `node /path/to/open-skydive/desktop/mcp.mjs` from a source checkout and use matching environment variables (or auto-discovery once on a release that includes it).
+- **Packaged desktop installers (`Open Skydive.app`, Windows `.exe`, Linux `.deb`/`.tar.gz`)**: Do **not** bundle `desktop/mcp.mjs` or `skills/`. Run `node /path/to/open-skydive/desktop/mcp.mjs` from a source checkout. Desktop v0.6.2 adds opt-in local auto-discovery (`bridge.json`). For v0.6.0–v0.6.1, set matching `SKYDIVE_MCP_PORT` and `SKYDIVE_MCP_TOKEN` in both processes.
 
 ## Check status & generate client config
 
@@ -144,7 +144,7 @@ The server returns the planned action in `result.content[0].text` without sendin
 
 To let MCP observe your shared desktop region, draw live annotations, or execute actions through the running Open Skydive desktop app (keeping Guide-only mode, click approval, pointer takeover and double-`Esc` exit intact), choose either **opt-in local auto-discovery** or **explicit environment variables**.
 
-### Option A: Opt-in local auto-discovery (default off; current source build & upcoming releases)
+### Option A: Opt-in local auto-discovery (off by default in v0.6.2 and later)
 
 *(Published **v0.6.0–v0.6.1** desktop installers do not include the Settings auto-discovery toggle—use Option B below with those installers.)*
 

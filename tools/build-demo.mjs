@@ -34,9 +34,8 @@ await mkdir('out', { recursive: true })
 await writeFile('out/open-skydive.html', html)
 console.log('Wrote out/open-skydive.html (' + Buffer.byteLength(html) + ' bytes)')
 
-// Keep the README downloads reproducible without requiring a desktop runtime.
+// Only the two field guides are checked into docs/.
 if (process.argv.includes('--docs')) {
-  await writeFile('docs/open-skydive.html', html)
   for (const zh of [false, true]) {
     const name = zh ? 'field-guide-zh' : 'field-guide'
     await writeFile('docs/' + name + '.html', await fieldGuide(zh))

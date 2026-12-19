@@ -1332,7 +1332,7 @@ export function formatClientConfig(client, { scriptPath } = {}) {
   const resolved = scriptPath || realpathSync(fileURLToPath(import.meta.url))
   const quoted = shellQuote(resolved)
   const envNote = [
-    '# Bridge discovery: OFF by default in Open Skydive Desktop (current source build / upcoming releases).',
+    '# Bridge discovery: OFF by default in Open Skydive Desktop (v0.6.2 and later).',
     '# Enable Settings -> Speech and action options -> Allow local MCP auto-discovery,',
     '# or pass explicit SKYDIVE_MCP_PORT and SKYDIVE_MCP_TOKEN environment variables (env takes priority; required for published v0.6.0-v0.6.1 installers).',
     '# Packaging note: desktop/mcp.mjs runs from a source checkout (Node.js 22.12+);',

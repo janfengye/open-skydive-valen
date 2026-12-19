@@ -37,7 +37,7 @@ try {
   assert(await $('launchDemo').isVisible())
   assert(await $('launchKey').isHidden())
   await $('welcomeDesktop').click()
-  for (const id of ['launchDeepSeek', 'launchOpenAI', 'launchGemini', 'launchLocal', 'launchCustom'])
+  for (const id of ['launchDeepSeek', 'launchOpenAI', 'launchGemini', 'launchCodex', 'launchLocal', 'launchCustom'])
     assert(await $(id).isVisible())
   assert.equal(await $('brainSingle').getAttribute('aria-pressed'), 'true')
   assert.equal(await $('launchPrelocate').isChecked(), false)
@@ -557,7 +557,7 @@ try {
   }
   assert.deepEqual(errors, [])
   await app.close()
-  app = await launch({ ...process.env, DEEPSEEK_API_KEY: 'local-return-only' })
+  app = await launch({ ...process.env, DEEPSEEK_API_KEY: 'local-return-only', GEMINI_API_KEY: 'mock-live-key' })
   const panel = await app.firstWindow()
   await panel.waitForSelector('body.standby[data-ready=yes] #quickCommand')
   const state = await panel.evaluate(() => window.sky.call('boot'))
@@ -567,6 +567,30 @@ try {
   await panel.locator('#launchBack').click()
   await panel.locator('#welcome').waitFor()
   assert.equal(await panel.evaluate(async () => (await window.sky.call('boot')).standby), false)
+  if (process.platform === 'darwin') {
+    // Hold the OS permission prompt open. No real device or network connection.
+    await app.evaluate(({ systemPreferences }) => {
+      globalThis.permissionEntered = Promise.withResolvers()
+      globalThis.micPermission = Promise.withResolvers()
+      systemPreferences.askForMediaAccess = () => {
+        globalThis.permissionEntered.resolve()
+        return globalThis.micPermission.promise
+      }
+      globalThis.socketStarts = 0
+      globalThis.WebSocket = class {
+        constructor() {
+          globalThis.socketStarts++
+          throw Error('Unexpected Live connection')
+        }
+      }
+    })
+    await panel.evaluate(() => { window.startingLive = window.sky.call('liveStart', { consent: true }) })
+    await app.evaluate(() => globalThis.permissionEntered.promise)
+    await panel.evaluate(() => window.sky.call('liveStop'))
+    await app.evaluate(() => globalThis.micPermission.resolve(true))
+    assert.equal(await panel.evaluate(() => window.startingLive), null)
+    assert.equal(await app.evaluate(() => globalThis.socketStarts), 0)
+  }
   await app.close()
   app = await launch({
     ...process.env,

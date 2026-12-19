@@ -108,7 +108,8 @@ function localAdminSid() {
     cachedLocalAdminSid = execFileSync(
       exe,
       ['-NoProfile', '-NonInteractive', '-Command', "[System.Security.Principal.SecurityIdentifier]::new('LA').Value"],
-      { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] },
+      // A cold PowerShell launch can take more than five seconds on Windows CI.
+      { encoding: 'utf8', windowsHide: true, timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] },
     ).trim()
     return cachedLocalAdminSid
   } catch {
@@ -146,7 +147,9 @@ export function verifyWindowsSddl(sddl, currentUserSid, resolveAdmin = localAdmi
     if (aceType === 'A' || aceType === 'OA') {
       let sid = trustee.trim().toUpperCase()
       if (sid === 'LA') {
-        if (resolveAdmin() !== currentUserSid) return { ok: false, error: 'Local administrator is not the current user.' }
+        const localSid = resolveAdmin()
+        if (!localSid) return { ok: false, error: 'Could not resolve the local administrator SID.' }
+        if (localSid !== currentUserSid) return { ok: false, error: 'Local administrator is not the current user.' }
         sid = currentUserSid
       }
       if (!sid || !allowed.has(sid)) {
@@ -627,6 +630,9 @@ export function startBridge({
   let closing = null
   const inFlight = new Set()
   const sockets = new Set()
+  let desktopSuspended = false
+  let suspendedReason = ''
+  const defaultSuspendedMessage = '应用已隐藏到托盘，桌面访问已暂停，请重新唤出并授权桌面共享'
 
   const server = createServer(async (req, res) => {
     if (revoked || !authorized(req, expected)) {
@@ -644,8 +650,11 @@ export function startBridge({
       if (req.method === 'GET' && path === '/v1/status') {
         const data = await status?.(ac.signal)
         if (revoked) return send(res, 401, { error: 'Bridge stopped' }, { connection: 'close' })
-        return send(res, 200, { ok: true, ...data })
+        return send(res, 200, { ok: true, ...data, ...(desktopSuspended ? { desktop: false, sharing: false, suspended: true } : {}) })
       }
+      entry.desktop = ['/v1/observe', '/v1/annotate', '/v1/act'].includes(path)
+      if (desktopSuspended && entry.desktop)
+        return send(res, 403, { error: suspendedReason, suspended: true })
       if (req.method === 'GET' && path === '/v1/observe') {
         const image = await observe(ac.signal)
         if (revoked) return send(res, 401, { error: 'Bridge stopped' }, { connection: 'close' })
@@ -654,6 +663,7 @@ export function startBridge({
       if (req.method === 'POST' && path === '/v1/annotate') {
         const body = await readJson(req)
         if (revoked) return send(res, 401, { error: 'Bridge stopped' }, { connection: 'close' })
+        if (ac.signal.aborted) return
         if (body.actions !== undefined && !Array.isArray(body.actions)) {
           return send(res, 400, { error: 'Expected actions to be an array' })
         }
@@ -663,12 +673,16 @@ export function startBridge({
         if (list.some((a) => !overlayActions.has(a.name))) {
           return send(res, 400, { error: 'Only mark, arrow, draw and clear actions are allowed' })
         }
-        for (const item of list) await annotate(item)
+        for (const item of list) {
+          if (ac.signal.aborted) return
+          await annotate(item, ac.signal)
+        }
         return send(res, 200, { ok: true, count: list.length })
       }
       if (req.method === 'POST' && path === '/v1/act') {
         const body = await readJson(req)
         if (revoked) return send(res, 401, { error: 'Bridge stopped' }, { connection: 'close' })
+        if (ac.signal.aborted) return
         if (body.actions !== undefined && body.command !== undefined)
           return send(res, 400, { error: 'Provide either actions or command, not both' })
         if (typeof body.command === 'string' && body.command.trim()) {
@@ -724,6 +738,14 @@ export function startBridge({
     sock.once('close', () => sockets.delete(sock))
   })
 
+  function abortDesktop(reason = defaultSuspendedMessage) {
+    for (const { ac, res, desktop } of inFlight) {
+      if (!desktop) continue
+      ac.abort(Error(reason))
+      send(res, 403, { error: reason, suspended: true })
+    }
+  }
+
   function revokeAndAbort() {
     revoked = true
     const reason = Error('Bridge stopped')
@@ -760,6 +782,17 @@ export function startBridge({
       resolve({
         server,
         port: typeof addr === 'object' && addr ? addr.port : port,
+        abortDesktop,
+        suspendDesktop(reason = defaultSuspendedMessage) {
+          desktopSuspended = true
+          suspendedReason = reason
+          abortDesktop(reason)
+        },
+        resumeDesktop() {
+          desktopSuspended = false
+          suspendedReason = ''
+        },
+        isDesktopSuspended: () => desktopSuspended,
         close,
       })
     })
@@ -783,6 +816,7 @@ export function createBridgeController({
   let active = null
   let mode = 'off'
   let disposed = false
+  let suspension = null
   let queue = Promise.resolve()
 
   function status() {
@@ -834,6 +868,7 @@ export function createBridgeController({
         await bridge.close().catch(() => {})
         return status()
       }
+      if (suspension) bridge.suspendDesktop(suspension)
       active = { bridge, port: bridge.port, startedAt, pid, dir: null, file: null, token: rawToken }
       mode = 'env'
       return status()
@@ -879,6 +914,7 @@ export function createBridgeController({
           await bridge.close().catch(() => {})
           return status()
         }
+        if (suspension) bridge.suspendDesktop(suspension)
         active = { bridge, port: bridge.port, startedAt, pid, dir, file: written.file, token }
         mode = 'discovery'
         return status()
@@ -914,6 +950,17 @@ export function createBridgeController({
     status,
     startFromEnv,
     setDiscovery,
+    abortDesktop(reason) {
+      active?.bridge.abortDesktop(reason)
+    },
+    suspendDesktop(reason = '桌面访问已暂停') {
+      suspension = reason
+      active?.bridge.suspendDesktop(reason)
+    },
+    resumeDesktop() {
+      suspension = null
+      active?.bridge.resumeDesktop()
+    },
     disposeSync,
     close,
   }

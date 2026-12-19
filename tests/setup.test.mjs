@@ -389,6 +389,7 @@ test('each selected adapter receives only its own credential', () => {
     GEMINI_API_KEY: 'gemini-secret',
   })
   assert.doesNotMatch(JSON.stringify(config), /unselected-secret/)
+  assert.equal(config.geminiKey, 'gemini-secret')
   for (const [slot, credential] of [
     ['primary', 'proxy'],
     ['alternate', 'proxy'],

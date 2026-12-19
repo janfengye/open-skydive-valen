@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module'
 import { delay, keys } from '../src/actions.mjs'
+import { projectWindowBounds } from '../src/viewport.mjs'
 
 const keyNames = {
   primary: 'Control_L',
@@ -23,9 +24,9 @@ const keyNames = {
 const modifierNames = ['Control_L', 'Control_R', 'Shift_L', 'Shift_R', 'Alt_L', 'Alt_R', 'Super_L', 'Super_R']
 const inputError = 'X11 未接受输入，请检查窗口和权限'
 
-// Use a checked XCB request: XGetClassHint can raise a fatal BadWindow
-// if the focused window closes between the focus check and the name lookup.
-function windowClassReader(koffi, display) {
+// Checked XCB requests keep a destroyed window from raising a fatal Xlib error
+// between the focus check and a name or geometry lookup.
+function windowReader(koffi, display, root) {
   const bridge = koffi.load('libX11-xcb.so.1')
   const connection = bridge.func('void *XGetXCBConnection(void *)')(display)
   const xcb = koffi.load('libxcb.so.1')
@@ -36,7 +37,11 @@ function windowClassReader(koffi, display) {
   const reply = xcb.func('xcb_get_property_reply', 'void *', ['void *', cookie, 'void *'])
   const value = xcb.func('void *xcb_get_property_value(void *)')
   const length = xcb.func('int xcb_get_property_value_length(void *)')
-  return (id) => {
+  const geometry = xcb.func('xcb_get_geometry', cookie, ['void *', 'uint32_t'])
+  const geometryReply = xcb.func('xcb_get_geometry_reply', 'void *', ['void *', cookie, 'void *'])
+  const translate = xcb.func('xcb_translate_coordinates', cookie, ['void *', 'uint32_t', 'uint32_t', 'int16_t', 'int16_t'])
+  const translateReply = xcb.func('xcb_translate_coordinates_reply', 'void *', ['void *', cookie, 'void *'])
+  function focusName(id) {
     const WM_CLASS = 67, STRING = 31
     const data = connection && reply(connection, get(connection, 0, id, WM_CLASS, STRING, 0, 256), null)
     if (!data) return
@@ -48,6 +53,25 @@ function windowClassReader(koffi, display) {
       koffi.free(data)
     }
   }
+  function windowRect(id) {
+    if (!connection) return null
+    // Send both requests before waiting, and drain both replies if the window vanishes.
+    const size = geometry(connection, id)
+    const origin = translate(connection, id, root, 0, 0)
+    const rect = geometryReply(connection, size, null)
+    const pos = translateReply(connection, origin, null)
+    try {
+      // xcb/xproto.h: same_screen, dst_x/dst_y, width/height.
+      if (!rect || !pos || !koffi.decode(pos, 1, 'uint8_t')) return null
+      const [x, y] = koffi.decode(pos, 12, 'int16_t', 2)
+      const [width, height] = koffi.decode(rect, 16, 'uint16_t', 2)
+      return { x, y, width, height }
+    } finally {
+      if (rect) koffi.free(rect)
+      if (pos) koffi.free(pos)
+    }
+  }
+  return { focusName, windowRect }
 }
 
 function x11Api() {
@@ -74,7 +98,8 @@ function x11Api() {
   if (!connection) throw Error('无法连接 X11 显示器')
   const root = rootWindow(connection)
   const flush = () => sync(connection, 0)
-  let readClass
+  let reader
+  const windows = () => (reader ??= windowReader(koffi, connection, root))
   return {
     close: () => close(connection),
     flush,
@@ -84,10 +109,8 @@ function x11Api() {
       getFocus(connection, id, [0])
       return Number(id[0])
     },
-    focusName(id) {
-      readClass ??= windowClassReader(koffi, connection)
-      return readClass(id)
-    },
+    focusName: (id) => windows().focusName(id),
+    windowRect: (id) => windows().windowRect(id),
     activate(id) {
       setFocus(connection, id, 2, 0)
       flush()
@@ -197,6 +220,19 @@ export function openX11({ clipboard, screen }, display, api = x11Api()) {
     activate(id) {
       if (closed || !validWindow(id)) throw Error('无法确认目标窗口，已取消输入')
       api.activate(id)
+    },
+    windowBounds(id) {
+      if (closed || !validWindow(id)) return null
+      try {
+        const raw = api.windowRect?.(id)
+        if (!raw || !(raw.width > 0 && raw.height > 0)) return null
+        if (display?.bounds && display.scaleFactor) {
+          return projectWindowBounds(raw, display, toPhysical(display.bounds))
+        }
+        return { ...toDip(raw), width: raw.width / scale, height: raw.height / scale }
+      } catch {
+        return null
+      }
     },
     sample() {
       if (closed) throw Error(inputError)

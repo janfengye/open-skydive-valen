@@ -1,4 +1,4 @@
-import { assessSafetyFloor, hasMultilineText, isDangerousKey, isSubmitKey } from './safety-floor.mjs'
+import { assessSafetyFloor, hasMultilineText, isDangerousKey } from './safety-floor.mjs'
 
 // The planner speaks in thousandths of the visible viewport, including both edges.
 export const keys = new Set([
@@ -51,7 +51,7 @@ export const actionRisk = Symbol('Action risk')
 const axRefs = new WeakMap()
 const axContexts = new WeakSet()
 
-export const visibleOnly = new Set(['mark', 'arrow', 'draw', 'clear', 'wait', 'done'])
+export const visibleOnly = new Set(['mark', 'arrow', 'draw', 'clear', 'wait', 'movePanel', 'done'])
 const modelOutputErrors = new Set([
   '模型没有返回有效的 JSON 动作，已停止',
   '每次必须返回 1 到 8 个动作',
@@ -73,13 +73,19 @@ export function isModelOutputError(error) {
 const pointerActions = new Set(['move', 'click', 'doubleClick', 'rightClick', 'drag', 'mark', 'arrow'])
 const axSupportedGestures = new Set(['click', 'mark'])
 const colors = new Set(['blue', 'red', 'green', 'amber', 'white', 'black'])
+const panelCorners = new Set(['top-left', 'top-right', 'bottom-left', 'bottom-right'])
 
 function number(n, min = 0, max = 1000) {
   if (!Number.isFinite(n) || n < min || n > max) throw Error('动作坐标或数值超出范围')
   return Math.round(n)
 }
-function string(s, max) {
-  if (typeof s !== 'string' || !s.length || s.length > max || /[\u0000-\u001f\u007f]/.test(s)) {
+function string(s, max, { multiline = false, nonblank = false } = {}) {
+  if (multiline && typeof s === 'string') s = s.replace(/\r\n?/g, '\n')
+  if (
+    typeof s !== 'string' || !s.length || s.length > max ||
+    (nonblank && !s.trim()) || (!multiline && s.includes('\n')) ||
+    /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/.test(s)
+  ) {
     throw Error('文字为空、过长或含有控制字符')
   }
   return s
@@ -394,6 +400,12 @@ export function action(input) {
     case 'wait':
       a.ms = number(input.ms ?? 450, 50, 3000)
       break
+    case 'movePanel':
+      if (input.corner != null) {
+        if (typeof input.corner !== 'string' || !panelCorners.has(input.corner)) throw Error('动作格式无效')
+        a.corner = input.corner
+      }
+      break
     case 'done':
       a.text = string(input.text || '已完成', 600)
       break
@@ -410,7 +422,10 @@ export function action(input) {
   if (input.messageReview !== undefined) {
     if (a.name !== 'click' && !(a.name === 'key' && a.key === 'enter')) throw Error('无效的消息发送动作')
     const { recipient, text } = input.messageReview ?? {}
-    a.messageReview = { recipient: string(recipient, 160), text: string(text, 2500) }
+    a.messageReview = {
+      recipient: string(recipient, 160, { nonblank: true }),
+      text: string(text, 2500, { multiline: true, nonblank: true }),
+    }
   }
   if (input[ocrTarget]) a[ocrTarget] = input[ocrTarget]
   if (input[observedLabel]) a[observedLabel] = input[observedLabel]
@@ -515,6 +530,10 @@ export function describe(a) {
     if (a.dx && a.dy) return (a.dy > 0 ? '向下' : '向上') + (a.dx > 0 ? '向右' : '向左') + '滚动'
     return a.dy > 0 ? '向下滚动' : '向上滚动'
   }
+  if (a.name === 'movePanel') {
+    const corners = { 'top-left': '左上角', 'top-right': '右上角', 'bottom-left': '左下角', 'bottom-right': '右下角' }
+    return a.corner ? '移动控制条到' + corners[a.corner] : '移动控制条'
+  }
   if (a.name === 'done') return a.text
   return (
     names[a.name] +
@@ -562,14 +581,10 @@ export function canAutoRunOrdinary(a) {
 }
 
 export function canAutoRunTurbo(a) {
-  // Sending messages (messageReview), flagged actions, multiline text, dangerous shortcuts,
-  // and safety-floor targets always require explicit confirmation even in Turbo.
-  if (!a || a.review || a.messageReview || a[ocrTarget] || isAxClick(a)) return false
-  if (a.name === 'type' && hasMultilineText(a.text)) return false
-  if (a.name === 'key' && isDangerousKey(a.key)) return false
-  if (assessSafetyFloor(a, { observedLabel: a[observedLabel], ocrTarget: a[ocrTarget] }).blocked) return false
-  if (canAutoRunOrdinary(a)) return true
-  return a.name === 'drag' || (a.name === 'key' && !isSubmitKey(a.key))
+  // Action eligibility only. evaluateApproval also checks the session and focus.
+  if (!a || a[ocrTarget] || isAxClick(a) || a[actionRisk] === 'unknown') return false
+  if (assessSafetyFloor(a, { observedLabel: a[observedLabel], risk: a[actionRisk], allowTurboSend: true }).blocked) return false
+  return ordinaryActions.has(a.name) || a.name === 'type' || a.name === 'drag' || a.name === 'key'
 }
 
 export function delay(ms, signal) {

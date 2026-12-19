@@ -6,6 +6,7 @@ import { planAnthropic } from './anthropic.mjs'
 import { planGemini } from './gemini-vision.mjs'
 import { planChatVision } from './chat-vision.mjs'
 import { planDeepSeek } from './deepseek-vision.mjs'
+import { planCodex } from './codex-planner.mjs'
 import { voiceLabel } from './voice-intent.mjs'
 import { supportsFlow } from './voice-flow.mjs'
 
@@ -17,6 +18,7 @@ const planners = new Map([
   ['anthropic', planAnthropic],
   ['chat', planChatVision],
   ['valen', planValen],
+  ['codex', planCodex],
 ])
 export const AX_VISION_SLOTS = new Set(['primary', 'alternate', 'deepseek', 'gemini', 'anthropic', 'chat'])
 
@@ -30,7 +32,7 @@ export function nativePlanner(slot, provider, screenshotSize) {
   const run = planners.get(slot)
   if (!run || !provider || provider.textOnly) throw Error('所选模型不支持原生视觉')
   const usesCoordinates =
-    slot === 'primary' || slot === 'alternate' || slot === 'chat' || slot === 'deepseek' || slot === 'gemini'
+    slot === 'primary' || slot === 'alternate' || slot === 'chat' || slot === 'deepseek' || slot === 'gemini' || slot === 'codex'
   return (task, frame, signal) => {
     const size = usesCoordinates && task.config.desktop && !task.landmarks && !task.verifyingGoal && screenshotSize?.(frame)
     return run(provider, size ? { ...task, screenshotSize: size } : task, frame, signal)
@@ -103,6 +105,8 @@ export function executionSettings(options, config, textVerifier = false, fastDec
     taskReview: legacyApproval && desktop && vision && !options.guide && options.taskReview === true,
     autoOrdinary: canSmart && !dual && askPolicy === 'smart',
     turbo: canTurbo && askPolicy === 'turbo',
+    // Legacy turbo opted into faster editing, not unattended delivery.
+    turboAutoSend: canTurbo && options.askPolicy === 'turbo',
     countdown: legacyApproval && !dual && options.countdown !== false,
   }
   settings.incremental = vision && !settings.verifyGoal && (options.incremental ?? native) === true

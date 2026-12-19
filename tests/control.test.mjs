@@ -4,8 +4,8 @@ import http from 'node:http'
 import { setImmediate as flush } from 'node:timers/promises'
 import { Control } from '../desktop/control.mjs'
 import { createMacAxReader } from '../desktop/ax-macos.mjs'
-import { captureDesktopSample, isEligibleAxPlan, observeDesktopFrame } from '../desktop/ax.mjs'
-import { visualEvidence } from '../desktop/capture.mjs'
+import { captureAxPreview, captureDesktopSample, isEligibleAxPlan, observeDesktopFrame } from '../desktop/ax.mjs'
+import { snapshot, snapshotWithMeta, visualEvidence } from '../desktop/capture.mjs'
 import { loadConfig, selectModel } from '../desktop/config.mjs'
 import { buildDeciders, configureExecution } from '../desktop/decision-provider.mjs'
 import { nativePlanner } from '../desktop/native-route.mjs'
@@ -50,7 +50,7 @@ function harness(t, overrides = {}) {
     ...overrides.panel,
   }
   const control = new Control(
-    { screen: { getPrimaryDisplay: () => display } },
+    { screen: { getPrimaryDisplay: () => display }, powerMonitor: overrides.powerMonitor },
     panel,
     {
       overlay: (a) => state.events.push(['overlay', a]),
@@ -65,6 +65,94 @@ function harness(t, overrides = {}) {
   t.after(() => control.close())
   return { state, control, driver }
 }
+
+test('locked desktop refuses startup before sampling and closes the rejected driver', (t) => {
+  let closed = 0
+  assert.throws(() => harness(t, {
+    powerMonitor: { getSystemIdleState: () => 'idle' },
+    driver: {
+      screenLocked: () => true,
+      sample() { assert.fail('sampled a locked session') },
+      close() { closed++ },
+    },
+  }), /屏幕已锁定/)
+  assert.equal(closed, 1)
+})
+
+test('locked desktop blocks direct input even if the lock event has not arrived', async (t) => {
+  let locked = false
+  const { control, state } = harness(t, {
+    powerMonitor: { getSystemIdleState: () => locked ? 'locked' : 'active' },
+  })
+  locked = true
+  await assert.rejects(control.perform({ name: 'key', key: 'enter' }, {}), /屏幕已锁定/)
+  await assert.rejects(control.perform({ name: 'scroll', dy: 120 }, {}), /屏幕已锁定/)
+  assert.deepEqual(state.events, [])
+})
+
+test('desktop capture refuses a lock during overlay hiding or capture before returning any pixels', async (t) => {
+  for (const capture of [snapshot, snapshotWithMeta]) {
+    for (const lockDuring of ['hide', 'capture']) {
+      let locked = false, captures = 0, restored = 0
+      const { control } = harness(t, { driver: { screenLocked: () => locked } })
+      const platform = { desktopCapturer: {
+        async getSources() {
+          captures++
+          locked = true
+          return []
+        },
+      } }
+      const overlay = {
+        async hideForCapture() {
+          locked = lockDuring === 'hide'
+          return true
+        },
+        restoreAfterCapture() { restored++ },
+      }
+      const signal = new AbortController().signal
+      await assert.rejects(capture(platform, control, control.panel, null, signal, false, { overlay }), /屏幕已锁定/)
+      assert.equal(captures, lockDuring === 'hide' ? 0 : 1)
+      assert.equal(restored, 1)
+    }
+  }
+})
+
+test('screen lock or cancellation during AX speech preview discards the pending observation', async (t) => {
+  let locked = false
+  const { control } = harness(t, { driver: { screenLocked: () => locked } })
+  const ac = new AbortController()
+  const collector = { snapshot: async () => ({ observation: { pid: 10 } }) }
+  assert.deepEqual(await captureAxPreview(control, collector, 10, ac.signal), { pid: 10 })
+  const pending = captureAxPreview(control, collector, 10, ac.signal)
+  locked = true
+  await assert.rejects(pending, /屏幕已锁定/)
+  locked = false
+  const cancelled = captureAxPreview(control, collector, 10, ac.signal)
+  ac.abort()
+  await assert.rejects(cancelled, { name: 'AbortError' })
+})
+
+test('panel movement uses the latest pointer for scrolling and never injects input or draws an overlay', async (t) => {
+  const { state, control } = harness(t, { panel: {
+    isDestroyed: () => false,
+    setPosition(x, y) {
+      state.panelBounds = { ...state.panelBounds, x, y }
+      state.events.push(['panel', x, y])
+    },
+  } })
+  control.display.workArea = control.display.bounds
+  const signal = new AbortController().signal
+  const run = async (a) => {
+    await control.dodgePanelFor(a, signal)
+    await control.perform(a, { speed: 'fast' }, signal)
+  }
+  state.sample = { ...state.sample, x: 510, y: 40 }
+  await run({ name: 'scroll', dy: -320 })
+  assert.deepEqual(state.events.filter(([kind]) => kind !== 'overlay'), [['panel', 784, 14], ['wheel', -320]])
+  state.events.length = 0
+  await run({ name: 'movePanel', corner: 'bottom-left' })
+  assert.deepEqual(state.events, [['panel', 16, 904]])
+})
 
 test('Control observes focus loss without treating panel focus as a new target', (t) => {
   const seen = []

@@ -494,6 +494,16 @@ p {
   background: #e8f2ff;
   color: var(--blue);
 }
+#mic[data-ptt='holding'],
+#mic[data-ptt='arming'] {
+  background: #dcebff;
+  color: var(--blue);
+  box-shadow: 0 0 0 2px #3886ff80;
+}
+#mic[data-ptt='committing'] {
+  background: #edf3ff;
+  color: var(--blue);
+}
 .wave {
   height: 24px;
   display: flex;
@@ -649,9 +659,20 @@ footer {
 #review {
   text-align: right;
 }
-#review p {
+#messageRecipient,
+#why {
   text-align: left;
+  overflow-wrap: anywhere;
+}
+#messageRecipient {
+  margin-top: 9px;
+  font-weight: 600;
+}
+#why {
   margin: 9px 0;
+  white-space: pre-wrap;
+  max-height: 160px;
+  overflow-y: auto;
 }
 #review .solid {
   margin-left: 16px;
@@ -733,7 +754,9 @@ input[type='checkbox'] {
   background: #dfeaff;
 }
 #modelHelp,
-#advanced {
+#liveBox,
+#advanced,
+#residentBox {
   color: #4d5d77;
   font-size: 12px;
   line-height: 1.6;
@@ -741,17 +764,32 @@ input[type='checkbox'] {
   padding: 8px 0;
 }
 #modelHelp summary,
-#advanced summary {
+#liveBox summary,
+#advanced summary,
+#residentBox summary {
   cursor: pointer;
   font-size: 13px;
   padding: 2px 0;
   color: var(--blue);
 }
 #modelStatus,
-#advancedMode {
+#liveBadge,
+#advancedMode,
+#traySummary {
   float: right;
   color: var(--muted);
   font-size: 12px;
+}
+#pttNote,
+#trayNote,
+#hotkeyStatus {
+  font-size: 12px;
+  padding-top: 6px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+#hotkeyStatus[data-error='yes'] {
+  color: #b4362d;
 }
 #providerForm {
   display: grid;
@@ -828,6 +866,7 @@ input[type='checkbox'] {
 }
 #voiceNote,
 #updateNote,
+#liveNote,
 #incrementalNote,
 #axNote,
 #ttsNote {
@@ -901,6 +940,7 @@ input[type='checkbox'] {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 #model {
   max-width: min(22vw, 230px);
@@ -960,6 +1000,59 @@ input[type='checkbox'] {
 }
 .deskbar button {
   padding: 2px;
+}
+.statusPill {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  background: #eef3fa;
+  color: #445977;
+}
+.statusPill[data-policy='smart'] {
+  background: #e7f3ff;
+  color: #1956c8;
+}
+.statusPill[data-policy='turbo'] {
+  background: #fef3c7;
+  color: #b45309;
+}
+.statusPill.audioPill {
+  background: #e6f4ef;
+  color: #0e6b51;
+}
+.statusPill.audioPill[data-audio='ptt'] {
+  background: #e4efff;
+  color: #1851c4;
+}
+.statusPill.audioPill[data-audio='speaking'] {
+  background: #f3ecff;
+  color: #6237b2;
+}
+.launchSummary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.summaryChip {
+  font-size: 11.5px;
+  line-height: 1.3;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #f1f5fb;
+  color: #4d5d77;
+}
+.summaryChip[data-tone='ok'] {
+  background: #e5f6ef;
+  color: #096a50;
+}
+.summaryChip[data-tone='warn'] {
+  background: #fdecec;
+  color: #ad2b20;
 }
 #erase {
   margin-left: auto;
@@ -1169,6 +1262,19 @@ kbd {
   #stage #art {
     object-fit: fill;
   }
+}
+#panelLive {
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #ecf3ff;
+  color: var(--blue);
+  flex: none;
+}
+#panelLive[data-speaking='true'] {
+  background: #fef3c7;
+  color: #92400e;
 }
 @media (prefers-reduced-motion: reduce) {
   * {
@@ -1470,6 +1576,9 @@ body:not(.desktop) #status {
   height: 16px;
   margin-bottom: 6px;
 }
+#phraseResult {
+  overflow-wrap: anywhere;
+}
 #voiceTry {
   margin-top: 28px;
 }
@@ -1506,6 +1615,27 @@ body:not(.desktop) #status {
   flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 12px;
+}
+#codexPanel {
+  display: grid;
+  gap: 6px;
+}
+#codexPanel[hidden] {
+  display: none;
+}
+#codexStatusText,
+#codexNote {
+  margin: 0;
+  font-size: 12px;
+  color: #506580;
+}
+#codexStatusText[data-error="yes"] {
+  color: #b42318;
+}
+#codexActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .launchProviders button {
   flex: 1 1 82px;
@@ -1831,7 +1961,7 @@ body:not(.desktop) #status {
   width: 100%;
 }
 .standby #launchArt, .standby #launchDesktop h1,
-.standby .launchProviders, .standby #launchLocalPanel, .standby #launchPermissions,
+.standby .launchProviders, .standby #launchLocalPanel, .standby #launchSummary, .standby #launchPermissions,
 .standby #launchPractice, .standby #launchOptions, .standby #maximize {
   display: none;
 }

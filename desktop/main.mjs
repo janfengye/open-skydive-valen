@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto'
-import { actionRisk, delay, isAxClick, lowRiskClick, observedLabel, ocrTarget, toPoint } from '../src/actions.mjs'
+import { actionRisk, delay, isAxClick, lowRiskClick, observedLabel, ocrTarget, visibleOnly } from '../src/actions.mjs'
 import { assessSafetyFloor } from '../src/safety-floor.mjs'
 import { checkReplan, checkRisk, confirmListSelection, createLabelObserver, stepEvidence, decideSpeech, decisionReviewer, expectedEffect, matchObservedLabel, riskReview, routeSpeech } from './dual-brain.mjs'
 import { buildDeciders, configureExecution, developmentDecisions } from './decision-provider.mjs'
 import { DuplexPreview } from './duplex-preview.mjs'
 import { AudioCoordinator, speechEvidence, SpeechTurns } from './duplex.mjs'
+import { GeminiLiveSession, LIVE_INPUT_SAMPLE_RATE, submitLiveProposal } from './gemini-live.mjs'
 import { IncrementalPlan, speechRoute, VoiceOnset } from './incremental.mjs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join, dirname } from 'node:path'
@@ -14,20 +15,23 @@ import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { createSetup } from './setup.mjs'
 import { probeConnection } from './probe.mjs'
+import { cancelCodexLogin, closeCodexRuntime, readCodexStatus, startCodexLogin } from './codex-planner.mjs'
 import { discoverLocalModels } from './local-discovery.mjs'
 import { SpeechPool } from './speech-pool.mjs'
 import electron from 'electron'
-import { clearPanelPosition, viewport } from '../src/viewport.mjs'
+import { viewport } from '../src/viewport.mjs'
+import { createVoiceTest } from '../src/voice-test.mjs'
 import { canvasGoal, canvasGoalMet, paletteNames } from '../src/canvas-state.mjs'
 import { Session, defaults } from '../src/session.mjs'
 import { StalePlan } from '../src/planning-turn.mjs'
-import { snapshot, snapshotWithMeta, visualEvidence, compareEvidence, inspectTarget, isTargetStable, selectionPanels, revalidateAction } from './capture.mjs'
-import { captureDesktopSample, createAxCollector, observeDesktopFrame } from './ax.mjs'
+import { snapshot, snapshotWithMeta, visualEvidence, compareEvidence, inspectTarget, isTargetStable, selectionPanels, revalidateAction, targetPadding } from './capture.mjs'
+import { captureAxPreview, captureDesktopSample, createAxCollector, observeDesktopFrame } from './ax.mjs'
 import { VisualStream } from './visual-stream.mjs'
 import { watchPlanning } from './planning-watch.mjs'
 import { VoiceFlow, awaitingReplacement, literalClicks } from './voice-flow.mjs'
 import { cancelled, unfinished, voiceLabel } from './voice-intent.mjs'
-import { Control } from './control.mjs'
+import { Control, applyControlCapabilitiesToSettings } from './control.mjs'
+import { hasVerifiedWaylandEmergencyStop, isWaylandPortalDisabled, isWaylandSession, openWaylandPortal } from './wayland.mjs'
 import {
   createOverlayCaptureGuard,
   findDisplayById,
@@ -40,7 +44,7 @@ import { defaultVisionSlot, loadConfig, modelMenu, selectModel } from './config.
 import { createOcrReader, resolveLabel } from './ocr.mjs'
 import { screenRows, textPlan } from './text-model.mjs'
 import { nativePlanner as createNativePlanner, supportsAxTree, verifyScreenGoal, visualReviewer } from './native-route.mjs'
-import { landmarks } from './landmarks.mjs'
+import { landmarks, tagLiveFrame } from './landmarks.mjs'
 import { indexDeepSeek } from './deepseek-vision.mjs'
 import { ControlIndex } from './control-index.mjs'
 import { planWithGoalCheck, requiresSave } from './goal-check.mjs'
@@ -50,7 +54,10 @@ import { LocalTts } from './tts.mjs'
 import { createBridgeController } from './bridge.mjs'
 import { createUpdater } from './updater.mjs'
 import { claimSingleInstance, revealWindow } from './single-instance.mjs'
-import { sameWindowUrl, shortcutCandidates, shouldMinimizeOnClose } from './window-policy.mjs'
+import { assertScreenUnlocked, registerShortcuts, sameWindowUrl, shouldMinimizeOnClose } from './window-policy.mjs'
+import { macScreenLocked } from './macos.mjs'
+import { createTrayController } from './tray.mjs'
+import { PttSession } from './ptt.mjs'
 
 const { app, BrowserWindow, Menu, globalShortcut, ipcMain, screen, shell, systemPreferences } = electron
 const screenshotSize = (frame) => electron.nativeImage.createFromDataURL(frame).getSize()
@@ -92,12 +99,17 @@ let selecting = null
 let win,
   overlay,
   control,
+  pendingPortal,
   axCollector,
   bridge,
+  trayController,
   geometry,
   shortcut = '',
-  voiceShortcut = ''
-const primaryInstance = claimSingleInstance(app, () => revealWindow(win))
+  voiceShortcut = '',
+  shortcutConflicts = { toggle: false, voice: false }
+const primaryInstance = claimSingleInstance(app, () =>
+  trayController ? trayController.handleSecondInstance() : revealWindow(win),
+)
 const speech = new SpeechPool()
 const audio = new AudioCoordinator()
 const tts = new LocalTts({
@@ -120,6 +132,11 @@ const tts = new LocalTts({
 })
 const ocr = createOcrReader()
 let mic = false,
+  liveMic = false,
+  liveRun = 0,
+  geminiLive = null,
+  liveFrameTimer = null,
+  liveFrameController = null,
   testingMic = false,
   standby = false,
   practiceReady = false,
@@ -138,6 +155,14 @@ const executedActions = new WeakMap()
 const send = (op, value) => {
   if (win && !win.isDestroyed()) win.webContents.send('event', op, value)
 }
+const voiceTest = createVoiceTest({
+  speech,
+  audio,
+  send,
+  busy: () => testingMic || mic || ptt.isActive() || control || pendingPortal || session.controller,
+  allowMic: () => process.platform !== 'darwin' || systemPreferences.askForMediaAccess('microphone'),
+  getConfig: () => ({ path: config.voicePath, speed: session.config.speed }),
+})
 function restrict(w) {
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   w.webContents.on('will-navigate', (e) => e.preventDefault())
@@ -177,12 +202,14 @@ async function image(signal, compact = false) {
 }
 
 function timing(stage, start) {
-  if (process.env.SKYDIVE_TIMINGS === '1')
-    console.info('timing', stage, Math.round(performance.now() - start))
+  const ms = Math.round(performance.now() - start)
+  if (process.env.SKYDIVE_TIMINGS === '1') console.info('timing', stage, ms)
+  else if (typeof stage === 'string' && stage.startsWith('invalidated')) console.warn('[skydive]', stage, ms + 'ms')
 }
 
 function getAxCollector() {
   if (!control || !session.config.axTree || !supportsAxTree()) return null
+  control.assertUnlocked()
   if (!axCollector) axCollector = createAxCollector()
   return axCollector
 }
@@ -292,13 +319,11 @@ const stream = new VisualStream({
   capture: image,
   digest,
   focus: focusToken,
-  wants: () =>
-    !!(
-      control &&
-      session.config.continuous &&
-      session.state.phase !== 'review' &&
-      ((session.controller && session.task?.flow) || (mic && turns.current && !turns.current.committed))
-    ),
+  wants() {
+    if (!control || !session.config.continuous || session.state.phase === 'review') return false
+    control.assertUnlocked()
+    return !!((session.controller && session.task?.flow) || (mic && turns.current && !turns.current.committed))
+  },
 })
 function recentImage(signal, compact = false, after = -Infinity) {
   return stream.active
@@ -350,11 +375,9 @@ function prepareSpeech(turn) {
       // Partial speech only gets local feedback. The committed clause captures
       // its own frame and AX bindings, even if the spoken label is unchanged.
       if (settings.axTree) {
-        const result = await getAxCollector()?.snapshot(
-          { pid: focusToken(), area: control.area, panels: [win.getBounds()], display: control.display, budgetMs: 65 },
-          signal,
-        )
-        return result?.observation
+        const collector = getAxCollector()
+        if (collector) return captureAxPreview(control, collector, focusToken(), signal)
+        return
       }
       if (settings.prelocate && intent && !intent.desired) {
         const goal = (intent.gesture === 'mark' ? 'Mark ' : 'Click ') + intent.label
@@ -392,9 +415,18 @@ function prepareSpeech(turn) {
 
 function bindReview(task, frame, earlySignal, plannerFrame = frame) {
   if (task.config.brain !== 'dual' || task.config.guide) return
-  const run = nativePlanner(task.config.modelSlot, selectModel(config, task.config.modelSlot))
+  let run = null
+  try {
+    run = nativePlanner(task.config.modelSlot, selectModel(config, task.config.modelSlot))
+  } catch {
+    run = null
+  }
   const view = { ...task, controls: control ? undefined : (task.controls ?? geometry) }
-  const fallback = visualReviewer(run, view, plannerFrame, task.config.fastDecision ? undefined : earlySignal, timing)
+  const fallback = run
+    ? visualReviewer(run, view, plannerFrame, task.config.fastDecision ? undefined : earlySignal, timing)
+    : async () => {
+        throw Error('视觉核验未完成，已取消点击')
+      }
   const scene = decisionScenes.get(task.activity)
   const controls = task.controls ?? scene?.controls ?? (!control ? geometry : undefined)
   const labels = scene?.frame === frame ? scene.labels : null
@@ -599,11 +631,12 @@ const host = {
     const baseline = options.baseline ?? targets.describeFrame(frame)
     return watchPlanning({
       ...options,
-      intervalMs: stream.active ? 100 : 350,
+      intervalMs: stream.active ? 100 : 500,
       initialFocus: initialFocus === undefined ? focusToken() : initialFocus,
       focus: focusToken,
       baseline,
       evidence: (sample) => sample === frame ? baseline : targets.describeFrame(sample),
+      // Match the baseline JPEG quality so compression noise cannot move a target.
       read: (signal) => recentImage(signal, compact, performance.now()),
     })
   },
@@ -639,7 +672,7 @@ const host = {
   },
   async recheck(before, a, signal, compact) {
     mark({ name: 'clearPreview' })
-    await dodgePanelFor(a, signal)
+    await control?.dodgePanelFor(a, signal, targetPadding(control.area, before))
     // Approval may have been open for minutes. Clear the overlay, acquire
     // a fresh frame after approval, and fail closed if the target moved.
     // Do not start a new video stream underneath the approval marker.
@@ -713,6 +746,7 @@ const host = {
     if (!planned?.evidence) return false
     const verifyTarget = !!control && ['click', 'doubleClick', 'rightClick'].includes(a.name)
     mark({ name: 'clearPreview' })
+    if (verifyTarget) await control.dodgePanelFor(a, signal, targetPadding(control.area, planned.evidence))
     return revalidateAction({
       planned, action: a, signal, verifyTarget,
       settle: verifyTarget ? [40, 115, 160] : [0],
@@ -731,6 +765,7 @@ const host = {
     executedActions.set(task.activity, { action, scene: decisionScenes.get(task.activity) })
   },
   async plan(task, signal) {
+    if (task.live) return planLiveProposal(task, signal)
     const flow = task.flow
     let feedback
     if (flow) {
@@ -929,9 +964,11 @@ const host = {
     if (cfg.desktop) {
       if (!control) throw Error('桌面控制已退出')
       mark({ name: 'clearPreview' })
-      await dodgePanelFor(a, signal)
+      await control.dodgePanelFor(a, signal)
+      const settle = cfg.mode === 'vision' && !cfg.guide && !session.task?.voice && !session.task?.flow
+      const focusBefore = settle && a.name === 'click' ? focusToken() : null
       await control.perform(a, cfg, signal, assertFocus, beforePress, verifyAx)
-      if (cfg.mode === 'vision' && !cfg.guide && !session.task?.voice && !session.task?.flow) {
+      if (settle) {
         const settleMs =
           a.name === 'type' || (a.name === 'key' && (a.key === 'primary+k' || a.key === 'primary+f'))
             ? 260
@@ -942,6 +979,8 @@ const host = {
                 : 0
         // Give desktop UI transitions, smooth scrolling, search popovers and dropdown results a brief window to paint.
         if (settleMs) await delay(settleMs, signal)
+        // Switching/opening another app (e.g. via Dock or background window click) takes longer to finish painting.
+        if (focusBefore != null && focusToken() !== focusBefore) await delay(280, signal)
       }
       if (stream.active) stream.invalidate()
       timing(a.name === 'scroll' ? `scroll(dy=${a.dy ?? 0},dx=${a.dx ?? 0})` : a.name, started)
@@ -951,6 +990,7 @@ const host = {
     timing(a.name, started)
   },
   preview(a) {
+    control?.rememberTarget(a)
     if (a.x != null) {
       mark({
         name: 'mark',
@@ -998,6 +1038,7 @@ function warmSpeech(speed = preferredWarmSpeed()) {
     !speechWarmupEnabled ||
     mic ||
     testingMic ||
+    voiceTest.active ||
     !win ||
     win.isDestroyed() ||
     !win.isVisible() ||
@@ -1015,6 +1056,7 @@ function warmSpeech(speed = preferredWarmSpeed()) {
 }
 
 function speakState(state) {
+  if (geminiLive) return
   if (!['done', 'error', 'review'].includes(state.phase)) {
     stopSpeaking('session-' + state.phase)
     return
@@ -1200,10 +1242,279 @@ const turns = new SpeechTurns({
   stop: () => session.stop(),
 })
 
+const ptt = new PttSession({
+  onPartial: (text) => send('transcript', { text, final: false, ptt: true }),
+  onCommit: (text) => {
+    send('voiceStage', '')
+    send('transcript', { text: '', final: true, ptt: true })
+    session.submit(text, { voice: true })
+  },
+  onDiscard: (reason) => {
+    send('voiceStage', '')
+    const hint =
+      reason === 'incomplete'
+        ? '语音指令不完整，未执行，请按住重新说完整指令'
+        : reason === 'cancelled'
+          ? '已取消语音输入'
+          : ''
+    send('transcript', { text: hint, final: true, hint: Boolean(hint), ptt: true })
+  },
+  onCancel: () => {
+    send('voiceStage', '')
+    send('transcript', { text: '', final: true, ptt: true })
+  },
+})
+
+function liveRegionKey() {
+  const r = session.config.region
+  return r ? `${r.displayId ?? ''}:${r.x},${r.y},${r.width}x${r.height}` : 'full'
+}
+
+function stopLiveFrameLoop() {
+  if (liveFrameTimer) {
+    clearInterval(liveFrameTimer)
+    liveFrameTimer = null
+  }
+  liveFrameController?.abort()
+  liveFrameController = null
+}
+
+async function captureLiveFrame(force = false) {
+  const live = geminiLive
+  if (!live?.ready || !live.screenSharing || !control || liveFrameController) return
+  const turnId = live.turnId
+  const controller = (liveFrameController = new AbortController())
+  try {
+    control.assertDisplay()
+    const beforeFocus = focusToken()
+    const frame = await image(controller.signal, true)
+    const afterFocus = focusToken()
+    if (controller.signal.aborted || geminiLive !== live || !live.ready || !live.screenSharing) return
+    if (beforeFocus !== afterFocus || turnId !== live.turnId) return
+    const evidence = visualEvidence(electron.nativeImage, frame)
+    live.sendFrame(frame, {
+      displayId: control.display.id,
+      regionKey: liveRegionKey(),
+      focusToken: afterFocus,
+      evidence,
+      reliable: Boolean(evidence),
+      force,
+    })
+  } catch {
+    if (!controller.signal.aborted && geminiLive === live && live.screenSharing) {
+      live.notifyDisplayChanged()
+      stopLiveFrameLoop()
+    }
+  } finally {
+    if (liveFrameController === controller) liveFrameController = null
+  }
+}
+
+function startLiveFrameLoop() {
+  stopLiveFrameLoop()
+  void captureLiveFrame(true)
+  liveFrameTimer = setInterval(() => {
+    void captureLiveFrame(false)
+  }, 1000)
+  liveFrameTimer.unref?.()
+}
+
+async function planLiveProposal(task, signal) {
+  signal.throwIfAborted()
+  const live = task.live
+  if (task.rounds === 1) {
+    if (!geminiLive?.isCallCurrent(live)) {
+      throw Error('实时语音轮次已失效，已取消操作')
+    }
+    const hasInput = live.actions.some((a) => !visibleOnly.has(a.name))
+    if (hasInput && task.config.mode === 'local') {
+      throw Error('纯本地模式下禁止通过云端 Live 执行桌面输入')
+    }
+    if (hasInput && (!control || !geminiLive.screenSharing)) {
+      throw Error('未开启画面共享，禁止执行桌面输入')
+    }
+    if (control) {
+      const frame = await observeFrame(task, signal, true)
+      signal.throwIfAborted()
+      if (
+        hasInput &&
+        (!live.frameContext?.reliable ||
+          live.frameContext.displayId !== control.display.id ||
+          live.frameContext.regionKey !== liveRegionKey())
+      ) {
+        throw Error('无法可靠绑定当前观察帧，已禁用桌面输入')
+      }
+      if (hasInput) {
+        if (live.frameContext.focusToken !== undefined && focusToken() !== live.frameContext.focusToken) {
+          throw Error('无法确认目标窗口，已取消输入')
+        }
+        const currentEvidence = task.observedEvidence ?? visualEvidence(electron.nativeImage, frame)
+        if (!live.frameContext.evidence || !currentEvidence) {
+          throw Error('无法可靠绑定当前观察帧，已禁用桌面输入')
+        }
+        for (const a of live.actions) {
+          if (visibleOnly.has(a.name) || a.name === 'move') continue
+          if (a.x != null && a.y != null && !isTargetStable(live.frameContext.evidence, currentEvidence, a)) {
+            throw Error('目标已变化，请重新下令')
+          }
+          if (
+            a.x2 != null &&
+            a.y2 != null &&
+            !isTargetStable(live.frameContext.evidence, currentEvidence, { x: a.x2, y: a.y2 })
+          ) {
+            throw Error('目标已变化，请重新下令')
+          }
+        }
+        const firstInput = live.actions.find((a) => !visibleOnly.has(a.name) && a.name !== 'move')
+        if (firstInput && compareEvidence(live.frameContext.evidence, currentEvidence, firstInput).body) {
+          throw Error('目标已变化，请重新下令')
+        }
+      }
+      task.watchFrame(frame, true)
+      if (task.config.fastDecision) {
+        const scene = await decisionScene(task, frame, signal)
+        signal.throwIfAborted()
+        decisionScenes.set(task.activity, scene)
+      }
+      if (task.config.brain === 'dual' && !task.config.guide) {
+        bindReview(task, frame, signal)
+      }
+    }
+    const out = live.actions.map((a) => ({ ...a }))
+    if (!hasInput && out.at(-1)?.name !== 'done') {
+      out.push({ name: 'done', text: '已标注' })
+    }
+    return out
+  }
+  // Post-action observation round: let Session verify screen change before done.
+  if (control) {
+    await observeFrame(task, signal, true)
+    signal.throwIfAborted()
+  }
+  return [{ name: 'done', text: '已完成实时语音操作' }]
+}
+
+function stopLive(reason = 'closed') {
+  liveRun++
+  stopLiveFrameLoop()
+  const live = geminiLive
+  geminiLive = null
+  const hadLiveMic = liveMic
+  liveMic = false
+  audio.releaseInput('gemini-live')
+  audio.stopOutput(reason)
+  send('liveAudioStop', { reason })
+  if (live) live.close(reason)
+  if (session.task?.live) session.stop(undefined, reason)
+  if (hadLiveMic) send('endMic')
+  send('liveState', {
+    state: 'disconnected',
+    ready: false,
+    screenSharing: false,
+    speaking: false,
+    micActive: false,
+  })
+}
+
+async function startLive(options = {}) {
+  if (options?.consent !== true) throw Error('请先确认 Gemini Live 数据共享说明后再开启')
+  if (!config.geminiKey) throw Error('Gemini Live 需要先配置 Gemini API 密钥')
+  if (!config.geminiLiveModel) throw Error('Gemini Live 模型名称无效')
+  stopLive('restarting')
+  const run = liveRun
+  const allowed = process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone')
+  if (run !== liveRun) return null
+  if (!allowed) throw Error('麦克风权限未开启')
+  audio.claimInput({
+    id: 'gemini-live',
+    stop: (reason) => stopLive(reason),
+  })
+  const live = (geminiLive = new GeminiLiveSession(
+    {
+      apiKey: config.geminiKey,
+      model: config.geminiLiveModel,
+      tagFrame: (frame, id) => tagLiveFrame(electron.nativeImage, frame, id),
+    },
+    {
+      onState(status) {
+        if (geminiLive === live) send('liveState', status)
+      },
+      onAudioChunk(chunk) {
+        if (geminiLive !== live) return
+        audio.claimOutput({
+          id: 'gemini-live-audio',
+          stop: (reason) => send('liveAudioStop', { reason }),
+        })
+        send('liveAudioChunk', chunk)
+      },
+      onStopAudio(reason) {
+        if (audio.outputOwner?.id === 'gemini-live-audio') audio.stopOutput(reason)
+        else send('liveAudioStop', { reason })
+      },
+      onTranscript(entry) {
+        if (geminiLive === live) send('liveTranscript', entry)
+      },
+      onText(entry) {
+        if (geminiLive === live) send('liveTranscript', { role: 'model', ...entry })
+      },
+      onProposeActions(entry) {
+        if (geminiLive !== live || !live.isCallCurrent(entry)) {
+          return { status: 'cancelled', reason: 'stale_turn', executed: false }
+        }
+        return submitLiveProposal(session, entry)
+      },
+      onError(reason) {
+        if (geminiLive === live) send('error', reason)
+      },
+      onClose() {
+        if (geminiLive !== live) return
+        geminiLive = null
+        stopLiveFrameLoop()
+        const hadMic = liveMic
+        liveMic = false
+        audio.releaseInput('gemini-live')
+        audio.stopOutput('disconnected')
+        send('liveAudioStop', { reason: 'disconnected' })
+        if (hadMic) send('endMic')
+      },
+    },
+  ))
+  try {
+    await live.connect()
+    if (geminiLive !== live) return null
+    liveMic = true
+    live.setMicActive(true)
+    return { sampleRate: LIVE_INPUT_SAMPLE_RATE, ...live.status() }
+  } catch (e) {
+    if (geminiLive === live) stopLive('connect_failed')
+    throw e
+  }
+}
+
+function setLiveScreenShare(options = {}) {
+  const enabled = options?.enabled === true
+  if (!enabled) {
+    stopLiveFrameLoop()
+    geminiLive?.setScreenSharing(false, 'user_stopped')
+    return geminiLive?.status() ?? { state: 'disconnected', ready: false, screenSharing: false }
+  }
+  if (options?.consent !== true) throw Error('请先确认共享选区画面说明后再开启')
+  if (!geminiLive?.ready) throw Error('请先开启 Gemini Live 实时语音连接')
+  if (!control) throw Error('请先开启桌面控制或桌面标注，再开启画面共享')
+  if (session.config.mode === 'local' && !session.config.guide) {
+    throw Error('纯本地模式下禁止开启云端画面共享，请切换到视觉模式或开启仅标注模式')
+  }
+  geminiLive.setScreenSharing(true)
+  startLiveFrameLoop()
+  return geminiLive.status()
+}
+
 function stopMic(reason = 'mic-stop') {
+  voiceTest.stop()
   testingMic = false
   stopSpeaking(reason)
   audio.releaseInput('local-mic')
+  ptt.cancel(reason)
   targets.clear()
   stream.stop()
   if (session.task?.flow && session.controller) session.stop()
@@ -1215,22 +1526,27 @@ function stopMic(reason = 'mic-stop') {
   ++voiceRun
   speech.stop()
   send('endMic')
+  trayController?.refreshMenu()
 }
 
 // A local decoder can still have queued PCM before the first partial.
 function supersedeSpeech() {
   stopSpeaking('superseded')
-  if (mic) return stopMic('superseded')
+  if (mic || ptt.isActive()) return stopMic('superseded')
   targets.clear()
   stream.stop()
   turns.reset()
 }
 
 function dispose({ keepSpeech = false } = {}) {
+  pendingPortal?.abort()
+  pendingPortal = null
+  stopLive('dispose')
   audio.stopAll('dispose')
   stopMic('dispose')
   if (!keepSpeech) speech.close()
   session.forget()
+  closeCodexRuntime()
   if (axCollector) {
     void axCollector.close()
     axCollector = null
@@ -1242,26 +1558,58 @@ function dispose({ keepSpeech = false } = {}) {
   overlayCaptureGuard.reset()
 }
 
+// Reopening the window must never restore desktop sharing or an unfinished task.
+function suspendCaptureAndBridge(reason = 'tray-hide') {
+  const wasDesktop = !!control
+  if (selecting && !selecting.isDestroyed?.()) selecting.destroy()
+  if (trayController?.isHidden() || reason === 'quit') {
+    bridge?.suspendDesktop?.('应用已隐藏到托盘，桌面访问已暂停，请重新唤出并授权桌面共享')
+  } else {
+    bridge?.abortDesktop?.('系统休眠或锁屏，桌面访问已暂停，请重新授权桌面共享')
+  }
+  dispose()
+  if (wasDesktop && reason !== 'quit' && win && !win.isDestroyed()) makeStudio()
+  session.config = { ...defaults }
+  send('configured', session.config)
+  if (reason === 'power-suspend') send('powerSuspend')
+}
+
+function exitDesktopForDisplay(message) {
+  if (!control && !pendingPortal) return
+  geminiLive?.notifyDisplayChanged()
+  closeSession()
+  send('error', message)
+}
+
 function closeSession() {
+  stopLive('exit')
   if (control) {
     configure({ ...defaults }).catch((e) => send('error', e.message))
+  } else if (trayController?.status().trayEnabled) {
+    trayController.hideToTray('close-session')
   } else {
     dispose()
     session.config = { ...defaults }
     send('configured', session.config)
-    if (shouldMinimizeOnClose(process.platform, shortcut, voiceShortcut)) win.minimize()
+    if (shouldMinimizeOnClose(process.platform, shortcut, voiceShortcut, false)) win.minimize()
     else win.hide()
   }
 }
 
 function fault(reason) {
+  stopLive('fault')
   stopMic()
   session.stop(reason)
   send('error', reason)
 }
 
+function checkDesktopStart() {
+  assertScreenUnlocked(electron.powerMonitor, process.platform === 'darwin' ? macScreenLocked : undefined)
+}
+
 async function chooseRegion(options) {
   if (selecting) return
+  checkDesktopStart()
   stopMic()
   session.takeOver()
   const request = typeof options === 'string' ? { language: options } : (options ?? {})
@@ -1315,6 +1663,7 @@ async function chooseRegion(options) {
     const query = { lang, ...(request.label ? { display: String(request.label).slice(0, 80) } : {}) }
     await picker.loadFile(join(root, 'ui/select.html'), { query })
     if (!picker.isDestroyed()) {
+      checkDesktopStart()
       win.hide()
       picker.setBounds(display.bounds)
       picker.show()
@@ -1324,16 +1673,6 @@ async function chooseRegion(options) {
   } finally {
     if (!picker.isDestroyed()) picker.destroy()
   }
-}
-
-async function dodgePanelFor(a, signal) {
-  if (!control || !win || win.isDestroyed() || a.x == null || isAxClick(a)) return
-  const points = [toPoint(a, control.area)]
-  if (a.x2 != null) points.push(toPoint({ x: a.x2, y: a.y2 }, control.area))
-  const next = clearPanelPosition(win.getBounds(), points, control.display.workArea)
-  if (!next) return
-  win.setPosition(next.x, next.y)
-  await delay(70, signal)
 }
 
 function positionPanel(height, display = control?.display ?? screen.getPrimaryDisplay()) {
@@ -1419,8 +1758,24 @@ async function configure(options, notify = true) {
   }
   const wasDesktop = !!control
   dispose({ keepSpeech: true })
+  let effectiveSettings = settings
+  let portal
+  let pending
   try {
     if (settings.desktop) {
+      checkDesktopStart()
+      if (process.platform === 'linux' && isWaylandSession()) {
+        pendingPortal = pending = new AbortController()
+        portal = await openWaylandPortal(electron, targetDisplay, {
+          signal: pending.signal,
+          expectedDisplayId: targetDisplay.id,
+          guide: settings.guide,
+          emergencyStopAvailable: hasVerifiedWaylandEmergencyStop(process.env, Boolean(shortcut)),
+        })
+        pending.signal.throwIfAborted()
+        pendingPortal = null
+        if (!sameDisplayMetrics(targetDisplay, portal.display)) throw Error('显示器已变化，请重新选择屏幕')
+      }
       control = new Control(electron, win, {
         displayId: targetDisplay.id,
         region,
@@ -1430,6 +1785,7 @@ async function configure(options, notify = true) {
         focus: (id) => session.observeFocus(id),
         escape: () => {
           if (!selecting) {
+            stopLive('escape')
             stopSpeaking('escape')
             stopMic('escape')
             session.escape()
@@ -1451,50 +1807,70 @@ async function configure(options, notify = true) {
             return
           if (!onPanel && (changedFocus || turns.acoustic || (turns.current && !turns.current.committed)))
             supersedeSpeech()
+          const liveActiveAction = Boolean((session.controller && session.task?.live) || geminiLive?.pendingCalls.size > 0)
+          if (!onPanel && liveActiveAction) geminiLive?.interrupt('takeover')
           session.takeOver()
         },
         fault: (reason) => {
           closeSession()
           send('error', reason)
         },
-      })
+        displayLost: (message) => exitDesktopForDisplay(message),
+      }, portal ? () => portal : undefined)
+      effectiveSettings = applyControlCapabilitiesToSettings(settings, control.capabilities)
       makePanel()
+      if (!trayController?.isHidden()) bridge?.resumeDesktop?.()
     } else if (wasDesktop) makeStudio()
-    session.config = settings
-    if (settings.axTree) getAxCollector()?.warmup()
+    session.config = effectiveSettings
+    if (effectiveSettings.axTree) getAxCollector()?.warmup()
   } catch (e) {
+    portal?.close()
+    if (pending?.signal.aborted && pendingPortal !== pending) throw Error('已取消 Wayland Portal 授权')
     dispose()
     makeStudio()
     session.config = { ...defaults }
     send('configured', session.config)
     throw e
   }
-  if (notify) send('configured', settings)
-  session.update('idle', '')
-  warmSpeech(settings.speed)
+  if (notify) send('configured', effectiveSettings)
+  const capabilityNotice = control?.capabilities?.warnings?.length ? control.capabilities.warnings.join('；') : ''
+  session.update('idle', capabilityNotice)
+  warmSpeech(effectiveSettings.speed)
 }
 
-async function startMic(inStudio = false) {
+async function startMic(options = false) {
+  const inStudio = typeof options === 'object' && options !== null ? options.inStudio === true : options === true
+  const isPtt = typeof options === 'object' && options !== null && options.ptt === true
+  const pttId = isPtt ? options.pttId : null
   if (inStudio && (session.config.mode !== 'local' || control || session.config.guide || session.controller))
     throw Error('请先回到本地练习画布')
   stopSpeaking('mic-start')
-  if (mic) stopMic('mic-restart')
+  liveRun++
+  if (mic || ptt.isActive()) stopMic('mic-restart')
   const run = ++voiceRun
+  if (isPtt) ptt.begin(pttId)
   if (process.platform === 'darwin' && !(await systemPreferences.askForMediaAccess('microphone'))) {
     throw Error('麦克风权限未开启')
   }
   if (run !== voiceRun) return
   if (!modelFiles(config.voicePath)) throw Error('运行 npm run voice:install 安装中英语音包')
+  audio.claimInput({
+    id: 'local-mic',
+    stop: (reason) => stopMic(reason),
+  })
   const started = performance.now()
   bargeInOnset = new VoiceOnset()
-  if (!inStudio && (session.config.incremental || session.config.fastDecision)) onset = new VoiceOnset(timing)
-  audio.claimInput({ id: 'local-mic', stop: (reason) => stopMic(reason) })
+  if (!isPtt && !inStudio && (session.config.incremental || session.config.fastDecision)) {
+    onset = new VoiceOnset(timing)
+  }
   speech.start({
     path: config.voicePath,
     speed: session.config.speed,
-    lookahead: session.config.continuous
-      ? 'continuous'
-      : session.config.incremental && !session.config.localOcr,
+    lookahead: isPtt
+      ? false
+      : session.config.continuous
+        ? 'continuous'
+        : session.config.incremental && !session.config.localOcr,
     onError() {
       if (run === voiceRun) fault('语音模型启动失败，请检查模型文件')
     },
@@ -1504,7 +1880,11 @@ async function startMic(inStudio = false) {
       send('voiceReady')
     },
     onText(text, final) {
-      if (run !== voiceRun || !mic) return
+      if (run !== voiceRun || (!mic && !ptt.isActive())) return
+      if (isPtt) {
+        if (!tts.isEcho(text)) ptt.onTranscript(text, final)
+        return
+      }
       if (inStudio) {
         if (tts.isEcho(text)) return
         stopSpeaking('voice-speech')
@@ -1519,14 +1899,38 @@ async function startMic(inStudio = false) {
   if (run !== voiceRun) return
   mic = true
   openedMicAt = performance.now()
-  if (session.config.prelocate && !inStudio && !session.controller) void targets.warm()
+  if (!isPtt && session.config.prelocate && !inStudio && !session.controller) void targets.warm()
+  trayController?.refreshMenu()
   return 16000
+}
+
+async function commitPttMic(pttId) {
+  if (ptt.currentId() !== pttId || ptt.state() !== 'holding') return { committed: false }
+  const run = voiceRun
+  testingMic = false
+  targets.clear()
+  stream.stop()
+  mic = false
+  openedMicAt = -Infinity
+  onset = null
+  bargeInOnset = null
+  send('endMic')
+  trayController?.refreshMenu()
+  try {
+    return await ptt.commit(pttId, { drain: () => speech.drain() })
+  } finally {
+    if (run === voiceRun) {
+      audio.releaseInput('local-mic')
+      ++voiceRun
+      speech.stop()
+    }
+  }
 }
 
 function permissionHandlers() {
   const profile = win.webContents.session
   const audioOnly = (wc, permission, _origin, details) =>
-    wc === win.webContents && permission === 'media' && (mic || testingMic) && details?.mediaType !== 'video'
+    wc === win.webContents && permission === 'media' && (mic || liveMic || testingMic || voiceTest.active) && details?.mediaType !== 'video'
   profile.setPermissionCheckHandler(audioOnly)
   profile.setPermissionRequestHandler((wc, permission, callback, details) => {
     callback(!!(audioOnly(wc, permission) && details.mediaTypes?.every((t) => t === 'audio')))
@@ -1553,7 +1957,19 @@ function capabilities() {
     tts: tts.status(),
     hotkey: shortcut,
     voiceHotkey: voiceShortcut,
+    shortcutConflicts,
+    tray: trayController ? trayController.status() : null,
+    globalPtt: { supported: false, reason: 'in-panel-only' },
     platform: process.platform,
+    linuxSession:
+      process.platform === 'linux'
+        ? {
+            wayland: isWaylandSession(process.env),
+            emergencyStop: hasVerifiedWaylandEmergencyStop(process.env, Boolean(shortcut)),
+            portalDisabled: isWaylandPortalDisabled(process.env),
+          }
+        : null,
+    controlCapabilities: control?.capabilities ?? null,
     displays: listDisplays(screen),
     axTree: {
       supported: axSupported,
@@ -1578,11 +1994,16 @@ function register() {
   ipcMain.on('reply', (e, id, value) => {
     if (valid(e)) requests.get(id)?.(value)
   })
-  ipcMain.on('pcm', (e, chunk) => {
-    if (!valid(e) || !mic || !(chunk instanceof Float32Array) || chunk.length > 2400) return
-    // In speaker mode, gate microphone PCM while local TTS is speaking (+ acoustic tail)
-    // so OS speech output can neither cut itself off nor trigger desktop commands.
+  ipcMain.on('pcm', (e, chunk, testId) => {
+    if (!valid(e) || !(chunk instanceof Float32Array) || chunk.length > 2400) return
+    // A late test packet must never reach Live or the command recognizer.
+    if (testId !== undefined) return voiceTest.push(testId, chunk)
     if (tts.isGatingMic()) return
+    if (liveMic && geminiLive?.ready && audio.inputOwner?.id === 'gemini-live') {
+      geminiLive.pushAudio(chunk)
+      return
+    }
+    if (!mic || audio.inputOwner?.id !== 'local-mic') return
     const bargeOnset = bargeInOnset?.push(chunk)
     if (tts.speaking && bargeOnset) {
       stopSpeaking('voice-onset')
@@ -1601,8 +2022,14 @@ function register() {
   ipcMain.handle('control', async (e, op, data) => {
     if (!valid(e)) return
     try {
+      if (trayController?.captureBlocked() && (
+        ['configure', 'submit', 'selectRegion', 'liveStart', 'liveScreenShare', 'resume'].includes(op) ||
+        (op === 'voiceTest' && !data?.stop) ||
+        (op === 'testMic' && data) || (op === 'mic' && data && data.action !== 'cancel')
+      )) throw Error('应用已暂停，请先唤出窗口')
       switch (op) {
         case 'boot':
+          trayController?.setLanguage(data === 'en')
           return capabilities()
         case 'expand':
           if (standby) makeStudio()
@@ -1610,8 +2037,13 @@ function register() {
         case 'testMic':
           // The volume meter runs locally. Keep the PCM / speech planner gate closed.
           if (data === true) stopSpeaking('test-mic')
-          testingMic = data === true && !mic && !control
+          testingMic = data === true && !mic && !audio.inputOwner && !control
           return testingMic
+        case 'voiceTest':
+          if (!Number.isSafeInteger(data?.id)) return false
+          if (data.stop) return voiceTest.stop(data.id)
+          if (!modelFiles(config.voicePath)) return 'missing'
+          return await voiceTest.start(data.id)
         case 'stopTts':
           return stopSpeaking('ui-stop')
         case 'setSpeechPrefs': {
@@ -1620,7 +2052,7 @@ function register() {
             if (typeof data.ttsHeadphones === 'boolean') tts.setHeadphones(data.ttsHeadphones)
             if (typeof data.speechWarmup === 'boolean' && process.env.SKYDIVE_SPEECH_WARMUP !== '0') {
               speechWarmupEnabled = data.speechWarmup
-              if (!speechWarmupEnabled && !mic) speech.close()
+              if (!speechWarmupEnabled && !mic && !voiceTest.active) speech.close()
               else if (speechWarmupEnabled && (standby || control || practiceReady)) warmSpeech()
             }
             if (typeof data.ttsEnabled === 'boolean') tts.setEnabled(data.ttsEnabled)
@@ -1687,6 +2119,15 @@ function register() {
           // The renderer cannot navigate. Reload only the existing packaged window.
           win.webContents.reload()
           break
+        case 'codexStatus':
+          return await readCodexStatus()
+        case 'codexLogin':
+          if (control || selecting) throw Error('请先退出桌面控制')
+          return await startCodexLogin({
+            onAuthUrl: (url) => shell.openExternal(url),
+          })
+        case 'codexCancelLogin':
+          return cancelCodexLogin()
         case 'testConnection':
           if (control || selecting) throw Error('请先退出桌面控制')
           if (probing) return 'busy'
@@ -1708,6 +2149,7 @@ function register() {
           if (op === 'saveConnection' && (data.provider === 'ollama' || data.provider === 'lmstudio') &&
               verifiedLocal !== localProbeId(data)) throw Error('Test this local model with an image before saving.')
           verifiedLocal = null
+          closeCodexRuntime()
           if (op === 'saveConnection') setup.save(data)
           else if (op === 'unlockConnection') setup.unlock()
           else setup.clear()
@@ -1767,6 +2209,7 @@ function register() {
         case 'submit':
           if (typeof data === 'string') {
             supersedeSpeech()
+            geminiLive?.interrupt('superseded')
             session.submit(data)
           }
           break
@@ -1774,14 +2217,18 @@ function register() {
           mark({ name: 'clear' })
           break
         case 'stop':
-          stopMic()
+          pendingPortal?.abort()
+          stopLive('stop')
+          stopMic('stop')
           session.stop()
           mark({ name: 'clear' })
           break
         case 'escape':
-          // Desktop Escape is handled independently by the hardware poll.
-          if (!control) {
-            stopMic()
+          pendingPortal?.abort()
+          // Desktop Escape is handled independently by the hardware poll when available.
+          if (!control || !control.capabilities?.keyState) {
+            stopLive('escape')
+            stopMic('escape')
             session.escape()
           }
           break
@@ -1789,8 +2236,38 @@ function register() {
           closeSession()
           break
         case 'mic':
+          if (data && typeof data === 'object') {
+            if (data.action === 'commit') return await commitPttMic(data.pttId)
+            if (data.action === 'cancel') {
+              if (!ptt.isActive() || ptt.currentId() !== data.pttId) return { cancelled: false }
+              stopMic(data.reason || 'ptt-cancel')
+              return { cancelled: true }
+            }
+            if (data.ptt === true) {
+              return await startMic({ ptt: true, pttId: data.pttId })
+            }
+          }
           if (data === true || data === 'studio') return await startMic(data === 'studio')
-          stopMic()
+          stopMic('ipc-stop')
+          break
+        case 'setTrayPreferences':
+          return trayController ? trayController.setPreferences(data) : null
+        case 'hideToTray':
+          return trayController ? trayController.hideToTray('renderer-hide') : false
+        case 'trayStatus':
+          return trayController ? trayController.status() : null
+        case 'liveStart':
+          return await startLive(data)
+        case 'liveStop':
+          stopLive('user_stopped')
+          return { state: 'disconnected', ready: false, screenSharing: false }
+        case 'liveScreenShare':
+          return setLiveScreenShare(data)
+        case 'liveInterrupt':
+          geminiLive?.interrupt('user_interrupt')
+          return geminiLive?.status() ?? { state: 'disconnected', ready: false, screenSharing: false }
+        case 'livePlaybackEnded':
+          geminiLive?.notifyPlaybackEnded(data)
           break
         case 'review':
           stopSpeaking('review')
@@ -1798,6 +2275,7 @@ function register() {
           break
         case 'pause':
           supersedeSpeech()
+          geminiLive?.interrupt('paused')
           session.takeOver()
           break
         case 'resume':
@@ -1808,11 +2286,18 @@ function register() {
           fault(String(data).slice(0, 180))
           break
         case 'reset':
-          stopMic()
+          stopLive('reset')
+          stopMic('reset')
           session.forget()
           break
         case 'quit':
-          app.quit()
+          if (trayController?.status().trayEnabled) win.close()
+          else if (trayController) trayController.quit()
+          else app.quit()
+          break
+        case 'quitApp':
+          if (trayController) trayController.quit()
+          else app.quit()
           break
         case 'minimize':
           if (!control) win.minimize()
@@ -1873,50 +2358,84 @@ else app.whenReady().then(async () => {
   else makeStudio()
   permissionHandlers()
   register()
-  const shortcuts = shortcutCandidates(process.platform)
-  for (const key of shortcuts.toggle) {
-    if (
-      globalShortcut.register(key, () => {
-        if (!win || win.isDestroyed() || selecting) return
-        if (win.isVisible()) {
+  trayController = createTrayController({
+    electron,
+    app,
+    directory: app.getPath('userData'),
+    iconPath: join(root, 'assets/icon.png'),
+    platform: process.platform,
+    argv: process.argv,
+    en: !String(app.getLocale?.() || '').toLowerCase().startsWith('zh'),
+    hooks: {
+      getWindow: () => win,
+      isMicOn: () => mic,
+      isDesktopActive: () => !!control,
+      isSelecting: () => !!selecting,
+      hasGlobalShortcut: () => Boolean(shortcut || voiceShortcut),
+      canRevealListen: () => Boolean(modelFiles(config.voicePath) && !selecting),
+      onStopAll: (reason) => suspendCaptureAndBridge(reason),
+      onResumeDesktopGate: () => bridge?.resumeDesktop?.(),
+      onRevealWindow: () => revealWindow(win),
+      onToggleVoice: (wantOn) => {
+        if (wantOn === false) stopMic('tray-stop-voice')
+        else send('voiceToggle', { fromTray: true })
+      },
+      onEmergencyStop: () => {
+        pendingPortal?.abort()
+        stopLive('tray-emergency-stop')
+        stopMic('tray-emergency-stop')
+        session.stop()
+        mark({ name: 'clear' })
+      },
+      onStatusChange: (status) => send('trayStatus', status),
+      onQuit: () => app.quit(),
+    },
+  })
+  const registered = registerShortcuts(globalShortcut, process.platform, {
+    toggle: () => {
+      if (!win || win.isDestroyed() || selecting) return
+      if (win.isVisible() && !trayController.isHidden()) {
+        if (trayController.status().trayEnabled) {
+          trayController.hideToTray('shortcut-toggle')
+        } else {
           closeSession()
           if (win.isVisible()) win.hide()
-        } else {
-          revealWindow(win)
         }
-      })
-    ) {
-      shortcut = key
-      break
-    }
-  }
-  for (const key of shortcuts.voice) {
-    if (
-      globalShortcut.register(key, () => {
-        if (!win || win.isDestroyed() || selecting) return
-        stopSpeaking('voice-hotkey')
-        revealWindow(win)
-        send('voiceToggle')
-      })
-    ) {
-      voiceShortcut = key
-      break
-    }
-  }
-  win.webContents.on('before-input-event', (_event, input) => {
-    if (input.type === 'keyDown' && (input.meta || input.control) && input.key.toLowerCase() === 'q')
-      app.quit()
+      } else {
+        trayController.reveal()
+      }
+    },
+    voice: () => {
+      if (!win || win.isDestroyed() || selecting) return
+      stopSpeaking('voice-hotkey')
+      trayController.reveal({ allowListen: false })
+      if (!trayController.captureBlocked()) send('voiceToggle')
+    },
   })
-  win.webContents.on('render-process-gone', () => app.quit())
-  win.on('close', () => {
+  shortcut = registered.toggle
+  voiceShortcut = registered.voice
+  shortcutConflicts = registered.conflicts
+  win.webContents.on('before-input-event', (_event, input) => {
+    if (input.type === 'keyDown' && (input.meta || input.control) && input.key.toLowerCase() === 'q') {
+      trayController.quit()
+    }
+  })
+  win.webContents.on('render-process-gone', () => {
+    trayController.markQuitting()
+    app.quit()
+  })
+  win.on('close', (event) => {
+    if (trayController.handleWindowClose(event)) return
     selecting?.destroy()
     dispose()
   })
   win.on('hide', () => {
+    voiceTest.stop(undefined, { cancelled: true })
     stopSpeaking('window-hide')
     if (!mic) speech.close()
   })
   win.on('minimize', () => {
+    voiceTest.stop(undefined, { cancelled: true })
     stopSpeaking('window-minimize')
     if (!mic) speech.close()
   })
@@ -1926,27 +2445,27 @@ else app.whenReady().then(async () => {
   win.on('restore', () => {
     if (standby || control || practiceReady) warmSpeech()
   })
-  app.on('activate', () => revealWindow(win))
+  app.on('activate', () => trayController.reveal())
   for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
     screen.on(event, (_event, _display, metrics) => {
       send('displays', listDisplays(screen))
       // The menu bar and Dock can change the work area without changing capture coordinates.
       if (metrics?.length === 1 && metrics[0] === 'workArea') return
       selecting?.destroy()
-      if (control) {
-        closeSession()
-        send('error', '显示器已变化，已退出桌面控制，请重新选择屏幕')
-      }
+      exitDesktopForDisplay('显示器已变化，已退出桌面控制，请重新选择屏幕')
     })
   }
   electron.powerMonitor.on('suspend', () => {
-    stopSpeaking('suspend')
-    if (control) closeSession()
-    else {
-      session.stop()
-      stopMic('suspend')
-      speech.close()
-    }
+    trayController.handlePowerSuspend()
+  })
+  electron.powerMonitor.on('lock-screen', () => {
+    trayController.handlePowerSuspend('lock')
+  })
+  electron.powerMonitor.on('resume', () => {
+    trayController.handlePowerResume()
+  })
+  electron.powerMonitor.on('unlock-screen', () => {
+    trayController.handlePowerResume('lock')
   })
   electron.powerMonitor.on('resume', () => {
     if (standby || control || practiceReady) warmSpeech()
@@ -1968,21 +2487,25 @@ else app.whenReady().then(async () => {
       }),
       observe: (signal) => {
         if (!control) throw Error('请先开启桌面控制或桌面标注')
+        control.assertDisplay()
         return snapshot(electron, control, win, session.config.region, signal, false, {
           overlay: overlayCaptureGuard,
         })
       },
       annotate: (a) => {
         if (!control || !overlay || overlay.isDestroyed()) throw Error('请先开启桌面控制或桌面标注')
+        control.assertUnlocked()
         mark(a)
       },
       act: (actions, goal) => {
         if (!control) throw Error('请先开启桌面控制或桌面标注')
+        control.assertUnlocked()
         session.submitActions(actions, goal, { onAccepted: supersedeSpeech })
         return session.state
       },
       submit: (command) => {
         if (!control) throw Error('请先开启桌面控制或桌面标注')
+        control.assertUnlocked()
         session.submitLocalCommand(command, { onAccepted: supersedeSpeech })
         return session.state
       },
@@ -1999,14 +2522,17 @@ else app.whenReady().then(async () => {
     console.error('[open-skydive] MCP bridge failed to start:', e?.message || e)
   }
   await win.loadFile(index)
-  win.show()
-  if (standby || control) warmSpeech()
+  trayController.handleStartupShow()
   updater.startSchedule()
+})
+app.on('before-quit', () => {
+  trayController?.markQuitting()
 })
 app.on('window-all-closed', () => app.quit())
 app.on('will-quit', () => {
+  trayController?.destroy()
+  dispose()
   tts.dispose()
-  speech.close()
   updater?.dispose()
   bridge?.disposeSync()
   globalShortcut.unregisterAll()

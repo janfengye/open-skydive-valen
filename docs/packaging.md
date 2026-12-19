@@ -1,21 +1,21 @@
 # Desktop packages
 
-## Install Open Skydive 0.6.1
+## Install Open Skydive 0.6.2
 
-Download the installer and its matching checksum from [the 0.6.1 release](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.1). The desktop packages bundle Electron, the native input driver and the speech recognition runtime. Launch the app and choose **Open practice canvas** for typed offline exercises. You can start without an API key, microphone, speech model or separate Node.js installation.
+Download the installer and its matching checksum from [the 0.6.2 release](https://github.com/Valen-Team/open-skydive/releases/tag/v0.6.2). The desktop packages bundle Electron, the native input driver and the speech recognition runtime. Launch the app and choose **Open practice canvas** for typed offline exercises. You can start without an API key, microphone, speech model or separate Node.js installation.
 
 | System | Download | Install and launch |
 | --- | --- | --- |
-| Apple silicon Mac | `Open-Skydive-0.6.1-mac-arm64.dmg` or `Open-Skydive-0.6.1-mac-arm64.pkg` | Use the DMG for the [first launch steps](#macos-first-launch). The unsigned PKG is an alternative for managed or test installations. |
-| Windows x64 | `Open-Skydive-0.6.1-windows-x64.exe` | Run under your own account. Launch from **Start → Open Skydive**. The installer writes to `%LOCALAPPDATA%\Programs\Open Skydive`. Uninstall through **Installed apps** or the Start menu shortcut. Windows SmartScreen may flag the unsigned installer. |
-| Debian or Ubuntu x64 | `open-skydive_0.6.1_amd64.deb` | Open with your package manager, or run `sudo apt install ./open-skydive_0.6.1_amd64.deb` from the download directory. Launch from the applications menu or run `open-skydive`. |
+| Apple silicon Mac | `Open-Skydive-0.6.2-mac-arm64.dmg` or `Open-Skydive-0.6.2-mac-arm64.pkg` | Use the DMG for the [first launch steps](#macos-first-launch). The unsigned PKG is an alternative for managed or test installations. |
+| Windows x64 | `Open-Skydive-0.6.2-windows-x64.exe` | Run under your own account. Launch from **Start → Open Skydive**. The installer writes to `%LOCALAPPDATA%\Programs\Open Skydive`. Uninstall through **Installed apps** or the Start menu shortcut. Windows SmartScreen may flag the unsigned installer. |
+| Debian or Ubuntu x64 | `open-skydive_0.6.2_amd64.deb` | Open with your package manager, or run `sudo apt install ./open-skydive_0.6.2_amd64.deb` from the download directory. Launch from the applications menu or run `open-skydive`. |
 | Linux x64, portable | `open-skydive-linux-x64.tar.gz` | [Extract and launch](#portable-linux) as your regular desktop user. Use the archive and checksum from the same release. |
 
 **Verify the download** in the download directory. Stop if the digest differs. A checksum detects a corrupted or mismatched file.
 
-- On macOS, run `shasum -a 256 -c Open-Skydive-0.6.1-mac-arm64.dmg.sha256`. For the package installer, use its `.pkg.sha256` file.
-- In Windows PowerShell, compare the hash from `Get-FileHash .\Open-Skydive-0.6.1-windows-x64.exe -Algorithm SHA256` with the first field from `Get-Content .\Open-Skydive-0.6.1-windows-x64.exe.sha256`.
-- On Linux, run `sha256sum -c open-skydive_0.6.1_amd64.deb.sha256` or use the portable command below.
+- On macOS, run `shasum -a 256 -c Open-Skydive-0.6.2-mac-arm64.dmg.sha256`. For the package installer, use its `.pkg.sha256` file.
+- In Windows PowerShell, compare the hash from `Get-FileHash .\Open-Skydive-0.6.2-windows-x64.exe -Algorithm SHA256` with the first field from `Get-Content .\Open-Skydive-0.6.2-windows-x64.exe.sha256`.
+- On Linux, run `sha256sum -c open-skydive_0.6.2_amd64.deb.sha256` or use the portable command below.
 
 ### One-line install, Homebrew and updates
 
@@ -65,7 +65,7 @@ Keep the extracted files together. If your distribution blocks the user-namespac
 
 ## Desktop features
 
-- **Linux input** requires X11, libX11 and libXtst. Use the canvas on Wayland. Linux input has been exercised on an isolated X11 display.
+- **Linux input** supports full control on X11 with libX11 and libXtst. [Wayland](getting-started.md#linux) uses the desktop portal for annotations. Pointer control also requires a verified global stop shortcut and portal permission.
 - **Mac input** requires Accessibility permission. Screen capture needs Screen Recording access. Only grant microphone access if using speech.
 - **Windows input** has automated tests with simulated events. Treat live desktop control on Mac and Windows as experimental. Start in **Guide only** with a test document.
 - **Optional local OCR** requires Tesseract on the application's PATH and the corresponding language data. For English and Simplified Chinese, install both language packs and set `SKYDIVE_OCR_LANG=eng+chi_sim` before launch.

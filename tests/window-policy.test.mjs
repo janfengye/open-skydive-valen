@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { sameWindowUrl, shortcutCandidates, shouldMinimizeOnClose } from '../desktop/window-policy.mjs'
+import {
+  assertScreenUnlocked,
+  sameWindowUrl,
+  shortcutCandidates,
+  shouldMinimizeOnClose,
+} from '../desktop/window-policy.mjs'
 
 test('sameWindowUrl matches Windows file URLs regardless of drive letter or path casing', () => {
   const expected = 'file:///c:/Users/dev/open-skydive/ui/index.html'
@@ -42,4 +47,24 @@ test('shouldMinimizeOnClose only minimizes on non-macOS when no global shortcut 
   assert.equal(shouldMinimizeOnClose('win32', 'Control+Shift+Space', ''), false)
   assert.equal(shouldMinimizeOnClose('win32', '', 'Alt+Shift+Space'), false)
   assert.equal(shouldMinimizeOnClose('darwin', '', ''), false)
+})
+
+test('screen lock checks honor either source and fail closed on probe errors', () => {
+  const monitor = {
+    state: 'idle',
+    getSystemIdleState(threshold) {
+      assert.equal(threshold, 1)
+      return this.state
+    },
+  }
+  const unavailable = () => { throw Error('unavailable') }
+  assert.doesNotThrow(() => assertScreenUnlocked(monitor, () => false))
+  assert.throws(() => assertScreenUnlocked(monitor, () => true), /屏幕已锁定/)
+  assert.throws(() => assertScreenUnlocked(monitor, unavailable), /无法确认屏幕状态/)
+  monitor.state = 'locked'
+  assert.throws(() => assertScreenUnlocked(monitor, unavailable), /屏幕已锁定/)
+  assert.throws(() => assertScreenUnlocked({ getSystemIdleState: unavailable }), /无法确认屏幕状态/)
+  // A platform without a lock sensor can still report an unsupported idle state.
+  monitor.state = 'unknown'
+  assert.doesNotThrow(() => assertScreenUnlocked(monitor))
 })

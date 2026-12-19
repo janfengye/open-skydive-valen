@@ -50,6 +50,11 @@ export class SpeechPool {
       }
       const run = this.run
       if (!run || data.generation !== run.generation) return
+      if (data.drained) {
+        this.pendingDrain?.(true)
+        this.stop()
+        return
+      }
       if (data.ready) {
         this.warmed = true
         this.warming = false
@@ -125,6 +130,25 @@ export class SpeechPool {
     }
   }
 
+  drain(timeoutMs = 350) {
+    if (!this.run || !this.worker) return Promise.resolve(false)
+    const { generation } = this.run
+    return new Promise((resolve) => {
+      const finish = (ok) => {
+        clearTimeout(timer)
+        this.pendingDrain = null
+        resolve(ok)
+      }
+      const timer = setTimeout(() => this.stop(), timeoutMs)
+      this.pendingDrain = finish
+      try {
+        this.worker.postMessage({ type: 'drain', generation })
+      } catch {
+        this.close()
+      }
+    })
+  }
+
   // Rotate the generation on the same worker. This revokes both queued PCM
   // and transcripts already in transit, without reopening the microphone.
   flush() {
@@ -132,6 +156,7 @@ export class SpeechPool {
   }
 
   stop() {
+    this.pendingDrain?.(false)
     if (!this.run) return
     const { generation } = this.run
     this.run = null
@@ -156,6 +181,7 @@ export class SpeechPool {
   }
 
   close() {
+    this.pendingDrain?.(false)
     clearTimeout(this.timer)
     this.run = null
     this.warmed = false

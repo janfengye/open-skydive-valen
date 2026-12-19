@@ -27,6 +27,19 @@ export function isEligibleAxPlan(task, provider) {
   )
 }
 
+// Speech previews use AX without a screenshot. Keep the original control
+// instance so a lock or a new desktop session invalidates a pending read.
+export async function captureAxPreview(control, collector, pid, signal) {
+  control.assertDisplay()
+  const result = await collector.snapshot(
+    { pid, area: control.area, panels: [control.panel.getBounds()], display: control.display, budgetMs: 65 },
+    signal,
+  )
+  signal.throwIfAborted()
+  control.assertDisplay()
+  return result?.observation
+}
+
 // Acquire a fresh screenshot and matching AX snapshot in the same observation.
 // Any change to focus, display, viewport or panel bounds drops the AX tree.
 export async function captureDesktopSample({

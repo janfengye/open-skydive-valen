@@ -77,12 +77,24 @@ function distance(a, b) {
   )
 }
 
+const targetRadius = (width, height) => Math.max(4, Math.round(Math.min(width, height) * 0.04))
+
+// Convert the verification patch, rounding allowance and the four-pixel
+// capture mask border back to the display's coordinate system.
+export function targetPadding(area, evidence) {
+  const { width, height, sourceWidth, sourceHeight } = evidence
+  const radius = targetRadius(width, height) + 1
+  const patch = radius * Math.max(area.width / width, area.height / height)
+  const border = 4 * Math.max(area.width / sourceWidth, area.height / sourceHeight)
+  return Math.max(10, Math.ceil(patch + border))
+}
+
 function targetArea({ width, height }, action) {
   const { x, y } = action ?? {}
   if (![x, y].every((v) => Number.isFinite(v) && v >= 0 && v <= 1000)) return null
   const cx = Math.round((x * (width - 1)) / 1000)
   const cy = Math.round((y * (height - 1)) / 1000)
-  const radius = Math.max(4, Math.round(Math.min(width, height) * 0.04))
+  const radius = targetRadius(width, height)
   return {
     left: Math.max(0, cx - radius),
     right: Math.min(width - 1, cx + radius),
@@ -93,22 +105,55 @@ function targetArea({ width, height }, action) {
 
 // Reject blank or obscured targets even when both frames are identical.
 // This is a local stability check, not a replacement for OCR or approval.
-export function inspectTarget(before, after, click) {
+// Only the planning watcher can opt into ignoring a blinking caret.
+export function inspectTarget(before, after, click, { tolerateCaret = false } = {}) {
   if (!comparable(before, after)) return false
   const area = targetArea(before, click)
   if (!area) return false
   const a = features.get(before),
     b = features.get(after)
+  const localSize = (area.right - area.left + 1) * (area.bottom - area.top + 1)
+  const maxInk = tolerateCaret && localSize >= 400 ? Math.min(20, Math.floor(localSize * 0.015)) : 0
   let horizontal = 0,
-    vertical = 0
+    vertical = 0,
+    ink = 0,
+    rows = 0,
+    lastRow = -1,
+    first = -1,
+    minX = Infinity,
+    maxX = -1,
+    minY = Infinity,
+    maxY = -1
   for (let y = area.top; y <= area.bottom; y++) {
     for (let x = area.left; x <= area.right; x++) {
       const i = y * before.width + x
-      if (a[i] === masked || b[i] === masked || distance(a[i], b[i]) >= 24) return false
+      if (a[i] === masked || b[i] === masked) return false
+      const delta = distance(a[i], b[i])
+      if (delta >= 24) {
+        if (!maxInk) return false
+        // A shifted stroke removes ink on one side and adds it on the other.
+        if (first < 0) first = i
+        else if ((a[i] < b[i]) !== (a[first] < b[first])) return false
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+        if (maxX - minX > 1 || maxY - minY > 18) return false
+        // JPEG resizing can leave a faint fringe around a continuous stroke.
+        if (delta >= 48) {
+          if (++ink > maxInk) return false
+          if (lastRow !== y) {
+            if (rows && y !== lastRow + 1) return false
+            rows++
+            lastRow = y
+          }
+        }
+      }
       if (x > area.left && distance(a[i], a[i - 1]) >= 48) horizontal++
       if (y > area.top && distance(a[i], a[i - before.width]) >= 48) vertical++
     }
   }
+  if (first >= 0 && (rows < 5 || maxY - minY + 1 > rows + 2)) return false
   return horizontal >= 4 && vertical >= 4
 }
 
@@ -306,26 +351,41 @@ export async function snapshotWithMeta(platform, control, panel, region, signal,
   const { desktopCapturer, nativeImage, screen } = platform
   const display = control.display
   const startBounds = { ...panel.getBounds() }
-  const sources = await withOverlayHidden(
+  if (control.capabilities?.captureSource === 'none') {
+    throw Error('无法从 Wayland Portal 授权流获取一致画面，已停止控制')
+  }
+  const portal = control.driver?.captureFrame
+  const captured = await withOverlayHidden(
     options?.overlay,
-    () =>
-      desktopCapturer.getSources({
+    () => {
+      // Hiding the overlay can yield to a screen lock. Check on both sides
+      // of the native request and discard the result if the session changed.
+      control.assertDisplay()
+      if (portal) return control.driver.captureFrame(signal)
+      return desktopCapturer.getSources({
         types: ['screen'],
         thumbnailSize: captureThumbnailSize(display),
         fetchWindowIcons: false,
-      }),
+      })
+    },
     signal,
   )
   signal.throwIfAborted()
   control.assertDisplay()
-  const source = selectDisplaySource(sources, display, () => screen.getAllDisplays())
-  if (!source) {
-    throw Error('无法唯一确定所选显示器画面，请重新选择屏幕（不会回退到主屏）')
+  let frame
+  if (portal) {
+    const { bitmap, width, height } = captured
+    frame = nativeImage.createFromBitmap(bitmap, { width, height })
+    if (frame.isEmpty()) throw Error('无法从 Wayland Portal 授权流获取画面')
+  } else {
+    const source = selectDisplaySource(captured, display, () => screen.getAllDisplays())
+    if (!source) throw Error('无法唯一确定所选显示器画面，请重新选择屏幕（不会回退到主屏）')
+    if (control.driver?.verifyCaptureSource && !control.driver.verifyCaptureSource(source, display, screen.getAllDisplays()))
+      throw Error('无法确认捕获画面与 Wayland 授权流来源一致，已停止控制')
+    if (!source.thumbnail || source.thumbnail.isEmpty())
+      throw Error('无法获取所选显示器画面，请检查录屏权限或重新选择屏幕（不会回退到主屏）')
+    frame = source.thumbnail
   }
-  if (!source.thumbnail || source.thumbnail.isEmpty()) {
-    throw Error('无法获取所选显示器画面，请检查录屏权限或重新选择屏幕（不会回退到主屏）')
-  }
-  const frame = source.thumbnail
   const size = frame.getSize()
   const layout = (bounds) =>
     frameLayout({ display: display.bounds, region, panel: bounds }, size.width, size.height)
