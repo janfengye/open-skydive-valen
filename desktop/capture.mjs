@@ -1,5 +1,6 @@
 import { isAxClick } from '../src/actions.mjs'
 import { frameLayout, maskScreenRect, viewport } from '../src/viewport.mjs'
+import { withOverlayHidden } from './virtual-pointer.mjs'
 
 // Evidence belongs to one local comparison. Keep its quantized thumbnail out
 // of enumerable task data, provider prompts, logs and saved activity reports.
@@ -268,23 +269,29 @@ function captureThumbnailSize(display) {
   }
 }
 
-function selectDisplaySource(sources, display, getDisplays) {
-  if (display.id == null) return null
+export function selectDisplaySource(sources, display, getDisplays) {
+  if (display?.id == null || !Array.isArray(sources)) return null
   const id = String(display.id)
-  const matches = sources.filter((s) => s?.display_id === id)
+  const matches = sources.filter(
+    (s) => s && s.display_id != null && String(s.display_id) !== '' && String(s.display_id) === id,
+  )
   if (matches.length) return matches.length === 1 ? matches[0] : null
 
-  // Screen and capture sources can arrive in different orders. Only infer
-  // the primary by elimination when every other display is uniquely matched.
+  // Screen and capture sources can arrive in different orders. Only infer an
+  // unidentified source by elimination when every other display is uniquely
+  // matched. Same-size or multi-unidentified displays must fail closed.
   const unidentified = sources.filter((s) => s && (s.display_id === '' || s.display_id == null))
   if (unidentified.length !== 1) return null
 
   const displays = getDisplays()
-  if (sources.length !== displays.length || displays.some((d) => d?.id == null)) return null
+  if (!Array.isArray(displays) || sources.length !== displays.length || displays.some((d) => d?.id == null))
+    return null
   const remaining = new Set(displays.map((d) => String(d.id)))
   if (remaining.size !== displays.length || !remaining.delete(id)) return null
   for (const source of sources) {
-    if (source !== unidentified[0] && !remaining.delete(source?.display_id)) return null
+    if (source === unidentified[0]) continue
+    const sid = source?.display_id != null ? String(source.display_id) : ''
+    if (!sid || !remaining.delete(sid)) return null
   }
   return remaining.size === 0 ? unidentified[0] : null
 }
@@ -293,21 +300,31 @@ function sameBounds(a, b) {
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
 }
 
-// One-shot capture keeps the pointer out of the OCR input on X11. Only the
-// primary display can be selected, even if an OS changes the source order.
-export async function snapshotWithMeta(platform, control, panel, region, signal, compact = false) {
+// One-shot capture keeps the pointer out of the OCR input on X11 and binds
+// strictly to control.display. Never silently fall back to the primary display.
+export async function snapshotWithMeta(platform, control, panel, region, signal, compact = false, options = {}) {
   const { desktopCapturer, nativeImage, screen } = platform
   const display = control.display
   const startBounds = { ...panel.getBounds() }
-  const sources = await desktopCapturer.getSources({
-    types: ['screen'],
-    thumbnailSize: captureThumbnailSize(display),
-    fetchWindowIcons: false,
-  })
+  const sources = await withOverlayHidden(
+    options?.overlay,
+    () =>
+      desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: captureThumbnailSize(display),
+        fetchWindowIcons: false,
+      }),
+    signal,
+  )
   signal.throwIfAborted()
   control.assertDisplay()
   const source = selectDisplaySource(sources, display, () => screen.getAllDisplays())
-  if (!source?.thumbnail || source.thumbnail.isEmpty()) throw Error('无法获取主屏画面，请检查录屏权限')
+  if (!source) {
+    throw Error('无法唯一确定所选显示器画面，请重新选择屏幕（不会回退到主屏）')
+  }
+  if (!source.thumbnail || source.thumbnail.isEmpty()) {
+    throw Error('无法获取所选显示器画面，请检查录屏权限或重新选择屏幕（不会回退到主屏）')
+  }
   const frame = source.thumbnail
   const size = frame.getSize()
   const layout = (bounds) =>
@@ -368,7 +385,7 @@ export async function snapshotWithMeta(platform, control, panel, region, signal,
   }
 }
 
-export async function snapshot(platform, control, panel, region, signal, compact = false) {
-  const { frame } = await snapshotWithMeta(platform, control, panel, region, signal, compact)
+export async function snapshot(platform, control, panel, region, signal, compact = false, options) {
+  const { frame } = await snapshotWithMeta(platform, control, panel, region, signal, compact, options)
   return frame
 }

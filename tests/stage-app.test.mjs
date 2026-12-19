@@ -21,6 +21,13 @@ test('the desktop package includes all local imports of the app and workers', as
   })
   for (const path of Object.keys(metafile.inputs))
     assert.ok(files.has(normalize(path)), 'Missing from desktop package: ' + path)
+  assert.ok(files.has(normalize('desktop/bridge.mjs')))
+  assert.equal(files.has(normalize('desktop/mcp.mjs')), false, 'Standalone MCP CLI must stay outside desktop bundle')
+  assert.equal(
+    files.has(normalize('skills/open-skydive/SKILL.md')),
+    false,
+    'Coding agent skill must stay outside desktop bundle',
+  )
 })
 
 test('stageApp resolves lockfile keys and ONNX runtime libraries across Windows and POSIX targets', () => {

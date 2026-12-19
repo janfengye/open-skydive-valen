@@ -19,6 +19,11 @@ export function runSpeechWorker(port, { path, speed, active }, Decoder = Speech)
       port.close()
       return
     }
+    // Capture-free model warmup: Decoder is already initialized before port messages run.
+    if (type === 'warm') {
+      port.postMessage({ warmed: true })
+      return
+    }
     // Messages from the same port are ordered. A reset must replace the stream
     // even if the next start has already updated the shared generation.
     if (type === 'reset') {

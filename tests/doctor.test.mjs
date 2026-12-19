@@ -178,6 +178,7 @@ test('doctor CLI --json prints only summary fields, hides credentials and keeps 
   const secrets = {
     ANTHROPIC_API_KEY: 'top-secret-anthropic-key',
     DEEPSEEK_API_KEY: 'top-secret-deepseek-key',
+    GEMINI_API_KEY: 'AIzaTopSecretGeminiKey999',
     OPENAI_API_KEY: 'top-secret-openai-key',
     VALEN_API_KEY: 'top-secret-valen-key',
   }
@@ -210,4 +211,57 @@ test('doctor CLI --json prints only summary fields, hides credentials and keeps 
       assert.doesNotMatch(result.stderr, new RegExp(secret))
     }
   }
+})
+
+test('runDoctor reports optional offline TTS status across platforms without failing overall ok when missing', async () => {
+  const macOk = await runDoctor({
+    platform: 'darwin',
+    nodeVersion: '22.14.0',
+    env: { PATH: '/usr/bin' },
+    config: loadConfig('/missing', {}),
+    exec: async () => ({ stdout: 'eng\n' }),
+    checkVoice: () => true,
+    checkTts: async () => ({
+      available: true,
+      engine: 'say',
+      voices: [
+        { name: 'Tingting', locale: 'zh-CN', lang: 'zh', novelty: false },
+        { name: 'Samantha', locale: 'en-US', lang: 'en', novelty: false },
+      ],
+    }),
+  })
+  const macTts = macOk.checks.find((c) => c.id === 'tts')
+  assert.equal(macTts.status, 'ok')
+  assert.match(macTts.detail, /macOS say.*Tingting.*Samantha/)
+  assert.equal(macTts.fix, '')
+
+  const linuxMissing = await runDoctor({
+    platform: 'linux',
+    nodeVersion: '22.14.0',
+    env: { DISPLAY: ':0' },
+    config: loadConfig('/missing', {}),
+    exec: async () => ({ stdout: 'eng\n' }),
+    checkVoice: () => false,
+    checkTts: async () => ({ available: false, reason: 'missing_engine', voices: [] }),
+  })
+  const linuxTts = linuxMissing.checks.find((c) => c.id === 'tts')
+  assert.equal(linuxTts.status, 'warn')
+  assert.match(linuxTts.fix, /espeak-ng/)
+  assert.doesNotMatch(linuxTts.fix, /spd-say|speech-dispatcher/)
+  assert.equal(linuxMissing.ok, true)
+
+  const winNoVoices = await runDoctor({
+    platform: 'win32',
+    arch: 'x64',
+    nodeVersion: '22.14.0',
+    env: { PATH: 'C:\\Windows\\System32' },
+    config: loadConfig('/missing', {}),
+    exec: async () => ({ stdout: 'eng\n' }),
+    checkVoice: () => true,
+    checkTts: async () => ({ available: false, reason: 'no_voices', voices: [] }),
+  })
+  const winTts = winNoVoices.checks.find((c) => c.id === 'tts')
+  assert.equal(winTts.status, 'warn')
+  assert.match(winTts.detail, /no local voices/)
+  assert.equal(winNoVoices.ok, true)
 })

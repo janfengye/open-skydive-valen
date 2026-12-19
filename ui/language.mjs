@@ -32,6 +32,48 @@ const translations = {
   继续连接真实桌面: 'Continue to desktop setup',
   '选一个服务商，填入密钥即可开始。语音包可稍后安装。': 'Choose a provider and enter your key. You can set up speech later.',
   'OpenAI API 密钥': 'OpenAI API key',
+  'Gemini API 密钥': 'Gemini API key',
+  'Anthropic API 密钥': 'Anthropic API key',
+  'OpenRouter API 密钥': 'OpenRouter API key',
+  本机模型: 'Local models',
+  '本机模型（Ollama / LM Studio）': 'Local models (Ollama / LM Studio)',
+  重新检测: 'Rescan',
+  检测本机模型: 'Scan local models',
+  已发现的本机模型: 'Discovered local models',
+  '仅探测本机 127.0.0.1:11434 与 127.0.0.1:1234，禁用代理与重定向。选用时会用内置蓝方块图片检验视觉能力。':
+    'Probes loopback 127.0.0.1:11434 and 127.0.0.1:1234 only, without proxies or redirects. Selecting a model verifies vision with a built-in blue-square image.',
+  使用系统加密存储记住本机连接: 'Remember local connection in encrypted system storage',
+  手动填写本机或内网地址: 'Enter a local or private IP address manually',
+  '正在检测本机 Ollama 与 LM Studio…': 'Scanning local Ollama and LM Studio…',
+  '未检测到运行中的本机服务，或尚未拉取模型。可手动填写地址，或先进入练习画布。':
+    'No running local service or models found. Enter an endpoint manually or open the practice canvas.',
+  '验证并选用': 'Verify & use',
+  视觉推荐: 'Vision likely',
+  '正在用内置蓝方块图片验证视觉能力…': 'Verifying vision support with built-in blue-square image…',
+  '该本机模型不支持图片输入或不是视觉模型。请改选视觉模型（如 Qwen2.5-VL、Gemma 3、LLaVA）。':
+    'This local model appears to be text-only or rejected image JSON input. Choose a vision model (e.g. Qwen2.5-VL, Gemma 3, LLaVA).',
+  '请使用本机地址或内网 IP。保存前须通过图片测试。测试会发送内置蓝方块图片、固定短文本和已填写的密钥。HTTP 为明文传输。':
+    'Use localhost or a private IP address. Pass the image test before saving. It sends a built-in blue-square image, a fixed prompt and any key you enter. HTTP is unencrypted.',
+  '同一个本机服务独立核对点击位置，不回退云端。':
+    'The same local endpoint checks clicks independently without cloud fallback.',
+  '请确认该服务在本机推理，服务本身可能转发数据。':
+    'Check that inference runs locally. The service itself may forward your data.',
+  '粘贴 Google AI Studio 创建的 Gemini API 密钥（通常以 AIza 开头）。':
+    'Paste the Gemini API key created in Google AI Studio (usually starts with AIza).',
+  '创建 Gemini API 密钥': 'Create a Gemini API key',
+  '粘贴 Anthropic Console 创建的 API 密钥（通常以 sk-ant- 开头）。':
+    'Paste the API key created in Anthropic Console (usually starts with sk-ant-).',
+  '创建 Anthropic API 密钥': 'Create an Anthropic API key',
+  '粘贴 OpenRouter 创建的 API 密钥（通常以 sk-or-v1- 开头）。':
+    'Paste the API key created on OpenRouter (usually starts with sk-or-v1-).',
+  '创建 OpenRouter API 密钥': 'Create an OpenRouter API key',
+  '未配置 Gemini API 密钥': 'Enter a Gemini API key in Controls.',
+  'Gemini 模型名称无效': 'Invalid Gemini model ID.',
+  'Gemini 截图无效': 'Invalid screenshot for Gemini.',
+  'Gemini 45 秒内没有响应': 'Gemini did not respond within 45 seconds.',
+  'Gemini 连接失败或响应无效': 'Gemini is unreachable or sent an invalid response.',
+  'Gemini 响应被安全策略拦截，已停止': 'Gemini blocked the response for safety reasons. Stopped.',
+  'Gemini 没有完成响应，已停止': 'Gemini returned an incomplete response. Stopped.',
   '桌面控制需要 X11 会话。Wayland 下仍可使用练习画布。': 'Desktop control requires X11. The practice canvas works on Wayland.',
   '请让 Open Skydive 与目标应用使用相同的权限级别。': 'Run Open Skydive and the target app at the same privilege level.',
   辅助功能: 'Accessibility',
@@ -58,6 +100,31 @@ const translations = {
   语音与操作选项: 'Speech and action options',
   语音分步执行: 'Act as you speak',
   '边说边执行，点击需确认。': 'Steps can run as you speak. Clicks need approval.',
+  '边说边执行，并按当前审批档位核验。': 'Steps can run as you speak and follow your active approval policy.',
+  审批档位: 'Approval',
+  每次询问: 'Ask every time',
+  '智能审批（推荐）': 'Smart (Recommended)',
+  'Turbo（仅本次生效）': 'Turbo (this session only)',
+  智能: 'Smart',
+  未知的审批策略: 'Unknown approval policy.',
+  '每次询问：每次真实点击、拖动、键入和按键都需明确确认，禁用自动倒计时与合并批准。':
+    'Ask every time: every real click, drag, text entry and key press requires confirmation. Countdown and grouped approvals are disabled.',
+  '智能审批（推荐）：仅自动执行控件与后果可判定的低风险操作；无标签图标、发送、删除、支付、发布、授权、终端及密码字段始终确认。':
+    'Smart (Recommended): automatically runs low-risk steps with verified control evidence. Unlabeled icons, send, delete, payment, publish, authorization, terminals and password fields always ask.',
+  '智能审批（双脑）：仅在独立定位同意、当前动作获低风险票且画面与焦点仍有效时自动执行；复核失败绝不降级，发送与高风险操作始终确认。':
+    'Smart (Dual): runs automatically only when independent location agrees, the action has a low-risk verdict, and the screen and focus stay valid. Reviewer failures never downgrade; send and high-risk actions always ask.',
+  'Turbo 仅本次会话生效（切换共享范围、结束控制或重启即清除）：可加速已验证的连续编辑、导航与非敏感拖动；发送消息、终端、密码字段、删除、支付、发布、授权及高风险操作仍逐次确认。':
+    'Turbo applies to this session only (cleared on scope change, exit, or restart): accelerates verified editing, navigation and non-sensitive drags. Sending messages, terminals, password fields, delete, pay, publish, authorize and flagged actions still require confirmation each time.',
+  '发送消息前需要你明确确认。': 'Confirm before sending this message.',
+  '该操作已标记为需要人工确认。': 'This action requires manual confirmation.',
+  '操作落点位于受保护区域，需要你明确确认。': 'Target is inside a protected region and requires confirmation.',
+  '包含换行的文本输入可能触发提交或执行，需要你明确确认。': 'Multiline text input may submit or execute and requires confirmation.',
+  '该快捷键可能删除或中断内容，需要你明确确认。': 'This shortcut may delete or interrupt content and requires confirmation.',
+  '检测到终端应用，终端输入始终需要你明确确认。': 'Terminal app detected. Terminal input always requires confirmation.',
+  '检测到敏感或密码相关控件，需要你明确确认。': 'Sensitive or password control detected. Confirmation is required.',
+  '检测到发送、删除、支付、发布或授权类操作，需要你明确确认。': 'Send, delete, payment, publish, or authorization action detected. Confirmation is required.',
+  '风险核验判定该操作需要你明确确认。': 'Risk check requires manual confirmation for this action.',
+  '无法确认当前操作风险，需要你明确确认。': 'Action risk could not be confirmed. Manual confirmation is required.',
   合并确认连续键盘输入: 'Group keyboard approvals',
   '自动执行常规操作（仅发送与高风险前确认）': 'Auto-run routine steps (confirm send & risky actions only)',
   'Turbo 全自动（含发送与 Enter，仅本次生效）': 'Turbo auto-run (includes send & Enter, this session only)',
@@ -124,6 +191,11 @@ const translations = {
   重启并更新: 'Restart to update',
   查看新版本: 'View release',
   自动检查更新: 'Check for updates automatically',
+  '允许本机 MCP 自动发现': 'Allow local MCP auto-discovery',
+  '无法确保本机发现文件的私有权限，已拒绝写入。请改用 SKYDIVE_MCP_PORT 和 SKYDIVE_MCP_TOKEN 环境变量启动。':
+    'Could not verify private permissions for the local discovery file. Refused to write it; start with SKYDIVE_MCP_PORT and SKYDIVE_MCP_TOKEN instead.',
+  '已通过环境变量启用 MCP 桥接，请先移除 SKYDIVE_MCP_PORT 和 SKYDIVE_MCP_TOKEN。':
+    'MCP bridge is active via environment variables. Remove SKYDIVE_MCP_PORT and SKYDIVE_MCP_TOKEN first.',
   当前已是最新版本: 'You are on the latest version.',
   '检查或下载更新失败，请稍后重试': 'Could not check or download the update. Try again later.',
   '更新包校验未通过，请重新检查更新': 'Update checksum failed. Check for updates again.',
@@ -131,8 +203,8 @@ const translations = {
   已就绪: 'Ready',
   '从 GitHub 下载，仅用文字可跳过': 'Download from GitHub. Optional for typed commands.',
   下载失败: 'Download failed',
-  '开麦时先发一张主屏截图给 DeepSeek，提前定位控件':
-    'Send DeepSeek one main screen image when I open the mic, before I speak, to find controls early',
+  '开麦时先将所选范围的截图发给 DeepSeek，提前定位控件':
+    'Send DeepSeek a screenshot of the selected area when I open the mic, before I speak, to find controls early',
   '当前连接使用明文 HTTP。': ' This connection uses unencrypted HTTP.',
   允许截图并开启桌面控制: 'Allow screenshots and desktop control',
   '允许截图并仅绘制标注（不点击或输入）': 'Allow screenshots and draw annotations only (no clicking or typing)',
@@ -315,7 +387,7 @@ const translations = {
   '例如：每次只执行一步，用中文回答': 'Example: work one step at a time.',
   重置记忆: 'Forget history',
   应用: 'Apply',
-  开启主屏控制: 'Enable desktop',
+  开启桌面控制: 'Enable desktop',
   同意并启用: 'Agree and enable',
   收起: 'Dismiss',
   取消: 'Cancel',
@@ -418,11 +490,38 @@ const translations = {
   '指针已偏移，已取消点击': 'Pointer drifted before click. Cancelled.',
   '缺少无障碍命中复检能力，已取消点击': 'Missing accessibility hit-test verification. Click cancelled.',
   '无障碍目标绑定已失效': 'Accessibility target binding expired.',
+  待命时预热本地语音: 'Preload local speech while ready',
+  本机离线语音播报: 'Local offline voice playback',
+  '耳机模式（允许开口打断播报）': 'Headphone mode (voice barge-in)',
+  停止播报: 'Stop speaking',
+  '默认关闭。开启后用本机离线音色播报固定的完成、中断和确认提示，不朗读具体内容。':
+    'Off by default. Local offline voices announce completion, interruption and approval prompts. Task details stay on screen.',
+  '未检测到可用的本机离线语音引擎或音色，已退回仅显示屏幕文字。可在“环境与权限自检”中查看说明。':
+    'No local offline speech engine or voice was found. Falling back to on-screen text only. See System & permission check for details.',
+  '外放防回声已启用：播报期间暂缓收音，避免自激或误触发指令。按 Esc 或点击停止播报可立即打断；佩戴耳机可开启耳机模式。':
+    'Speaker echo protection is on: mic input pauses during playback to prevent self-triggering. Press Esc or click Stop speaking to interrupt, or enable Headphone mode when wearing headphones.',
+  '耳机模式已启用：播报期间开口说话、按 Esc 或点击按钮均可立即打断，并过滤残留回声。':
+    'Headphone mode is on: speaking, pressing Esc, or clicking Stop interrupts playback immediately while filtering echo.',
+  共享屏幕: 'Display',
+  桌面屏幕: 'Desktop display',
+  目标显示器: 'Target display',
+  移动鼠标即接管: 'Move mouse to take over',
+  '所选显示器不可用，请重新选择屏幕': 'Selected display is unavailable. Please choose a display again.',
+  '所选工作区不属于当前显示器，请重新框选': 'Selected workspace does not match this display. Please select it again.',
+  '显示器已变化，已退出桌面控制，请重新选择屏幕': 'Display changed. Exited desktop control; please select a screen again.',
+  '无法唯一确定所选显示器画面，请重新选择屏幕（不会回退到主屏）':
+    'Could not uniquely identify the selected display source. Please choose a display again (will not fall back to the primary screen).',
+  '无法获取所选显示器画面，请检查录屏权限或重新选择屏幕（不会回退到主屏）':
+    'Could not capture the selected display. Check screen recording access or re-select a display (will not fall back to the primary screen).',
+  '检测到手动输入，已取消点击': 'Manual input detected. Click cancelled.',
+  '检测到鼠标移动，已取消点击': 'Mouse movement detected. Click cancelled.',
 }
 const setupErrors = {
   'Choose a provider.': '请选择服务商',
   'Choose an API protocol.': '请选择 API 协议',
   'Enter a valid API key.': '请输入有效的 API 密钥',
+  'Choose a local Ollama model.': '请改选本机运行的 Ollama 模型。',
+  'Test this local model with an image before saving.': '保存前请先对该本机模型进行图片测试。',
   'Enter a valid model ID.': '请检查模型名称',
   'Use an HTTPS base URL or HTTP with localhost or a private IP address.': '请使用 HTTPS 服务地址。HTTP 仅限本机或内网 IP 地址。',
   'Secure storage is unavailable.': '系统加密存储不可用',
@@ -436,6 +535,7 @@ const probeMessages = {
   permission: '这个密钥没有调用权限。请检查项目和密钥权限。',
   unavailableModel: '这个模型不存在或当前项目无权使用。请选择其他模型，或核对模型 ID。',
   visionRequest: '服务商拒绝了测试请求。请确认模型支持图片输入和 JSON 输出。',
+  notVision: '该本机模型不支持图片输入或不是视觉模型。请改选视觉模型（如 Qwen2.5-VL、Gemma 3、LLaVA）。',
   access: '请核对密钥和模型访问权限。',
   quota: '请检查余额、配额和请求频率，稍后重试。',
   service: '服务暂不可用，请稍后重试。',
@@ -449,6 +549,9 @@ const probeMessages = {
 export function probeMessage(code, provider) {
   if (provider === 'deepseek' && code === 'unavailableModel') {
     return t('当前项目无法调用 DeepSeek V4.1 Flash。请在 DeepSeek 开放平台核对模型权限。')
+  }
+  if ((provider === 'ollama' || provider === 'lmstudio') && (code === 'visionRequest' || code === 'notVision')) {
+    return t('该本机模型不支持图片输入或不是视觉模型。请改选视觉模型（如 Qwen2.5-VL、Gemma 3、LLaVA）。')
   }
   return t(probeMessages[code] ?? probeMessages.network)
 }
@@ -469,6 +572,9 @@ export function t(text) {
   const anthropic = /^Anthropic 请求失败 \(HTTP (\d+)\)/.exec(text)
   if (anthropic)
     return 'Anthropic request failed (HTTP ' + anthropic[1] + '). Check the API key, access and quota.'
+  const gemini = /^Gemini 请求失败 \(HTTP (\d+)\)/.exec(text)
+  if (gemini)
+    return 'Gemini request failed (HTTP ' + gemini[1] + '). Check the API key, access and quota.'
   const roundPause = /^已完成 (\d+) 轮操作，请确认进度后点「继续执行」$/.exec(text)
   if (roundPause)
     return 'Completed ' + roundPause[1] + ' rounds. Check progress and click Resume to continue.'

@@ -1,45 +1,159 @@
 import { en, t, connectionMessage, probeMessage } from './language.mjs'
 import { DEFAULT_OPENAI_MODEL } from '../src/openai-models.mjs'
+import { inspectApiKey, providerHost, requiresProviderConfirmation } from '../src/key-detect.mjs'
+import { migrateAskPolicy } from '../src/safety-floor.mjs'
 import { paint } from './art.mjs'
 import { openMic, endMic } from './media.mjs'
 
 const $ = (id) => document.getElementById(id)
-const providerButtons = { launchOpenAI: 'openai', launchDeepSeek: 'deepseek', launchCustom: 'proxy' }
+const providerButtons = {
+  launchOpenAI: 'openai',
+  launchDeepSeek: 'deepseek',
+  launchGemini: 'gemini',
+  launchLocal: 'local',
+  launchCustom: 'proxy',
+}
+const LAUNCH_MODELS = {
+  openai: DEFAULT_OPENAI_MODEL,
+  gemini: 'gemini-2.5-flash',
+  anthropic: 'claude-sonnet-4-5',
+  openrouter: 'anthropic/claude-sonnet-4.5',
+}
+const PROVIDER_LABELS = {
+  openai: 'OpenAI',
+  deepseek: 'DeepSeek',
+  gemini: 'Gemini',
+  anthropic: 'Anthropic',
+  openrouter: 'OpenRouter',
+}
+
+function isLoopbackOrigin(url) {
+  return /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:\/|$)/i.test(String(url || ''))
+}
 
 export function preferredBrain() {
   return localStorage.getItem('brain') === 'dual' ? 'dual' : 'single'
 }
 
-export function preferredTaskReview() {
-  return localStorage.getItem('groupKeyboardApproval') === 'on'
+export function askPolicyPreference(storage = localStorage) {
+  return migrateAskPolicy(storage)
 }
 
-export function preferredAutoOrdinary() {
-  return localStorage.getItem('autoOrdinary') === 'on'
+export function preferredAskPolicy(storage = localStorage) {
+  return migrateAskPolicy(storage).policy
 }
 
-export function dualDisclosure(fast) {
-  if (!fast) return t('同一模型独立核对点击位置，共用密钥，可能额外计费。')
+export function saveAskPolicy(policy, storage = localStorage) {
+  // Never persist Turbo across sessions.
+  if (policy !== 'always' && policy !== 'smart') return
+  try {
+    storage.setItem('askPolicy', policy)
+  } catch {}
+}
+
+export function askPolicyNote(policy, { dual = false, migrated = false } = {}) {
+  const base =
+    policy === 'turbo'
+      ? 'Turbo 仅本次会话生效（切换共享范围、结束控制或重启即清除）：可加速已验证的连续编辑、导航与非敏感拖动；发送消息、终端、密码字段、删除、支付、发布、授权及高风险操作仍逐次确认。'
+      : policy === 'smart'
+        ? dual
+          ? '智能审批（双脑）：仅在独立定位同意、当前动作获低风险票且画面与焦点仍有效时自动执行；复核失败绝不降级，发送与高风险操作始终确认。'
+          : '智能审批（推荐）：仅自动执行控件与后果可判定的低风险操作；无标签图标、发送、删除、支付、发布、授权、终端及密码字段始终确认。'
+        : '每次询问：每次真实点击、拖动、键入和按键都需明确确认，禁用自动倒计时与合并批准。'
+  if (!migrated) return t(base)
+  const prefix = en
+    ? 'Migrated from your previous approval setting. '
+    : '已按原有确认习惯迁移当前档位，可随时切换。'
+  return prefix + t(base)
+}
+
+export function preferredMoveTakeover() {
+  return localStorage.getItem('moveTakeover') === 'on'
+}
+
+export function formatDisplayOption(display, index, isEn = en) {
+  const base = display.primary
+    ? isEn
+      ? 'Primary display'
+      : '主屏幕'
+    : display.label || (isEn ? `Display ${index + 1}` : `显示器 ${index + 1}`)
+  const pos = []
+  if (!display.primary && display.bounds) {
+    if (display.bounds.x < 0) pos.push(isEn ? 'Left' : '左侧')
+    if (display.bounds.y < 0) pos.push(isEn ? 'Top' : '上方')
+  }
+  const size = display.bounds ? `${display.bounds.width}×${display.bounds.height}` : ''
+  const scale = display.scaleFactor && display.scaleFactor !== 1 ? ` · ${display.scaleFactor}x` : ''
+  const detail = [...pos, size].filter(Boolean).join(' · ') + scale
+  return detail ? `${base} (${detail})` : base
+}
+
+// null selects the initial primary display. An empty selection after unplugging
+// stays empty until the user explicitly chooses a screen, even on reconnect.
+export function syncDisplayOptions(select, displays, id) {
+  if (!Array.isArray(displays)) return id
+  const selected = displays.find(d => id == null ? d.primary : String(d.id) === String(id))
+  select.replaceChildren(...displays.map((d, i) => new Option(formatDisplayOption(d, i), String(d.id))))
+  if (!selected) {
+    const prompt = new Option(en ? 'Select a display' : '请重新选择屏幕', '')
+    prompt.disabled = true
+    select.prepend(prompt)
+  }
+  select.value = selected ? String(selected.id) : ''
+  return selected?.id ?? ''
+}
+
+export function revokeScopeConsent(ax, policy, prelocate) {
+  ax.checked = prelocate.checked = false
+  if (policy.value === 'turbo') policy.value = preferredAskPolicy()
+}
+
+export function displayShortName(displays, displayId, isEn = en) {
+  const list = Array.isArray(displays) ? displays : []
+  const idx =
+    displayId != null ? list.findIndex((d) => d && String(d.id) === String(displayId)) : list.findIndex((d) => d?.primary)
+  const found = idx >= 0 ? list[idx] : null
+  if (!found || found.primary) return isEn ? 'Primary screen' : '主屏幕'
+  return found.label || (isEn ? `Display ${idx + 1}` : `副屏 ${idx}`)
+}
+
+export function dualDisclosure(fast, localPlanner = false) {
+  if (!fast) {
+    return localPlanner
+      ? t('同一个本机服务独立核对点击位置，不回退云端。')
+      : t('同一模型独立核对点击位置，共用密钥，可能额外计费。')
+  }
   const name = [fast.name, fast.model].filter(Boolean).join(' · ')
-  const notice = en
-    ? `${name} (${fast.endpoint}) also receives screenshots and speech transcripts to check actions.`
-    : `快脑 ${name}（${fast.endpoint}）也会收到截图和语音转写，用于核对指令和动作。`
+  const remoteFast = !isLoopbackOrigin(fast.endpoint)
+  const notice =
+    localPlanner && remoteFast
+      ? en
+        ? `Note: Dual-brain review is enabled. Screenshots and speech transcripts are also sent to remote verifier ${name} (${fast.endpoint}). Switch to Single mode to disable remote review.`
+        : `注意：已开启双脑复核，截图和语音转写也会发往远端核验服务 ${name}（${fast.endpoint}）。切换为单脑可关闭远端复核。`
+      : en
+        ? `${name} (${fast.endpoint}) also receives screenshots and speech transcripts to check actions.`
+        : `快脑 ${name}（${fast.endpoint}）也会收到截图和语音转写，用于核对指令和动作。`
   return fast.endpoint?.startsWith('http:') ? notice + ' ' + t('当前连接使用明文 HTTP。') : notice
 }
 
 export function axSlotSupported(slot, model) {
   return (
-    ['primary', 'alternate', 'deepseek', 'anthropic', 'chat'].includes(slot) &&
+    ['primary', 'alternate', 'deepseek', 'gemini', 'anthropic', 'chat'].includes(slot) &&
     !!model &&
     !model.textOnly
   )
 }
 
-export function axDisclosure(caps, { modelName, endpoint, area }) {
+export function axDisclosure(caps, { modelName, endpoint, area, dual = false } = {}) {
+  if (dual) {
+    return en
+      ? 'Accessibility control sharing is currently single-brain only. Dual + AX remains unavailable until independent verification is isolated from AX bindings and protected regions.'
+      : '共享可见控件信息目前仅支持单脑模式。双脑 + AX 需进一步确保核验侧不接触 AX 绑定与受保护内容，暂保持不可选。'
+  }
   const target = [modelName, endpoint].filter(Boolean).join(' · ') || endpoint || 'model'
   const base = en
-    ? `In addition to screenshots, sends visible control names, parent context, roles, states and geometry in ${area} to ${target}. Uses single-brain standard planning (speculative speech, continuous steps and prelocate off); every control click requires confirmation.`
-    : `除截图外，还会向 ${target} 发送${area}内可见控件的名称、父级上下文、角色、状态与几何位置。启用后使用单脑普通规划（关闭边说边规划、逐句执行和提前定位），每次控件点击均需确认。`
+    ? `In addition to screenshots, sends visible control names, parent context, roles, states and geometry in ${area} to ${target}. Speech fragments are matched locally. Each continuous step uses a fresh screen and control snapshot instead of numbered landmarks. AX clicks require a target lock, screen recheck and live hit-test.`
+    : `除截图外，还会向 ${target} 发送${area}内可见控件的名称、父级上下文、角色、状态与几何位置。语音片段先在本机匹配。连续语音的每一步都重新获取画面和控件信息，不复用提前定位的编号。AX 点击须通过控件锁定、画面复核与实时命中检查。`
   if (caps?.axTree?.trusted === false) {
     return (
       base +
@@ -60,7 +174,13 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
     provider,
     compact = false,
     micCheck,
-    busy = false
+    busy = false,
+    confirmedKeyProvider = null,
+    localScan = null,
+    localScanning = false,
+    localScanVersion = 0,
+    selectedDisplayId = null,
+    launchRegion = null
 
   function stopCheck(message = '') {
     if (!micCheck) return
@@ -140,6 +260,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
     $('launchBack').title = t('返回首页')
     $('launchPractice').hidden = name === 'voice'
     $('launchKey').value = $('quickCommand').value = ''
+    confirmedKeyProvider = null
     $('launchError').hidden = true
     $('launchOptions').open = !compact && brain === 'dual'
     resetTest()
@@ -158,16 +279,261 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
   $('welcomeDesktop').onclick = $('voiceDesktop').onclick = () => step('desktop')
 
   const draft = () => ({
-    provider, token: $('launchKey').value.trim(),
-    ...(provider === 'openai' && { model: DEFAULT_OPENAI_MODEL }),
+    provider,
+    token: $('launchKey').value.trim(),
+    ...(LAUNCH_MODELS[provider] && { model: LAUNCH_MODELS[provider] }),
   })
+
+  function keyNeedsConfirmation() {
+    const det = inspectApiKey($('launchKey').value)
+    return requiresProviderConfirmation(det, provider, confirmedKeyProvider)
+  }
+
+  function renderKeyDetect(active) {
+    const box = $('launchKeyDetect')
+    if (!active) {
+      box.hidden = true
+      box.replaceChildren()
+      return false
+    }
+    const det = inspectApiKey($('launchKey').value)
+    const needsConfirm = requiresProviderConfirmation(det, provider, confirmedKeyProvider)
+    box.replaceChildren()
+    if (det.kind === 'ambiguous' && needsConfirm) {
+      box.hidden = false
+      box.dataset.state = 'warn'
+      const text = document.createElement('p')
+      text.textContent = en
+        ? 'This sk- prefix is shared by multiple providers. Choose a destination before testing or connecting (nothing is sent until you confirm):'
+        : '此 sk- 前缀可能属于多个服务商。请先确认目标服务商（确认前不会发送密钥）：'
+      const actions = document.createElement('div')
+      actions.className = 'keyDetectActions'
+      for (const candidate of det.candidates) {
+        const btn = document.createElement('button')
+        btn.type = 'button'
+        btn.disabled = busy
+        if (candidate === 'proxy') {
+          btn.textContent = t('自定义服务')
+          btn.onclick = () => {
+            $('launchKey').value = ''
+            confirmedKeyProvider = null
+            openSettings(null, 'proxy')
+          }
+        } else {
+          const host = providerHost(candidate).replace(/^https?:\/\//, '')
+          btn.textContent = `${PROVIDER_LABELS[candidate]} (${host})`
+          btn.onclick = () => {
+            provider = candidate
+            confirmedKeyProvider = candidate
+            resetTest()
+            update()
+          }
+        }
+        actions.append(btn)
+      }
+      box.append(text, actions)
+      return true
+    }
+    if (det.kind === 'suggested' && needsConfirm) {
+      box.hidden = false
+      box.dataset.state = 'warn'
+      const suggestedLabel = PROVIDER_LABELS[det.provider] || det.provider
+      const suggestedHost = det.endpoint.replace(/^https?:\/\//, '')
+      const curLabel = PROVIDER_LABELS[provider] || provider
+      const curHost = providerHost(provider).replace(/^https?:\/\//, '')
+      const text = document.createElement('p')
+      text.textContent = en
+        ? `Locally recognized as a ${suggestedLabel} key (${suggestedHost}). Confirm destination before sending:`
+        : `本地识别为 ${suggestedLabel} 密钥（将发往 ${suggestedHost}）。请先确认目标服务商：`
+      const actions = document.createElement('div')
+      actions.className = 'keyDetectActions'
+      const useSuggested = document.createElement('button')
+      useSuggested.type = 'button'
+      useSuggested.disabled = busy
+      useSuggested.textContent = en
+        ? `Use ${suggestedLabel} (${suggestedHost})`
+        : `使用 ${suggestedLabel}（${suggestedHost}）`
+      useSuggested.onclick = () => {
+        provider = det.provider
+        confirmedKeyProvider = det.provider
+        resetTest()
+        update()
+      }
+      const keepCurrent = document.createElement('button')
+      keepCurrent.type = 'button'
+      keepCurrent.disabled = busy
+      keepCurrent.textContent = en
+        ? `Keep ${curLabel} (${curHost})`
+        : `仍发往 ${curLabel}（${curHost}）`
+      keepCurrent.onclick = () => {
+        confirmedKeyProvider = provider
+        resetTest()
+        update()
+      }
+      actions.append(useSuggested, keepCurrent)
+      box.append(text, actions)
+      return true
+    }
+    if (det.kind === 'suggested' && det.provider === provider) {
+      box.hidden = false
+      box.dataset.state = 'ok'
+      const label = PROVIDER_LABELS[det.provider] || det.provider
+      const host = det.endpoint.replace(/^https?:\/\//, '')
+      box.textContent = en
+        ? `Locally recognized as ${label} key · Destination: ${host}`
+        : `本地识别为 ${label} 密钥 · 将发往 ${host}`
+      return false
+    }
+    if (det.kind === 'ambiguous' && confirmedKeyProvider === provider) {
+      box.hidden = false
+      box.dataset.state = 'ok'
+      const label = PROVIDER_LABELS[provider] || provider
+      const host = providerHost(provider).replace(/^https?:\/\//, '')
+      box.textContent = en
+        ? `Destination confirmed: ${label} (${host})`
+        : `已确认目标服务商：${label}（${host}）`
+      return false
+    }
+    box.hidden = true
+    return false
+  }
+
+  function renderLocalModels(active) {
+    $('launchLocalPanel').hidden = !active
+    if (!active) return
+    $('launchLocalRememberRow').hidden = !caps?.connection?.canPersist
+    $('launchLocalScan').disabled = busy || localScanning
+    $('launchLocalPersist').disabled = busy
+    $('launchLocalManual').disabled = busy
+    const list = $('launchLocalList')
+    const status = $('launchLocalStatus')
+    list.replaceChildren()
+    if (localScanning) {
+      status.hidden = false
+      status.dataset.error = 'no'
+      status.textContent = t('正在检测本机 Ollama 与 LM Studio…')
+      return
+    }
+    const items = []
+    for (const svc of localScan?.services ?? []) {
+      for (const model of svc.models ?? []) items.push({ svc, model })
+    }
+    if (!items.length) {
+      status.hidden = false
+      if (status.dataset.error !== 'yes') {
+        status.dataset.error = 'no'
+        status.textContent = t('未检测到运行中的本机服务，或尚未拉取模型。可手动填写地址，或先进入练习画布。')
+      }
+      return
+    }
+    if (status.dataset.error !== 'yes' && !status.textContent) status.hidden = true
+    for (const { svc, model } of items) {
+      const row = document.createElement('div')
+      row.className = 'localModelRow'
+      const meta = document.createElement('div')
+      meta.className = 'localModelMeta'
+      const title = document.createElement('strong')
+      title.textContent = model.id
+      title.title = model.id
+      const sub = document.createElement('small')
+      const origin = document.createElement('span')
+      origin.textContent = (svc.provider === 'ollama' ? 'Ollama' : 'LM Studio') + ' · ' + svc.endpoint
+      sub.append(origin)
+      if (model.visionLikely) {
+        const badge = document.createElement('span')
+        badge.className = 'localBadge'
+        badge.textContent = t('视觉推荐')
+        sub.append(badge)
+      }
+      meta.append(title, sub)
+      const use = document.createElement('button')
+      use.type = 'button'
+      use.className = 'outline'
+      use.disabled = busy
+      use.textContent = t('验证并选用')
+      use.onclick = () => selectLocalModel(svc, model.id)
+      row.append(meta, use)
+      list.append(row)
+    }
+  }
+
+  async function scanLocal() {
+    if (localScanning) return
+    const version = ++localScanVersion
+    localScanning = true
+    const status = $('launchLocalStatus')
+    status.dataset.error = 'no'
+    status.textContent = t('正在检测本机 Ollama 与 LM Studio…')
+    status.hidden = false
+    update()
+    try {
+      const found = await call('discoverLocalModels')
+      if (version !== localScanVersion) return
+      localScan = found
+      status.dataset.error = 'no'
+      status.textContent = ''
+      status.hidden = true
+    } catch (e) {
+      if (version !== localScanVersion) return
+      localScan = { services: [] }
+      status.dataset.error = 'yes'
+      status.textContent = connectionMessage(e.message)
+      status.hidden = false
+    } finally {
+      if (version === localScanVersion) {
+        localScanning = false
+        update()
+      }
+    }
+  }
+
+  async function selectLocalModel(svc, modelId) {
+    if (busy) return
+    busy = true
+    $('launchError').hidden = true
+    const status = $('launchLocalStatus')
+    status.dataset.error = 'no'
+    status.textContent = t('正在用内置蓝方块图片验证视觉能力…')
+    status.hidden = false
+    update()
+    try {
+      const payload = { provider: svc.provider, model: modelId, baseUrl: svc.baseUrl, token: '' }
+      const code = await call('testConnection', payload)
+      if (code !== 'vision') {
+        status.dataset.error = 'yes'
+        status.textContent = probeMessage(code, svc.provider)
+        status.hidden = false
+        return
+      }
+      const next = await call('saveConnection', {
+        ...payload,
+        persist: !$('launchLocalRememberRow').hidden && $('launchLocalPersist').checked,
+      })
+      status.dataset.error = 'no'
+      status.textContent = ''
+      status.hidden = true
+      connected(next)
+    } catch (e) {
+      status.dataset.error = 'yes'
+      status.textContent = connectionMessage(e.message)
+      status.hidden = false
+    } finally {
+      busy = false
+      update()
+    }
+  }
 
   function setBrain(value) {
     brain = value
     const dual = value === 'dual'
     $('brainSingle').setAttribute('aria-pressed', String(!dual))
     $('brainDual').setAttribute('aria-pressed', String(dual))
-    $('brainHint').textContent = dual ? dualDisclosure(caps?.fastDecider) : t('一个视觉模型直接定位目标，响应更快。')
+    const slot = caps?.defaultVisionSlot
+    const currentModel = slot === 'primary' ? caps : caps?.[slot]
+    const localPlanner = Boolean(slot === 'chat' && currentModel?.local)
+    $('brainHint').textContent = dual
+      ? dualDisclosure(caps?.fastDecider, localPlanner)
+      : t('一个视觉模型直接定位目标，响应更快。')
     update()
   }
   $('brainSingle').onclick = () => setBrain('single')
@@ -179,123 +545,178 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
     const locked = source === 'locked'
     const needsKey = !slot && source === 'default' && !unreadable
     const ready = !!slot && !locked && !unreadable
+    const localMode = needsKey && provider === 'local'
+    const keyMode = needsKey && !localMode
     $('modelIntro').hidden = !needsKey
-    $('launchStart').hidden = $('launchOptions').hidden = !ready && !needsKey
+    $('launchStart').hidden = !ready && !keyMode
+    $('launchOptions').hidden = !ready && !keyMode
     $('quickCommand').hidden = !compact || !ready
-    $('launchKeyLabel').textContent = t(provider === 'deepseek' ? 'DeepSeek API 密钥' : 'OpenAI API 密钥')
-    $('launchCreateKey').textContent = t(provider === 'deepseek' ? '创建 DeepSeek API 密钥' : '创建 OpenAI API 密钥')
-    $('launchKeyHint').textContent = provider === 'deepseek'
-      ? t('默认使用 DeepSeek V4.1 Flash。粘贴 DeepSeek 开放平台创建的 API 密钥。')
-      : 'OpenAI · ' + DEFAULT_OPENAI_MODEL
+    const keyLabels = {
+      openai: 'OpenAI API 密钥',
+      deepseek: 'DeepSeek API 密钥',
+      gemini: 'Gemini API 密钥',
+      anthropic: 'Anthropic API 密钥',
+      openrouter: 'OpenRouter API 密钥',
+    }
+    const createKeyLabels = {
+      openai: '创建 OpenAI API 密钥',
+      deepseek: '创建 DeepSeek API 密钥',
+      gemini: '创建 Gemini API 密钥',
+      anthropic: '创建 Anthropic API 密钥',
+      openrouter: '创建 OpenRouter API 密钥',
+    }
+    const keyHints = {
+      openai: 'OpenAI · ' + DEFAULT_OPENAI_MODEL + ' · api.openai.com',
+      deepseek: t('默认使用 DeepSeek V4.1 Flash。粘贴 DeepSeek 开放平台创建的 API 密钥。'),
+      gemini: 'Gemini · ' + LAUNCH_MODELS.gemini + ' · generativelanguage.googleapis.com',
+      anthropic: 'Anthropic · ' + LAUNCH_MODELS.anthropic + ' · api.anthropic.com',
+      openrouter: 'OpenRouter · ' + LAUNCH_MODELS.openrouter + ' · openrouter.ai',
+    }
+    $('launchKeyLabel').textContent = t(keyLabels[provider] || 'OpenAI API 密钥')
+    $('launchCreateKey').textContent = t(createKeyLabels[provider] || '创建 OpenAI API 密钥')
+    $('launchKeyHint').textContent = keyHints[provider] || keyHints.openai
+    $('launchTestNote').textContent =
+      provider === 'anthropic' || provider === 'openrouter'
+        ? t('测试会给主模型发送固定短文本，不含画面或声音。可能产生费用。')
+        : t('测试只发送内置图片和固定短文本，可能产生 API 费用。')
     for (const [id, name] of Object.entries(providerButtons))
       $(id).setAttribute('aria-pressed', String(needsKey && provider === name))
-    $('launchCredentials').hidden = !needsKey
+    $('launchCredentials').hidden = !keyMode
+    const needsKeyConfirm = renderKeyDetect(keyMode)
+    renderLocalModels(localMode)
     $('rememberRow').hidden = !canPersist
     if (caps.platform === 'darwin')
-      $('rememberRow').title = $('launchUnlock').title = t('保存或解锁可能需要允许访问钥匙串。')
+      $('rememberRow').title =
+        $('launchLocalRememberRow').title =
+        $('launchUnlock').title =
+          t('保存或解锁可能需要允许访问钥匙串。')
     $('launchConnected').hidden = needsKey
     $('launchReady').hidden = !ready
     $('launchUnlock').hidden = !locked
     const model = slot === 'primary' ? caps : caps[slot]
+    const localPlanner = ready && slot === 'chat' && !!model?.local
+    $('brainHint').textContent =
+      brain === 'dual'
+        ? dualDisclosure(caps?.fastDecider, localPlanner)
+        : t('一个视觉模型直接定位目标，响应更快。')
     $('launchModel').textContent = locked
       ? t('连接已锁定')
       : ready
         ? slot === 'deepseek'
           ? t('DeepSeek 视觉')
-          : model.model
+          : slot === 'gemini'
+            ? 'Gemini · ' + model.model
+            : localPlanner
+              ? (en ? 'Local · ' : '本地 · ') + model.model
+              : model.model
         : t('请选择视觉模型')
     const endpoint = ['primary', 'alternate'].includes(slot) ? caps.endpoint : model?.endpoint
     const recipient = needsKey
-      ? provider === 'openai' ? 'OpenAI' : 'DeepSeek'
-      : slot === 'deepseek' ? 'DeepSeek (' + endpoint + ')' : endpoint
-    const canGuide = needsKey || ready
+      ? PROVIDER_LABELS[provider] || 'OpenAI'
+      : slot === 'deepseek'
+        ? 'DeepSeek (' + endpoint + ')'
+        : slot === 'gemini'
+          ? 'Gemini (' + endpoint + ')'
+          : model?.ollamaCloud ? 'Ollama Cloud (' + endpoint + ')' : endpoint
+    const canGuide = keyMode || ready
+    const displays = Array.isArray(caps.displays) ? caps.displays : []
+    selectedDisplayId = syncDisplayOptions($('launchDisplay'), caps.displays, selectedDisplayId)
+    const missingDisplay = selectedDisplayId === ''
+    if (missingDisplay) {
+      launchRegion = null
+      revokeScopeConsent($('launchAx'), $('launchAskPolicy'), $('launchPrelocate'))
+    }
+    $('launchDisplayRow').hidden = !canGuide || (compact && !missingDisplay) || !Array.isArray(caps.displays)
+    $('launchRegionRow').hidden = !canGuide || compact || missingDisplay
+    const screenName = displayShortName(displays, selectedDisplayId)
+    const launchArea = launchRegion
+      ? en
+        ? `the selected area on ${screenName}`
+        : `${screenName}所选区域`
+      : en
+        ? `the ${selectedDisplayId != null && displays.find((d) => String(d.id) === String(selectedDisplayId))?.primary === false ? screenName : 'main screen'}`
+        : `整个${screenName}`
+    $('launchFullScreen').hidden = !launchRegion
+    $('launchRegionLabel').textContent = launchRegion
+      ? `${launchRegion.width} × ${launchRegion.height}`
+      : en
+        ? `Full ${screenName}`
+        : `整个${screenName}`
     $('launchGuideRow').hidden = !canGuide
     if (!canGuide) $('launchGuide').checked = false
     const guideEnabled = canGuide && $('launchGuide').checked
-    const canAx =
-      !!caps?.axTree?.supported &&
-      brain === 'single' &&
-      (needsKey || (ready && axSlotSupported(slot, model)))
-    $('launchAxRow').hidden = !canAx
+    const axPlatformReady =
+      !!caps?.axTree?.supported && (keyMode || (ready && axSlotSupported(slot, model)))
+    const canAx = axPlatformReady && brain === 'single' && !missingDisplay
+    $('launchAxRow').hidden = !axPlatformReady
     if (!canAx) $('launchAx').checked = false
+    $('launchAxNote').hidden = !axPlatformReady || brain !== 'dual'
+    $('launchAxNote').textContent = axPlatformReady && brain === 'dual' ? axDisclosure(caps, { dual: true }) : ''
     const axEnabled = canAx && $('launchAx').checked
-    const canAutoOrdinary = !guideEnabled && brain === 'single' && (needsKey || ready)
-    $('launchAutoOrdinaryRow').hidden = !canAutoOrdinary
-    if (!canAutoOrdinary) $('launchAutoOrdinary').checked = false
-    const autoOrdinaryEnabled = canAutoOrdinary && $('launchAutoOrdinary').checked
-    $('launchTurboRow').hidden = !canAutoOrdinary
-    if (!canAutoOrdinary) $('launchTurbo').checked = false
-    const turboEnabled = canAutoOrdinary && $('launchTurbo').checked
-    $('launchDisclosure').hidden = !ready && !needsKey
+    const canPolicy = !guideEnabled && (keyMode || ready)
+    $('launchAskPolicyRow').hidden = !canPolicy
+    const turboOpt = $('launchAskPolicy').querySelector('[value=turbo]')
+    if (turboOpt) turboOpt.disabled = brain === 'dual'
+    if (brain === 'dual' && $('launchAskPolicy').value === 'turbo') $('launchAskPolicy').value = 'smart'
+    const askPolicy = canPolicy ? $('launchAskPolicy').value : 'always'
+    const pref = askPolicyPreference()
+    $('launchPolicyHint').textContent = canPolicy
+      ? askPolicyNote(askPolicy, { dual: brain === 'dual', migrated: pref.migrated && askPolicy === pref.policy })
+      : ''
+    $('launchDisclosure').hidden = !ready && !keyMode
     const modelLabel = ready ? model?.model || recipient : recipient
-    if (guideEnabled) {
-      $('launchDisclosure').textContent = en
-        ? `Audio stays local. ${recipient} receives ${axEnabled ? 'commands, recent actions and main screen images' : 'partial transcripts, commands, recent actions and main screen images'}. API fees may apply. Open Skydive will only draw annotations on screen without clicking or typing. Press Esc twice to exit.`
-        : `语音在本机识别。${recipient} 接收${axEnabled ? '指令、近期操作和主屏截图' : '转写片段、指令、近期操作和主屏截图'}，可能计费。Open Skydive 只会在屏幕上绘制标注，不会点击或输入。双按 Esc 退出。`
-      if (axEnabled) {
-        $('launchDisclosure').textContent +=
-          ' ' +
-          axDisclosure(caps, {
-            modelName: modelLabel,
-            endpoint: recipient,
-            area: en ? 'the main screen' : '整个主屏',
-          })
-      }
-    } else if (axEnabled) {
-      $('launchDisclosure').textContent =
-        (en
-          ? `Audio stays local. ${recipient} receives commands, recent actions and main screen images. API fees may apply. Press Esc twice to exit. `
-          : `语音在本机识别。${recipient} 接收指令、近期操作和主屏截图，可能计费。双按 Esc 退出。`) +
-        axDisclosure(caps, {
-          modelName: modelLabel,
-          endpoint: recipient,
-          area: en ? 'the main screen' : '整个主屏',
-        })
-    } else {
-      $('launchDisclosure').textContent = en
-        ? `Audio stays local. ${recipient} receives partial transcripts, commands, recent actions and main screen images. API fees may apply. Steps can run as you speak. Press Esc twice to exit.`
-        : `语音在本机识别。${recipient} 接收转写片段、指令、近期操作和主屏截图，可能计费。边说边执行。双按 Esc 退出。`
-      const reviewNote = turboEnabled
-        ? 'Turbo 全自动已开启（仅本次生效）：文字指令的点击、输入、拖拽、Enter 与发送消息将直接执行；仅高风险与受保护控件仍需确认。'
-        : autoOrdinaryEnabled
-          ? '文字指令的点击、输入和常规快捷键将自动执行；发送、Enter、拖拽、无障碍控件和高风险操作仍需确认。'
-          : preferredTaskReview()
-            ? '文字指令可合并确认连续输入。每次点击都需确认。'
-            : '核对后确认点击。'
-      $('launchDisclosure').textContent += ' ' + t(reviewNote)
-    }
-    if (!guideEnabled && axEnabled && (turboEnabled || autoOrdinaryEnabled)) {
-      $('launchDisclosure').textContent +=
-        ' ' +
-        t(
-          turboEnabled
-            ? 'Turbo 全自动已开启（仅本次生效）：文字指令的点击、输入、拖拽、Enter 与发送消息将直接执行；仅高风险与受保护控件仍需确认。'
-            : '文字指令的点击、输入和常规快捷键将自动执行；发送、Enter、拖拽、无障碍控件和高风险操作仍需确认。',
-        )
-    }
+    const clickFocusNote = en
+      ? 'Actual clicks briefly borrow the cursor and may switch the foreground window.'
+      : '实际点击会短暂借用光标并可能切换目标前台窗口。'
+    const endpointNote = localPlanner
+      ? t('请确认该服务在本机推理，服务本身可能转发数据。')
+      : en ? 'API fees may apply.' : '可能计费。'
+    const shared = en
+      ? `Audio stays local. ${recipient} receives ${axEnabled ? '' : 'partial transcripts, '}commands, recent actions and images of ${launchArea}. ${endpointNote}`
+      : `语音在本机识别。${recipient} 接收${axEnabled ? '' : '转写片段、'}指令、近期操作和${launchArea}截图。${endpointNote}`
+    const controlNote = guideEnabled
+      ? en
+        ? 'Open Skydive will only draw annotations on screen without clicking or typing.'
+        : 'Open Skydive 只会在屏幕上绘制标注，不会点击或输入。'
+      : (en ? 'Steps can run as you speak. ' : '边说边执行。') + clickFocusNote
+    $('launchDisclosure').textContent = [
+      shared,
+      localPlanner && !guideEnabled && brain === 'dual' && dualDisclosure(caps.fastDecider, true),
+      controlNote,
+      en ? 'Press Esc twice to exit.' : '双按 Esc 退出。',
+      !guideEnabled && askPolicyNote(askPolicy, { dual: brain === 'dual' }),
+      axEnabled && axDisclosure(caps, { modelName: modelLabel, endpoint: recipient, area: launchArea }),
+    ].filter(Boolean).join(' ')
     if (endpoint?.startsWith('http:')) $('launchDisclosure').textContent += ' ' + t('当前连接使用明文 HTTP。')
     $('launchStartLabel').textContent = t(
       guideEnabled ? '允许截图并仅绘制标注（不点击或输入）' : '允许截图并开启桌面控制',
     )
-    if (brain === 'dual' && !$('launchOptions').open) $('launchDisclosure').textContent += ' ' + dualDisclosure(caps.fastDecider)
+    if (!localPlanner && brain === 'dual' && !$('launchOptions').open)
+      $('launchDisclosure').textContent += ' ' + dualDisclosure(caps.fastDecider, false)
     $('launchPrelocateRow').hidden = guideEnabled || axEnabled || (needsKey ? provider !== 'deepseek' : slot !== 'deepseek')
     if ($('launchPrelocateRow').hidden) $('launchPrelocate').checked = false
     const hasKey = !!$('launchKey').value.trim()
-    $('launchStart').disabled = busy || (!ready && !(needsKey && hasKey))
-    $('launchTest').disabled = busy || !hasKey
+    if (missingDisplay) $('launchDisclosure').textContent = en
+      ? 'Select a display to continue. Screen sharing is paused.'
+      : '请重新选择要共享的屏幕。'
+    $('launchStart').disabled = busy || missingDisplay || (!ready && !(keyMode && hasKey && !needsKeyConfirm))
+    $('launchTest').disabled = busy || !hasKey || needsKeyConfirm
     for (const id of [
       'launchKey',
       ...Object.keys(providerButtons),
       'launchCreateKey',
       'launchPersist',
+      'launchLocalPersist',
+      'launchLocalManual',
       'launchUnlock',
       'brainSingle',
       'brainDual',
       'launchGuide',
+      'launchDisplay',
+      'launchCrop',
+      'launchFullScreen',
       'launchPrelocate',
-      'launchAx',
-      'launchAutoOrdinary',
-      'launchTurbo',
+      'launchAskPolicy',
       'launchSettings',
       'launchPractice',
       'launchBack',
@@ -303,6 +724,9 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
       'language',
     ])
       $(id).disabled = busy
+    $('launchLocalScan').disabled = busy || localScanning
+    $('launchAx').disabled = busy || !canAx
+    $('launchAskPolicy').disabled = busy || missingDisplay
     if (!voiceState) return
     const loading = voiceState === 'loading'
     const failed = voiceState === 'failed'
@@ -326,13 +750,14 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
     $('launchSettings').hidden = $('launch').hidden = !visible
     $('home').hidden = visible
     provider = 'openai'
+    confirmedKeyProvider = null
     $('launchPersist').checked =
+      $('launchLocalPersist').checked =
       $('launchGuide').checked =
       $('launchPrelocate').checked =
       $('launchAx').checked =
-      $('launchTurbo').checked =
         false
-    $('launchAutoOrdinary').checked = preferredAutoOrdinary()
+    $('launchAskPolicy').value = preferredAskPolicy()
     $('launchError').hidden = true
     resetTest()
     if (visible) setBrain(preferredBrain())
@@ -341,13 +766,15 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
 
   async function begin(unlock) {
     if (busy) return
+    if (!unlock && !$('launchCredentials').hidden && keyNeedsConfirmation()) return
     busy = true
     const guide = !$('launchGuideRow').hidden && $('launchGuide').checked
     const prelocate = !guide && !$('launchPrelocateRow').hidden && $('launchPrelocate').checked
-    const axTree = !$('launchAxRow').hidden && $('launchAx').checked
-    const saveAutoOrdinary = !guide && !$('launchAutoOrdinaryRow').hidden && !$('launchTurbo').checked
-    const turbo = !$('launchTurboRow').hidden && $('launchTurbo').checked
-    const autoOrdinary = !turbo && !$('launchAutoOrdinaryRow').hidden && $('launchAutoOrdinary').checked
+    const axTree = !$('launchAxRow').hidden && !$('launchAx').disabled && $('launchAx').checked
+    const selectedPolicy =
+      !guide && !$('launchAskPolicyRow').hidden ? $('launchAskPolicy').value : 'always'
+    const askPolicy = brain === 'dual' && selectedPolicy === 'turbo' ? 'smart' : selectedPolicy
+    const savePolicy = !guide && !$('launchAskPolicyRow').hidden && (askPolicy === 'always' || askPolicy === 'smart')
     const command = compact && !unlock && $('quickCommand').value.trim()
     $('launchError').hidden = true
     update()
@@ -360,36 +787,45 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
               persist: $('launchPersist').checked,
             })
         $('launchKey').value = ''
+        confirmedKeyProvider = null
         $('launchGuide').checked = false
         $('launchAx').checked = false
-        $('launchAutoOrdinary').checked = false
-        $('launchTurbo').checked = false
+        $('launchAskPolicy').value = preferredAskPolicy()
         connected(next)
         // Unlocking can reveal a different endpoint. Get fresh consent.
-        if (unlock || next.defaultVisionSlot !== (provider === 'deepseek' ? 'deepseek' : 'primary')) return
+        const expectedSlot =
+          provider === 'deepseek'
+            ? 'deepseek'
+            : provider === 'gemini'
+              ? 'gemini'
+              : provider === 'anthropic'
+                ? 'anthropic'
+                : provider === 'openrouter'
+                  ? 'chat'
+                  : 'primary'
+        if (unlock || next.defaultVisionSlot !== expectedSlot) return
       }
       const modelSlot = caps.defaultVisionSlot
-      if (!modelSlot) return
+      if (!modelSlot || selectedDisplayId === '') return
       await call('configure', {
         desktop: true,
         mode: 'vision',
         modelSlot,
         brain,
-        region: null,
+        displayId: selectedDisplayId,
+        region: launchRegion,
+        moveTakeover: preferredMoveTakeover(),
         speed: 'fast',
         guide,
         axTree,
-        incremental: !axTree,
-        continuous: !axTree,
+        incremental: true,
+        continuous: true,
         prelocate: !guide && !axTree && modelSlot === 'deepseek' && prelocate,
         quick: true,
-        fastClicks: false,
-        taskReview: !guide && preferredTaskReview(),
-        autoOrdinary,
-        turbo,
+        askPolicy,
         countdown: false,
       })
-      if (saveAutoOrdinary) localStorage.setItem('autoOrdinary', autoOrdinary ? 'on' : 'off')
+      if (savePolicy) saveAskPolicy(askPolicy)
       if (command) await call('submit', command)
     } catch (e) {
       if (compact) step('desktop')
@@ -401,17 +837,37 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
     }
   }
   $('launchGuide').onchange = () => update()
+  function changeLaunchScope(id, region = null) {
+    selectedDisplayId = id
+    launchRegion = region
+    revokeScopeConsent($('launchAx'), $('launchAskPolicy'), $('launchPrelocate'))
+    update()
+  }
+  $('launchDisplay').onchange = () => changeLaunchScope($('launchDisplay').value)
+  $('launchCrop').onclick = async () => {
+    if (busy) return
+    $('launchCrop').disabled = true
+    try {
+      const label = displayShortName(caps?.displays, selectedDisplayId)
+      const selected = await call('selectRegion', {
+        language: en ? 'en' : 'zh',
+        displayId: selectedDisplayId,
+        label,
+      })
+      if (selected) changeLaunchScope(selected.displayId ?? selectedDisplayId, selected)
+    } catch (e) {
+      $('launchError').textContent = connectionMessage(e.message)
+      $('launchError').hidden = false
+    } finally {
+      $('launchCrop').disabled = false
+    }
+  }
+  $('launchFullScreen').onclick = () => changeLaunchScope(selectedDisplayId)
   $('launchOptions').ontoggle = () => update()
   $('launchAx').onchange = () => update()
-  $('launchAutoOrdinary').onchange = () => {
-    if ($('launchAutoOrdinary').checked) $('launchTurbo').checked = false
-    update()
-  }
-  $('launchTurbo').onchange = () => {
-    if ($('launchTurbo').checked) $('launchAutoOrdinary').checked = false
-    update()
-  }
+  $('launchAskPolicy').onchange = () => update()
   $('launchKey').oninput = () => {
+    confirmedKeyProvider = null
     $('launchError').hidden = true
     resetTest()
     update()
@@ -426,7 +882,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
   }
   $('launchTest').onclick = async () => {
     const token = $('launchKey').value.trim()
-    if (busy || !token) return
+    if (busy || !token || keyNeedsConfirmation()) return
     busy = true
     $('launchError').hidden = true
     const result = $('launchTestResult')
@@ -436,8 +892,14 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
     update()
     try {
       const code = await call('testConnection', draft())
-      result.dataset.error = code === 'vision' ? 'no' : 'yes'
-      result.textContent = code === 'vision' ? t('图片测试通过。可以开启桌面控制。') : probeMessage(code, provider)
+      const ok = code === 'vision' || (code === 'text' && (provider === 'anthropic' || provider === 'openrouter'))
+      result.dataset.error = ok ? 'no' : 'yes'
+      result.textContent =
+        code === 'vision'
+          ? t('图片测试通过。可以开启桌面控制。')
+          : ok
+            ? t('主模型已回复。点“应用连接”继续。')
+            : probeMessage(code, provider)
     } catch (e) {
       result.dataset.error = 'yes'
       result.textContent = connectionMessage(e.message)
@@ -446,6 +908,8 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
       update()
     }
   }
+  $('launchLocalScan').onclick = () => scanLocal()
+  $('launchLocalManual').onclick = () => openSettings(null, 'ollama')
   $('launchUnlock').onclick = () => begin(true)
   $('launchStart').onclick = () => begin(false)
   $('launchDemo').onclick = $('voiceTry').onclick = $('launchPractice').onclick = (event) => {
@@ -456,39 +920,51 @@ export function createLaunch({ call, connected, settings, practice, micDevice })
     stopCheck()
     if (compact) step('desktop')
     $('launchKey').value = ''
+    confirmedKeyProvider = null
     $('launchGuide').checked =
       $('launchPrelocate').checked =
       $('launchAx').checked =
-      $('launchTurbo').checked =
         false
+    if ($('launchAskPolicy').value === 'turbo') $('launchAskPolicy').value = preferredAskPolicy()
     resetTest()
     update()
     settings(slot, brain, provider)
   }
   for (const [id, name] of Object.entries(providerButtons)) {
     $(id).onclick = () => {
-      if (name === 'proxy' || $('launchCredentials').hidden) return openSettings(null, name)
+      const configured = $('launchCredentials').hidden && $('launchLocalPanel').hidden
+      if (name === 'proxy' || configured) return openSettings(null, name === 'local' ? 'ollama' : name)
       if (provider !== name) {
         provider = name
         $('launchKey').value = ''
+        confirmedKeyProvider = null
         $('launchError').hidden = true
         resetTest()
         update()
       }
-      $('launchKey').focus()
+      if (name === 'local') {
+        scanLocal()
+      } else {
+        $('launchKey').focus()
+      }
     }
   }
-  $('launchSettings').onclick = () => openSettings($('launchReady').hidden ? null : caps.defaultVisionSlot, $('launchCredentials').hidden ? null : provider)
+  $('launchSettings').onclick = () =>
+    openSettings(
+      $('launchReady').hidden ? null : caps.defaultVisionSlot,
+      $('launchCredentials').hidden ? ($('launchLocalPanel').hidden ? null : 'ollama') : provider,
+    )
   return {
     show,
     stopCheck,
     refresh(next, voiceState) {
-      if (caps !== next)
+      if (caps !== next) {
         $('launchGuide').checked =
           $('launchPrelocate').checked =
           $('launchAx').checked =
-          $('launchTurbo').checked =
             false
+        $('launchAskPolicy').value = preferredAskPolicy()
+      }
       caps = next
       update(voiceState)
     },

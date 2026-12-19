@@ -526,12 +526,14 @@ p {
   }
 }
 #submit,
-#stop {
+#stop,
+#stopTts {
   background: #182337;
   color: white;
 }
 #submit:not(:disabled),
-#stop:hover {
+#stop:hover,
+#stopTts:hover {
   background: var(--blue);
 }
 #submit:disabled {
@@ -827,7 +829,8 @@ input[type='checkbox'] {
 #voiceNote,
 #updateNote,
 #incrementalNote,
-#axNote {
+#axNote,
+#ttsNote {
   font-size: 12px;
   padding-top: 6px;
   color: var(--muted);
@@ -1499,15 +1502,131 @@ body:not(.desktop) #status {
   color: #506580;
 }
 .launchProviders {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 12px;
 }
 .launchProviders button {
+  flex: 1 1 82px;
   min-height: 36px;
-  padding: 4px 6px;
+  padding: 4px 8px;
   font-size: 13px;
+}
+.keyDetect {
+  margin: 4px 0 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid #d5e2f5;
+  background: #f5f8ff;
+  color: #203b63;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.keyDetect[data-state='warn'] {
+  border-color: #f0cf99;
+  background: #fffaf0;
+  color: #7c4a03;
+}
+.keyDetect[data-state='ok'] {
+  border-color: #bce5d8;
+  background: #f2fbf8;
+  color: #05634b;
+}
+.keyDetectActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.keyDetectActions button {
+  padding: 4px 9px;
+  font-size: 12px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid #c6d4e6;
+  color: #173566;
+}
+.keyDetectActions button:hover {
+  border-color: var(--blue);
+  color: var(--blue);
+}
+#launchLocalPanel {
+  margin-bottom: 10px;
+}
+.localHeader {
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.localHeader button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+#launchLocalStatus {
+  font-size: 12px;
+  margin: 6px 0;
+  color: #506580;
+}
+#launchLocalStatus[data-error='yes'] {
+  color: #ad2b20;
+}
+#launchLocalList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+  max-height: 190px;
+  overflow-y: auto;
+}
+.localModelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid #dbe3ef;
+  background: #fafcff;
+}
+.localModelMeta {
+  min-width: 0;
+  flex: 1;
+}
+.localModelMeta strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.localModelMeta small {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: #576b85;
+  font-size: 11.5px;
+}
+.localBadge {
+  color: #057559;
+  font-weight: 600;
+}
+.localModelRow button {
+  padding: 5px 10px;
+  font-size: 12px;
+  flex: none;
+}
+.localDiscoverRow {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#localDiscoverStatus {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+#localModelList {
+  width: 100%;
+  margin-top: 6px;
 }
 #launchCredentials label[for='launchKey'] {
   font-weight: 600;
@@ -1622,7 +1741,7 @@ body:not(.desktop) #status {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
-#panelTurbo {
+#panelPolicy {
   font-size: 11.5px;
   font-weight: 600;
   padding: 2px 8px;
@@ -1630,20 +1749,43 @@ body:not(.desktop) #status {
   border: 1px solid var(--line);
   color: var(--muted);
   background: transparent;
+  max-width: 92px;
+  cursor: pointer;
   transition: background 0.14s, color 0.14s, border-color 0.14s;
 }
-#panelTurbo:hover {
-  border-color: #d97706;
-  color: #b45309;
+#panelPolicy:hover {
+  border-color: var(--blue);
+  color: var(--blue);
 }
-#panelTurbo[aria-pressed='true'] {
+#panelPolicy[data-policy='smart'] {
+  border-color: rgba(37, 99, 235, 0.35);
+  color: var(--blue);
+}
+#panelPolicy[data-policy='turbo'] {
   background: #f59e0b;
   border-color: #d97706;
   color: #fff;
 }
-.launchTurbo,
-.turboSetting {
-  color: #b45309;
+.launchPolicy {
+  margin-top: 10px;
+}
+.launchPolicy .between {
+  gap: 8px;
+  align-items: center;
+}
+.launchPolicy label {
+  font-size: 13px;
+  font-weight: 550;
+}
+.launchPolicy select {
+  max-width: 62%;
+  font-size: 12.5px;
+}
+#askPolicyNote {
+  margin: 4px 0 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
 }
 #launchDisclosure,
 #launchError {
@@ -1689,7 +1831,7 @@ body:not(.desktop) #status {
   width: 100%;
 }
 .standby #launchArt, .standby #launchDesktop h1,
-.standby .launchProviders, .standby #launchPermissions,
+.standby .launchProviders, .standby #launchLocalPanel, .standby #launchPermissions,
 .standby #launchPractice, .standby #launchOptions, .standby #maximize {
   display: none;
 }
