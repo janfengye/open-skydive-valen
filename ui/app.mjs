@@ -2,8 +2,24 @@ import { installStudio } from './studio.mjs'
 import { DEFAULT_OPENAI_MODEL, OPENAI_MODELS } from '../src/openai-models.mjs'
 import { inspectApiKey, providerHost, requiresProviderConfirmation } from '../src/key-detect.mjs'
 import { downloadPoster } from './poster-file.mjs'
-import { en, t, localize, connectionMessage, probeMessage } from './language.mjs'
+import { en, lang, pick, t, localize, connectionMessage, probeMessage } from './language.mjs'
+import { visibleOnly } from '../src/actions.mjs'
 import { defaults, Session } from '../src/session.mjs'
+import {
+  assertWorkflowScope,
+  canvasStateChanged,
+  exportWorkflowJson,
+  extractWorkflowDraft,
+  findWorkflowByNameOrId,
+  importWorkflowJson,
+  parseWorkflowTrigger,
+  renderWorkflowSteps,
+  resolveCanvasWorkflowStep,
+  resolveWorkflowParams,
+  validateWorkflow,
+  validateWorkflowStore,
+} from '../src/workflows.mjs'
+import { isSafeVerifiedSourceUrl } from '../src/background-browser.mjs'
 import { showReport } from './activity.mjs'
 import { icons } from './icons.mjs'
 import { ink } from './ink.mjs'
@@ -52,10 +68,17 @@ let caps = {},
   onSettingsCodexProgress = null,
   cfg = { ...defaults },
   phase = 'idle',
+  walkthroughState = null,
+  currentKind = '',
   reviewId,
   region = null,
   selectedDisplayId = null,
-  settingsOpen = false
+  settingsOpen = false,
+  workflowsOpen = false,
+  workflows = [],
+  canSaveLastWorkflow = false,
+  editingWorkflow = null,
+  pendingWorkflowParamReq = null
 const MIC_DEVICE_KEY = 'micDeviceId'
 const VOICE_TRIGGER_KEY = 'voiceInputMode'
 function readSavedVoiceTriggerMode() {
@@ -111,10 +134,14 @@ let acting,
   voiceState = 'idle',
   voiceProgress = '',
   voiceError = '',
+  speechPack = 'zh-en',
+  speechLanguage = en ? 'en' : 'zh',
   speechWarmup = true,
   ttsState = { available: null, enabled: false, headphones: false, speaking: false, engine: null, voices: 0, reason: null },
   updateState = null,
-  liveState = { state: 'disconnected', ready: false, screenSharing: false, speaking: false, micActive: false },
+  liveState = { provider: null, state: 'disconnected', ready: false, screenSharing: false, speaking: false, micActive: false },
+  liveProviderChoice = '',
+  liveVoiceTouched = false,
   liveBusy = false,
   blockedAudioTurn = '',
   mcpBridgeState = null,
@@ -142,6 +169,53 @@ const local = native
       render,
     )
 
+const LOCAL_WORKFLOWS_KEY = 'skydive_workflows_v1'
+function readLocalWorkflows() {
+  try {
+    const raw = localStorage.getItem(LOCAL_WORKFLOWS_KEY)
+    if (!raw) return []
+    return validateWorkflowStore(JSON.parse(raw)).workflows
+  } catch {
+    return []
+  }
+}
+function writeLocalWorkflows(list) {
+  const store = validateWorkflowStore({ version: 1, workflows: list })
+  localStorage.setItem(LOCAL_WORKFLOWS_KEY, JSON.stringify(store))
+  return store.workflows
+}
+function resolveLocalCanvasStep(step) {
+  const before = canvasControls()
+  return { ...resolveCanvasWorkflowStep(step, before), meta: { before } }
+}
+function triggerLocalWorkflow(idOrName, { params = {}, voice = false, source = 'ui' } = {}) {
+  const list = readLocalWorkflows()
+  const wf = findWorkflowByNameOrId(list, idOrName, { byId: source === 'ui' })
+  if (!wf) throw Error(`未找到名为“${idOrName}”的工作流`)
+  assertWorkflowScope(wf, false)
+  const { values, missing } = resolveWorkflowParams(wf, params)
+  if (missing.length > 0) {
+    openWorkflowParamPrompt({ workflow: wf, missing, providedParams: { ...params }, voice, source })
+    return { status: 'needs_params', workflow: wf, missing, voice }
+  }
+  const steps = renderWorkflowSteps(wf, values)
+  closeWorkflowsPanel()
+  local.submitWorkflow(
+    {
+      id: wf.id,
+      name: wf.name,
+      goal: `运行工作流：${wf.name}`,
+      steps,
+      resolveStep: resolveLocalCanvasStep,
+      verifyStep: (step, action, index, { meta }) => ({
+        ok: !step.expectedEffect || visibleOnly.has(action.name) || canvasStateChanged(meta.before, canvasControls()),
+      }),
+    },
+    { voice },
+  )
+  return { status: 'started', workflow: wf, voice }
+}
+
 async function call(op, data) {
   if (native) {
     const result = await native.call(op, data)
@@ -149,8 +223,57 @@ async function call(op, data) {
     return result
   }
   switch (op) {
-    case 'submit':
+    case 'submit': {
+      const trigger = parseWorkflowTrigger(data)
+      if (trigger) {
+        return triggerLocalWorkflow(trigger.name, { params: trigger.inlineParams, voice: false, source: 'text' })
+      }
       return local.submit(data)
+    }
+    case 'workflowList':
+      return readLocalWorkflows()
+    case 'workflowLastDraft':
+      return local.lastCompletedTask ? extractWorkflowDraft(local.lastCompletedTask) : null
+    case 'workflowSave': {
+      const existing = readLocalWorkflows()
+      const idx = data?.id ? existing.findIndex((w) => w.id === data.id) : -1
+      const saved = validateWorkflow({ ...data, updatedAt: new Date().toISOString() })
+      const next = existing.slice()
+      if (idx >= 0) next[idx] = saved
+      else next.unshift(saved)
+      workflows = writeLocalWorkflows(next)
+      return saved
+    }
+    case 'workflowDelete': {
+      const next = readLocalWorkflows().filter((w) => w.id !== data)
+      workflows = writeLocalWorkflows(next)
+      return { removed: true, workflows }
+    }
+    case 'workflowExport': {
+      const all = readLocalWorkflows()
+      const selected = Array.isArray(data) ? all.filter((w) => data.includes(w.id)) : data ? all.filter((w) => w.id === data) : all
+      return exportWorkflowJson(selected)
+    }
+    case 'workflowImport': {
+      const rawJson = typeof data === 'string' ? data : data?.json
+      const imported = importWorkflowJson(rawJson)
+      const byId = new Map(readLocalWorkflows().map((w) => [w.id, w]))
+      for (const wf of imported) byId.set(wf.id, wf)
+      workflows = writeLocalWorkflows([...byId.values()])
+      return { imported, workflows }
+    }
+    case 'workflowRun':
+      return triggerLocalWorkflow(data?.id, {
+        params: data?.params || {},
+        voice: data?.voice === true,
+        source: 'ui',
+      })
+    case 'workflowDisambiguate':
+      local.resolveWorkflowDisambiguation(data?.candidateId)
+      return { ok: true }
+    case 'workflowCancelPending':
+      pendingWorkflowParamReq = null
+      return { ok: true }
     case 'pause':
       local.takeOver()
       break
@@ -158,6 +281,7 @@ async function call(op, data) {
       return local.resume()
     case 'reset':
       local.forget()
+      canSaveLastWorkflow = false
       break
     case 'stop':
       local.stop()
@@ -196,7 +320,7 @@ function refresh() {
           : '在这里试用语音或文字指令，操作仅作用于这张海报。',
   )
   $('home').disabled = active || micOn || $('mic').disabled
-  $('pause').hidden = !cfg.desktop || !['running', 'thinking'].includes(phase)
+  $('pause').hidden = !(cfg.desktop || walkthroughState?.active) || !['running', 'thinking'].includes(phase) || currentKind === 'background-browser'
   $('stop').hidden = !active
   $('stopTts').hidden = !native || !ttsState.speaking
   $('submit').hidden = active && !field.value.trim()
@@ -302,11 +426,110 @@ function refresh() {
   )
 }
 
+function renderBackgroundApproval(approval) {
+  const card = $('backgroundApprovalCard')
+  if (!card) return
+  if (!approval) {
+    card.hidden = true
+    card.replaceChildren()
+    return
+  }
+  card.hidden = false
+  card.replaceChildren()
+  const rows = [
+    [t('目标域名'), approval.domain],
+    [t('入口地址'), approval.entryUrl],
+    [t('查询词'), approval.query],
+    [t('只读范围'), t('独立无登录临时浏览器 · 仅限当前批准域名 · 禁止提交、下载、弹窗和登录')],
+  ]
+  for (const [label, value] of rows) {
+    const row = document.createElement('div')
+    row.className = 'bgRow'
+    const key = document.createElement('span')
+    key.className = 'bgKey'
+    key.textContent = label
+    const val = document.createElement('span')
+    val.className = 'bgVal'
+    val.textContent = String(value || '')
+    row.append(key, val)
+    card.append(row)
+  }
+}
+
+function renderBackgroundResult(result) {
+  const card = $('backgroundResultCard')
+  if (!card) return
+  if (!result) {
+    card.hidden = true
+    card.replaceChildren()
+    return
+  }
+  const labels = {
+    matched: t('已核验命中'),
+    no_results: t('无匹配结果'),
+    unrelated: t('内容无关'),
+    blocked: t('已安全拦截'),
+    timeout: t('检索超时'),
+  }
+  card.hidden = false
+  card.dataset.status = result.status || 'unknown'
+  card.replaceChildren()
+
+  const head = document.createElement('div')
+  head.className = 'bgResultHead'
+  const pill = document.createElement('span')
+  pill.className = 'bgStatusPill'
+  pill.dataset.status = result.status || 'unknown'
+  pill.textContent = labels[result.status] || String(result.status || '')
+  const meta = document.createElement('span')
+  meta.className = 'bgMeta'
+  meta.textContent = [result.domain, result.query].filter(Boolean).join(' · ')
+  meta.title = meta.textContent
+  head.append(pill, meta)
+  card.append(head)
+
+  if (Array.isArray(result.sources) && result.sources.length > 0) {
+    const allowLoopbackHttp = Boolean(cfg.backgroundBrowserAllowLoopback)
+    const safeSources = result.sources.filter(
+      (src) => src?.url && isSafeVerifiedSourceUrl(src.url, { allowLoopbackHttp }),
+    )
+    if (safeSources.length > 0) {
+      const list = document.createElement('div')
+      list.className = 'bgSources'
+      const label = document.createElement('div')
+      label.className = 'bgSourcesTitle'
+      label.textContent = t('已核验来源链接')
+      list.append(label)
+      for (const src of safeSources) {
+        const btn = document.createElement('button')
+        btn.type = 'button'
+        btn.className = 'bgSourceLink'
+        btn.title = src.url
+        const titleSpan = document.createElement('span')
+        titleSpan.className = 'bgSourceTitle'
+        titleSpan.textContent = src.title || src.url
+        const urlSpan = document.createElement('span')
+        urlSpan.className = 'bgSourceUrl'
+        urlSpan.textContent = src.url
+        btn.append(titleSpan, urlSpan)
+        btn.onclick = () => {
+          if (!isSafeVerifiedSourceUrl(src.url, { allowLoopbackHttp: Boolean(cfg.backgroundBrowserAllowLoopback) })) return
+          call('openVerifiedSource', src.url).catch(report)
+        }
+        list.append(btn)
+      }
+      card.append(list)
+    }
+  }
+}
+
 function render(state) {
   clearTimeout(hideTimer)
   clearInterval(countdownTimer)
   countdownTimer = null
   phase = state.phase
+  walkthroughState = state.walkthrough?.active ? state.walkthrough : null
+  currentKind = state.kind || ''
   // The first fresh desktop frame must mask the same panel bounds as the
   // draft. Reserve any previous report's height before replacing its DOM.
   if (
@@ -331,39 +554,123 @@ function render(state) {
   }
   if (review || phase === 'error') clearVoiceHints()
   $('feedback').dataset.phase = phase
-  $('feedback').hidden = compactVoice || !state.text
+  $('feedback').dataset.walkthrough = state.walkthrough?.status || ''
+  $('feedback').hidden = compactVoice || (!state.text && !state.backgroundResult)
   if (state.text) {
-    const prefix =
-      (en
-        ? {
-            done: state.report?.requests.length ? 'Model reply  ·  ' : '',
-            thinking: 'Observing  ·  ',
-            review: 'Review  ·  ',
-            running: 'Acting  ·  ',
-          }
-        : {
-            done: state.report?.requests.length ? '模型回复  ·  ' : '',
-            thinking: '正在观察  ·  ',
-            review: '请确认  ·  ',
-            running: '执行中  ·  ',
-          })[phase] || ''
+    const wt = state.walkthrough
+    let prefix = ''
+    if (wt?.status === 'guiding') {
+      const stepNum = Number.isInteger(wt.stepNumber) && wt.stepNumber > 0 ? wt.stepNumber : 1
+      prefix = pick(`Step ${stepNum}  ·  `, `第 ${stepNum} 步  ·  `, `Paso ${stepNum}  ·  `)
+    } else if (wt?.status === 'observing') {
+      prefix = pick('Guide  ·  ', '引导观察  ·  ', 'Guía  ·  ')
+    } else if (wt?.status === 'paused') {
+      prefix = pick('Guide paused  ·  ', '引导已暂停  ·  ', 'Guía en pausa  ·  ')
+    } else if (wt?.status === 'complete') {
+      prefix = pick('Guide complete  ·  ', '引导完成  ·  ', 'Guía completada  ·  ')
+    } else {
+      prefix =
+        (en
+          ? {
+              done: state.report?.requests.length ? 'Model reply  ·  ' : '',
+              thinking: 'Observing  ·  ',
+              review: 'Review  ·  ',
+              running: state.kind === 'background-browser' ? '' : 'Acting  ·  ',
+            }
+          : {
+              done: state.report?.requests.length ? '模型回复  ·  ' : '',
+              thinking: '正在观察  ·  ',
+              review: '请确认  ·  ',
+              running: state.kind === 'background-browser' ? '' : '执行中  ·  ',
+            })[phase] || ''
+    }
     $('status').textContent = prefix + t(state.text)
     $('status').title = state.text
+  }
+  const wtMeta = $('walkthroughMeta')
+  if (wtMeta) {
+    const wt = state.walkthrough
+    if (wt?.active) {
+      wtMeta.hidden = false
+      const metaText =
+        wt.status === 'guiding'
+          ? t('请你操作 — 等待界面变化确认')
+          : wt.status === 'paused'
+            ? t('已暂停 — 准备好后点击「继续引导」')
+            : t('只读观察中 — 不会控制鼠标或键盘')
+      wtMeta.textContent = wt.escapeUnavailable ? t('全局 Esc 不可用，请点击停止或在面板内按 Esc') : metaText
+      wtMeta.title = wtMeta.textContent
+    } else {
+      wtMeta.hidden = true
+      wtMeta.textContent = ''
+    }
   }
   const badge = $('approvedApp')
   badge.hidden = !state.approvedApp
   badge.textContent = state.approvedApp ? t('已允许连续输入') + ' · ' + state.approvedApp : ''
   badge.title = badge.textContent
+  renderBackgroundResult(state.backgroundResult || null)
   $('review').hidden = !review
   $('messageRecipient').hidden = !review || !state.messageReview
   if ($('messageRecipient').hidden) $('messageRecipient').textContent = ''
-  $('resume').hidden = phase !== 'paused'
+  renderBackgroundApproval(review ? state.backgroundApproval || null : null)
+  const resumeLabel = $('resumeLabel')
+  if (resumeLabel) resumeLabel.textContent = t(walkthroughState?.active ? '继续引导' : '继续执行')
+  const disambigCandidates =
+    phase === 'paused' && Array.isArray(state.workflowPause?.candidates) && state.workflowPause.candidates.length
+      ? state.workflowPause.candidates
+      : null
+  const disambigBox = $('wfDisambig')
+  if (disambigBox) {
+    disambigBox.hidden = !disambigCandidates
+    if (disambigCandidates) {
+      $('wfDisambigHint').textContent = t('找到多个同名控件，请选择要操作的目标后再继续：')
+      const listEl = $('wfDisambigList')
+      listEl.replaceChildren()
+      for (const c of disambigCandidates) {
+        const btn = document.createElement('button')
+        btn.type = 'button'
+        btn.className = 'outline'
+        btn.dataset.candidateId = c.id
+        const parts = [c.name || c.id]
+        if (c.role) parts.push(c.role)
+        if (c.context) parts.push(c.context)
+        btn.textContent = parts.join(' · ')
+        btn.onclick = () => call('workflowDisambiguate', { candidateId: c.id }).catch(report)
+        listEl.append(btn)
+      }
+    } else {
+      $('wfDisambigList').replaceChildren()
+    }
+  }
+  if (phase === 'done') {
+    canSaveLastWorkflow = Boolean(state.canSaveWorkflow)
+  }
+  if ($('saveWorkflowBtn')) {
+    $('saveWorkflowBtn').hidden = !(phase === 'done' && canSaveLastWorkflow)
+  }
+  if ($('wfNewFromLast')) {
+    $('wfNewFromLast').disabled = !canSaveLastWorkflow
+  }
+  $('resume').hidden = phase !== 'paused' || Boolean(disambigCandidates)
   $('dismiss').hidden = review || ['paused', 'running', 'thinking'].includes(phase)
   if (review) {
     const ms = state.countdownMs > 0 ? state.countdownMs : 0
     const groupedLabel = state.kind === 'click' ? '确认点击并允许输入' : '允许连续输入'
-    $('allow').textContent = t(state.messageReview ? '确认发送' : state.taskReview ? groupedLabel : ms ? '立即执行' : '确认执行')
-    if (state.messageReview) {
+    $('allow').textContent = t(
+      state.backgroundApproval
+        ? '确认后台检索'
+        : state.messageReview
+          ? '确认发送'
+          : state.taskReview
+            ? groupedLabel
+            : ms
+              ? '立即执行'
+              : '确认执行',
+    )
+    if (state.backgroundApproval) {
+      $('why').textContent = t(state.review || '将在独立无登录临时浏览器中只读检索。')
+    } else if (state.messageReview) {
       const { recipient, text } = state.messageReview
       $('messageRecipient').textContent = t('收件人') + ' · ' + recipient
       $('why').textContent = text
@@ -389,7 +696,7 @@ function render(state) {
   }
   reviewId = state.id
   if (review && launch?.isTrialActive()) feedback.scrollIntoView({ block: 'nearest' })
-  if (!state.report?.requests.length && ['done', 'idle'].includes(phase) && state.text?.length < 28)
+  if (!state.backgroundResult && !state.report?.requests.length && ['done', 'idle'].includes(phase) && state.text?.length < 28)
     hideTimer = setTimeout(() => {
       if (!$('activity').open) $('feedback').hidden = true
     }, 5000)
@@ -481,7 +788,7 @@ function clearAxDockReservation() {
 // Reserve enough height in the floating dock for review controls before the
 // first AX capture so review/checking/running never resize or shift the panel.
 function reserveAxDock() {
-  if (!cfg.desktop || !cfg.axTree || settingsOpen) {
+  if (!cfg.desktop || !(cfg.axTree || cfg.localAx) || settingsOpen) {
     clearAxDockReservation()
     return
   }
@@ -511,7 +818,7 @@ function reserveAxDock() {
   dismiss.hidden = true
   resume.hidden = true
   activity.hidden = true
-  status.textContent = en ? 'Review  ·  Click (500, 500)' : '请确认  ·  点击 (500, 500)'
+  status.textContent = pick('Review  ·  Click (500, 500)', '请确认  ·  点击 (500, 500)', 'Revisar  ·  Clic (500, 500)')
   why.textContent = t('请检查执行目标和内容。')
   const fbHeight = Math.ceil(feedback.getBoundingClientRect().height)
   const dockHeight = Math.ceil(dock.getBoundingClientRect().height)
@@ -557,16 +864,17 @@ function configure(settings) {
     (cfg.region ? screenName + ' · ' + t('工作区') + ' ' + cfg.region.width + '×' + cfg.region.height : screenName) +
     '  ·  ' +
     $('model').textContent +
-    (cfg.axTree ? '  ·  AX' : cfg.localAx ? (en ? '  ·  Local AX' : '  ·  本地 AX') : '') +
-    (cfg.dryRun ? (en ? '  ·  Dry-run' : '  ·  预演') : '') +
-    (cfg.guide ? (en ? '  ·  Guide only' : '  ·  仅标注') : '')
+    (cfg.axTree ? '  ·  AX' : cfg.localAx ? pick('  ·  Local AX', '  ·  本地 AX', '  ·  AX local') : '') +
+    (cfg.dryRun ? pick('  ·  Dry-run', '  ·  预演', '  ·  Previsualización') : '') +
+    (cfg.guide ? pick('  ·  Guide only', '  ·  仅标注', '  ·  Solo guía') : '')
   $('scope').title = $('scope').textContent
   $('prompt').value = ''
   $('ink').replaceChildren()
   closeSettings()
+  closeWorkflowsPanel()
   render({ phase: 'idle' })
   refreshLive()
-  if (cfg.desktop && cfg.axTree) reserveAxDock()
+  if (cfg.desktop && (cfg.axTree || cfg.localAx)) reserveAxDock()
   launch?.onTrialConfigured?.(cfg)
   const inTrial = Boolean(launch?.isTrialActive?.())
   if (!inTrial && (cfg.desktop || leaving)) launch?.show(leaving && desktopFromLaunch && cfg.mode === 'local', 'desktop')
@@ -612,7 +920,7 @@ function notice() {
   $('displayBox').hidden = !desktop || !Array.isArray(caps.displays)
   $('regionBox').hidden = !desktop || missingDisplay
   $('fullScreen').hidden = !region
-  $('regionLabel').textContent = region ? region.width + ' × ' + region.height : en ? `Full ${screenName}` : `整个${screenName}`
+  $('regionLabel').textContent = region ? region.width + ' × ' + region.height : pick(`Full ${screenName}`, `整个${screenName}`, `Toda ${screenName}`)
   $('moveTakeoverBox').hidden = !desktop || $('guide').checked
   $('preferences').hidden = mode === 'local'
   $('verifyGoalBox').hidden = !native || !model?.textOnly || !caps.goalVerifier || $('guide').checked
@@ -631,6 +939,7 @@ function notice() {
   $('axBox').hidden = !axPlatformReady
   if (!canAx) $('axTree').checked = false
   $('axTree').disabled = !canAx
+  $('backgroundBrowserBox').hidden = !native || !caps.backgroundBrowser?.supported
   const axEnabled = canAx && $('axTree').checked
   if (axEnabled) {
     $('prelocate').checked = false
@@ -683,7 +992,7 @@ function notice() {
             : mode === 'valen'
               ? 'Valen-Decision (' + endpoint + ')'
               : mode === 'codex'
-                ? en ? 'OpenAI (Codex CLI)' : 'OpenAI（Codex CLI）'
+                ? pick('OpenAI (Codex CLI)', 'OpenAI（Codex CLI）', 'OpenAI (Codex CLI)')
                 : model.ollamaCloud ? 'Ollama Cloud (' + endpoint + ')' : endpoint
     if (model.textOnly) {
       const data = desktop
@@ -705,12 +1014,12 @@ function notice() {
               recipient +
               ') receives screenshots of ' +
               area +
-              ', instructions and recent actions. Speech is transcribed locally. Failures never fall back to cloud services.'
+              ', locally transcribed instruction text and recent actions. Microphone audio stays local and is never uploaded. Failures never fall back to cloud services.'
           : '本机服务（' +
               recipient +
               '）接收' +
               area +
-              '的截图、指令和近期操作。语音在本机转写。失败时不回退到云端。',
+              '的截图、本机转写后的指令文字和近期操作；麦克风音频留在本机，永不外发。失败时不回退到云端。',
       )
       parts.push(t('请确认该服务在本机推理，服务本身可能转发数据。'))
       if (axEnabled) parts.push(axDisclosure(caps, { modelName: model.model, endpoint: recipient, area }))
@@ -719,10 +1028,14 @@ function notice() {
         en
           ? 'Each step sends a screenshot of ' +
               area +
-              ', instructions and recent actions to ' +
+              ', locally transcribed instruction text and recent actions to ' +
               recipient +
-              '. Speech is transcribed locally.'
-          : '每轮会向 ' + recipient + ' 发送' + area + '的截图、指令和近期操作。语音在本机转写。',
+              '. Microphone audio stays local and is never uploaded.'
+          : '每轮会向 ' +
+              recipient +
+              ' 发送' +
+              area +
+              '的截图、本机转写后的指令文字和近期操作；麦克风音频留在本机，永不外发。',
       )
       if (axEnabled) parts.push(axDisclosure(caps, { modelName: model.model, endpoint: recipient, area }))
     }
@@ -792,8 +1105,14 @@ function notice() {
         ? 'Pointer targets stay in the selection. Keyboard input still goes to the focused window.'
         : '仅在选区内定位指针。键盘输入仍由焦点窗口接收。',
     )
+  if (!$('backgroundBrowserBox').hidden && $('backgroundBrowser').checked)
+    parts.push(pick(
+      'Approve each background search before it connects. Try “Background search example.com for release notes”.',
+      '每次后台检索都会先询问你。示例：“后台搜索 example.com 版本说明”。',
+      'Aprueba cada búsqueda en segundo plano antes de conectarte. Prueba “Background search example.com for notas de versión”.',
+    ))
   $('notice').textContent = missingDisplay
-    ? (en ? 'Select a display to continue.' : '请重新选择要共享的屏幕。')
+    ? pick('Select a display to continue.', '请重新选择要共享的屏幕。', 'Selecciona una pantalla para continuar.')
     : parts.join(' ')
   $('apply').textContent =
     model && !model.textOnly
@@ -810,6 +1129,7 @@ function notice() {
 
 function showSettings(desktop = cfg.desktop) {
   launch?.stopCheck()
+  if (workflowsOpen) closeWorkflowsPanel()
   if (settingsOpen) return closeSettings()
   if (pttController.isActive()) void pttController.cancel('open-settings')
   settingsReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -850,7 +1170,9 @@ function showSettings(desktop = cfg.desktop) {
   $('continuous').checked = cfg.continuous === true && vision
   $('localAx').checked = cfg.localAx === true && desktop === cfg.desktop
   $('axTree').checked = cfg.axTree === true && desktop === cfg.desktop
+  $('backgroundBrowser').checked = cfg.backgroundBrowser === true
   notice()
+  if (caps.platform === 'darwin') launch?.permissions()
   refreshMicDevices()
 }
 function closeSettings(restoreFocus = false) {
@@ -866,17 +1188,295 @@ function closeSettings(restoreFocus = false) {
   $('providerKeyDetect').replaceChildren()
   $('connectionError').hidden = true
   $('settings').hidden = true
-  if (cfg.desktop && cfg.axTree) reserveAxDock()
+  if (cfg.desktop && (cfg.axTree || cfg.localAx)) reserveAxDock()
   if (restoreFocus && settingsReturnFocus && !settingsReturnFocus.hidden && document.contains(settingsReturnFocus)) {
     settingsReturnFocus.focus({ preventScroll: true })
   }
   settingsReturnFocus = null
 }
+function clearWorkflowMessages() {
+  $('wfError').hidden = true
+  $('wfError').textContent = ''
+  $('wfNotice').hidden = true
+  $('wfNotice').textContent = ''
+}
+
+function showWorkflowError(err) {
+  $('wfNotice').hidden = true
+  $('wfError').textContent = t(err?.message || String(err))
+  $('wfError').hidden = false
+}
+
+function showWorkflowNotice(msg) {
+  $('wfError').hidden = true
+  $('wfNotice').textContent = t(msg)
+  $('wfNotice').hidden = false
+}
+
+function setWorkflowView(view) {
+  $('wfListView').hidden = view !== 'list'
+  $('wfEditorView').hidden = view !== 'editor'
+  $('wfParamView').hidden = view !== 'params'
+  $('wfJsonView').hidden = view !== 'json'
+}
+
+function renderWorkflowList() {
+  const listEl = $('wfList')
+  listEl.replaceChildren()
+  $('wfEmpty').hidden = workflows.length > 0
+  $('wfExportAll').disabled = workflows.length === 0
+  $('wfNewFromLast').disabled = !canSaveLastWorkflow
+  for (const wf of workflows) {
+    const card = document.createElement('div')
+    card.className = 'wfCard'
+    card.dataset.workflowId = wf.id
+    const head = document.createElement('div')
+    head.className = 'wfCardHead'
+    const title = document.createElement('strong')
+    title.textContent = wf.name
+    head.append(title)
+    const meta = document.createElement('div')
+    meta.className = 'wfMeta'
+    const stepChip = document.createElement('span')
+    stepChip.className = 'wfChip'
+    const count = wf.steps.length
+    stepChip.textContent = pick(`${count} step${count === 1 ? '' : 's'}`, `${count} 步`, `${count} paso${count === 1 ? '' : 's'}`)
+    meta.append(stepChip)
+    for (const p of wf.params || []) {
+      const chip = document.createElement('span')
+      chip.className = 'wfChip'
+      chip.textContent = `{{${p.name}}}`
+      meta.append(chip)
+    }
+    const actions = document.createElement('div')
+    actions.className = 'wfCardActions'
+    const runBtn = document.createElement('button')
+    runBtn.type = 'button'
+    runBtn.className = 'solid'
+    runBtn.dataset.wfAction = 'run'
+    runBtn.textContent = t('运行')
+    runBtn.onclick = () => {
+      clearWorkflowMessages()
+      call('workflowRun', { id: wf.id, source: 'ui' })
+        .then((res) => {
+          if (res?.status === 'started') closeWorkflowsPanel()
+        })
+        .catch(showWorkflowError)
+    }
+    const editBtn = document.createElement('button')
+    editBtn.type = 'button'
+    editBtn.className = 'outline'
+    editBtn.dataset.wfAction = 'edit'
+    editBtn.textContent = t('编辑')
+    editBtn.onclick = () => openWorkflowEditor({ workflow: structuredClone(wf), warnings: [] }, true)
+    const exportBtn = document.createElement('button')
+    exportBtn.type = 'button'
+    exportBtn.className = 'outline'
+    exportBtn.dataset.wfAction = 'export'
+    exportBtn.textContent = t('导出')
+    exportBtn.onclick = async () => {
+      clearWorkflowMessages()
+      try {
+        const json = await call('workflowExport', [wf.id])
+        openWorkflowJsonView('export', json)
+      } catch (e) {
+        showWorkflowError(e)
+      }
+    }
+    const delBtn = document.createElement('button')
+    delBtn.type = 'button'
+    delBtn.dataset.wfAction = 'delete'
+    delBtn.textContent = t('删除')
+    delBtn.onclick = async () => {
+      clearWorkflowMessages()
+      try {
+        const res = await call('workflowDelete', wf.id)
+        if (Array.isArray(res?.workflows)) workflows = res.workflows
+        renderWorkflowList()
+      } catch (e) {
+        showWorkflowError(e)
+      }
+    }
+    actions.append(runBtn, editBtn, exportBtn, delBtn)
+    card.append(head, meta, actions)
+    listEl.append(card)
+  }
+}
+
+function renderEditorParamsAndSteps() {
+  if (!editingWorkflow) return
+  const paramsList = $('wfParamsList')
+  paramsList.replaceChildren()
+  if (!editingWorkflow.params?.length) {
+    const p = document.createElement('p')
+    p.className = 'wfMuted'
+    p.textContent = t('无参数')
+    paramsList.append(p)
+  } else {
+    editingWorkflow.params.forEach((param, idx) => {
+      const row = document.createElement('div')
+      row.className = 'wfParamRow'
+      const label = document.createElement('strong')
+      label.textContent = `{{${param.name}}}`
+      const defInput = document.createElement('input')
+      defInput.type = 'text'
+      defInput.value = param.defaultValue || ''
+      defInput.placeholder = t('默认值可选')
+      defInput.dataset.paramDefault = param.name
+      defInput.oninput = () => {
+        editingWorkflow.params[idx].defaultValue = defInput.value
+      }
+      row.append(label, defInput)
+      paramsList.append(row)
+    })
+  }
+  const stepsList = $('wfStepsList')
+  stepsList.replaceChildren()
+  editingWorkflow.steps.forEach((step, idx) => {
+    const row = document.createElement('div')
+    row.className = 'wfStepRow'
+    const head = document.createElement('div')
+    head.className = 'wfStepHead'
+    const title = document.createElement('span')
+    const posText = step.relativePos ? ` (${step.relativePos.x}, ${step.relativePos.y})` : ''
+    title.textContent = `${idx + 1}. ${step.name}${step.role ? ' · ' + step.role : ''}${posText}`
+    const delBtn = document.createElement('button')
+    delBtn.type = 'button'
+    delBtn.textContent = t('移除步骤')
+    delBtn.disabled = editingWorkflow.steps.length <= 1
+    delBtn.onclick = () => {
+      editingWorkflow.steps.splice(idx, 1)
+      renderEditorParamsAndSteps()
+    }
+    head.append(title, delBtn)
+    const grid = document.createElement('div')
+    grid.className = 'wfStepGrid'
+    const addInput = (fieldKey, placeholder) => {
+      const inp = document.createElement('input')
+      inp.type = 'text'
+      inp.value = step[fieldKey] ?? ''
+      inp.placeholder = t(placeholder)
+      inp.dataset.stepField = fieldKey
+      inp.oninput = () => {
+        if (inp.value) step[fieldKey] = inp.value
+        else delete step[fieldKey]
+      }
+      grid.append(inp)
+    }
+    addInput('target', '目标控件')
+    addInput('context', '父面板上下文')
+    addInput('expectedEffect', '预期效果')
+    if (step.name === 'type') addInput('text', '输入文本')
+    row.append(head, grid)
+    stepsList.append(row)
+  })
+}
+
+function openWorkflowEditor(draftResult, isEdit = false) {
+  if (!draftResult?.workflow) return
+  if (settingsOpen) closeSettings()
+  workflowsOpen = true
+  $('workflowsPanel').hidden = false
+  clearWorkflowMessages()
+  editingWorkflow = structuredClone(draftResult.workflow)
+  $('wfEditorTitle').textContent = t(isEdit ? '编辑工作流' : '保存工作流预览')
+  const warnText = Array.isArray(draftResult.warnings) ? draftResult.warnings.join(' ') : ''
+  $('wfEditorWarning').hidden = !warnText
+  $('wfEditorWarning').textContent = warnText
+  $('wfName').value = !isEdit && editingWorkflow.name === '新工作流' ? pick('New workflow', '新工作流', 'Nuevo flujo de trabajo') : editingWorkflow.name || ''
+  $('wfDesc').value = editingWorkflow.description || ''
+  renderEditorParamsAndSteps()
+  setWorkflowView('editor')
+  $('wfName').focus()
+}
+
+function openWorkflowParamPrompt(req) {
+  if (!req?.workflow) return
+  pendingWorkflowParamReq = {
+    workflow: req.workflow,
+    missing: req.missing || [],
+    providedParams: { ...(req.providedParams || {}) },
+    voice: req.voice === true,
+    source: req.source || 'ui',
+  }
+  if (settingsOpen) closeSettings()
+  workflowsOpen = true
+  $('workflowsPanel').hidden = false
+  clearWorkflowMessages()
+  $('wfParamTitle').textContent = `${t('填写工作流参数')} · ${req.workflow.name}`
+  $('wfParamSource').textContent = t(
+    req.voice
+      ? '来自语音口令触发（将保留语音与工作流安全审批）'
+      : '来自工作流面板或文本指令触发（将保留工作流安全审批）',
+  )
+  const fields = $('wfParamFields')
+  fields.replaceChildren()
+  for (const param of pendingWorkflowParamReq.missing) {
+    const label = document.createElement('label')
+    label.className = 'wfField'
+    label.textContent = `${param.label || param.name} ({{${param.name}}})`
+    const input = document.createElement('input')
+    input.type = 'text'
+    input.required = true
+    input.maxLength = 500
+    input.autocomplete = 'off'
+    input.dataset.wfParam = param.name
+    input.value = pendingWorkflowParamReq.providedParams[param.name] || ''
+    label.append(input)
+    fields.append(label)
+  }
+  setWorkflowView('params')
+  fields.querySelector('input')?.focus()
+}
+
+function openWorkflowJsonView(mode, initialJson = '') {
+  if (settingsOpen) closeSettings()
+  workflowsOpen = true
+  $('workflowsPanel').hidden = false
+  clearWorkflowMessages()
+  $('wfJsonArea').value = initialJson
+  $('wfJsonArea').readOnly = mode === 'export'
+  $('wfJsonCopy').hidden = mode !== 'export'
+  $('wfJsonImportSubmit').hidden = mode !== 'import'
+  setWorkflowView('json')
+  $('wfJsonArea').focus()
+}
+
+async function openWorkflowsPanel(view = 'list') {
+  if (settingsOpen) closeSettings()
+  workflowsOpen = true
+  $('workflowsPanel').hidden = false
+  clearWorkflowMessages()
+  try {
+    const list = await call('workflowList')
+    if (Array.isArray(list)) workflows = list
+  } catch (e) {
+    showWorkflowError(e)
+  }
+  renderWorkflowList()
+  setWorkflowView(view)
+}
+
+function closeWorkflowsPanel(restoreFocus = false) {
+  workflowsOpen = false
+  editingWorkflow = null
+  if (pendingWorkflowParamReq) {
+    pendingWorkflowParamReq = null
+    call('workflowCancelPending').catch(() => {})
+  }
+  clearWorkflowMessages()
+  $('wfParamFields').replaceChildren()
+  $('wfJsonArea').value = ''
+  $('workflowsPanel').hidden = true
+  if (restoreFocus) field.focus({ preventScroll: true })
+}
+
 function submit(value) {
   if (!value.trim()) return
   retryHint = ''
   field.value = ''
   closeSettings()
+  if (workflowsOpen) closeWorkflowsPanel()
   refresh()
   call('submit', value).catch(report)
 }
@@ -1046,6 +1646,7 @@ async function reply({ id, op, value }) {
     let result
     if (op === 'bounds') result = bounds()
     else if (op === 'controls') result = canvasControls()
+    else if (op === 'stopLiveAudio') result = liveAudio.stopPlayback(value)
     else if (op === 'perform') {
       acting = new AbortController()
       await perform(value.action, value, acting.signal)
@@ -1222,6 +1823,12 @@ function event(op, data) {
       $('voiceStage').textContent = t(stage) || ''
       break
     }
+    case 'walkthroughMark': {
+      if (!cfg.desktop && data && ['mark', 'arrow', 'draw', 'clear'].includes(data.name)) {
+        ink($('ink'), data)
+      }
+      break
+    }
     case 'voicePreview': {
       const layer = $('ink')
       if (data?.name === 'clearPreview') ink(layer, data)
@@ -1255,7 +1862,7 @@ function event(op, data) {
       refreshUpdate(data)
       break
     case 'liveState':
-      liveState = data || { state: 'disconnected', ready: false, screenSharing: false, speaking: false, micActive: false }
+      liveState = data || { provider: null, state: 'disconnected', ready: false, screenSharing: false, speaking: false, micActive: false }
       if (!liveState.ready) {
         blockedAudioTurn = ''
         liveAudio.stop()
@@ -1272,7 +1879,10 @@ function event(op, data) {
         data.turnId === liveState.turnId &&
         `${data.sessionId || ''}:${data.turnId || ''}` !== blockedAudioTurn
       ) {
-        liveAudio.enqueue(data)
+        if (!liveAudio.enqueue(data) && data.playbackSeq != null) {
+          const { sessionId, turnId, playbackSeq } = data
+          call('livePlaybackEnded', { sessionId, turnId, playbackSeq }).catch(report)
+        }
       }
       break
     case 'liveAudioStop':
@@ -1283,7 +1893,8 @@ function event(op, data) {
       break
     case 'liveTranscript':
       if (liveState.ready && data?.text && phase !== 'review') {
-        const prefix = data.role === 'user' ? (en ? 'Live you · ' : '实时语音 · ') : (en ? 'Live · ' : 'Gemini Live · ')
+        const engineName = (data.provider || liveState.provider) === 'openai' ? 'OpenAI Realtime' : 'Gemini Live'
+        const prefix = data.role === 'user' ? pick('Live you · ', '实时语音 · ', 'Live tú · ') : `${engineName} · `
         $('feedback').hidden = false
         $('feedback').dataset.phase = phase === 'idle' ? 'done' : phase
         $('status').textContent = prefix + data.text
@@ -1294,6 +1905,13 @@ function event(op, data) {
       refreshLive()
       if (settingsOpen) notice()
       launch?.refresh(caps)
+      break
+    case 'workflowsChanged':
+      workflows = Array.isArray(data) ? data : []
+      if (workflowsOpen) renderWorkflowList()
+      break
+    case 'workflowParamsNeeded':
+      openWorkflowParamPrompt(data)
       break
   }
 }
@@ -1317,22 +1935,44 @@ if (native) {
   document.body.classList.add('native', 'starting')
   document.querySelector('.traffic').hidden = false
   native.listen(event)
-  caps = await call('boot', en ? 'en' : 'zh')
+  caps = await call('boot', lang)
   speechWarmup = caps.speechWarmup !== false && !caps.speechWarmupDisabledByEnv
+  if (caps.speechPack) speechPack = caps.speechPack
+  if (caps.speechLanguage) speechLanguage = caps.speechLanguage
   if (caps.tts) ttsState = { ...ttsState, ...caps.tts }
   const savedTts = localStorage.getItem('ttsEnabled') === 'on'
   const savedHeadphones = localStorage.getItem('ttsHeadphones') === 'on'
   const savedWarmupOff = localStorage.getItem('speechWarmup') === 'off'
-  if (savedTts || savedHeadphones || savedWarmupOff) {
+  const savedSpeechPack = localStorage.getItem('speechPack')
+  const savedSpeechLang = localStorage.getItem('speechLanguage')
+  const bootSpeechPack = caps.speechPack || 'zh-en'
+  const bootSpeechLang = caps.speechLanguage || (en ? 'en' : 'zh')
+  if (savedSpeechPack === 'zh-en' || savedSpeechPack === 'multilingual') speechPack = savedSpeechPack
+  if (['zh', 'en', 'bn', 'hi', 'auto'].includes(savedSpeechLang)) speechLanguage = savedSpeechLang
+  if (['bn', 'hi', 'auto'].includes(speechLanguage)) speechPack = 'multilingual'
+  if (
+    savedTts ||
+    savedHeadphones ||
+    savedWarmupOff ||
+    speechPack !== bootSpeechPack ||
+    speechLanguage !== bootSpeechLang
+  ) {
     speechWarmup = !savedWarmupOff && !caps.speechWarmupDisabledByEnv
     const synced = await call('setSpeechPrefs', {
       speechWarmup,
       ttsEnabled: savedTts,
       ttsHeadphones: savedHeadphones,
-      language: en ? 'en' : 'zh',
+      speechPack,
+      speechLanguage,
+      language: lang,
     })
     if (synced?.tts) ttsState = { ...ttsState, ...synced.tts }
     if (typeof synced?.speechWarmup === 'boolean') speechWarmup = synced.speechWarmup
+    if (typeof synced?.voice === 'boolean') caps.voice = synced.voice
+    if ('voiceSource' in (synced ?? {})) caps.voiceSource = synced.voiceSource
+    if (synced?.speechPack) speechPack = caps.speechPack = synced.speechPack
+    if (synced?.speechLanguage) speechLanguage = caps.speechLanguage = synced.speechLanguage
+    if (Array.isArray(synced?.speechPacks)) caps.speechPacks = synced.speechPacks
   }
   updateState = caps.updater || null
   mcpBridgeState = caps.mcpBridge || null
@@ -1352,6 +1992,7 @@ if (native) {
   $('computer').hidden = true
   $('mic').hidden = true
   $('target').disabled = true
+  workflows = readLocalWorkflows()
 }
 document.addEventListener('keydown', (e) => {
   if (recordingShortcutSlot) return
@@ -1414,12 +2055,22 @@ document.addEventListener('keydown', (e) => {
     return
   }
   if (e.key === 'Escape') {
+    if (workflowsOpen) {
+      e.preventDefault()
+      closeWorkflowsPanel(true)
+      return
+    }
     if (settingsOpen) {
       e.preventDefault()
       closeSettings(true)
       return
     }
-    // The desktop driver owns the emergency stop, even while the panel has focus.
+    // Guide-only drivers cannot see keystrokes. Keep a focused-panel fallback.
+    if (cfg.desktop && cfg.guide) {
+      e.preventDefault()
+      call('escape').catch(report)
+      return
+    }
     if (cfg.desktop) return
     e.preventDefault()
     if (document.activeElement === field && field.value.length) {
@@ -1455,6 +2106,19 @@ function resetProbe() {
 }
 
 function refreshSpeechPrefs() {
+  $('speechLangBox').hidden = !native
+  $('speechPackBox').hidden = !native
+  $('speechPackNote').hidden = !native
+  if (native) {
+    $('speechLanguage').value = speechLanguage
+    $('speechPack').value = speechPack
+    const engine = speechPack === 'multilingual' ? 'Whisper Base + Silero VAD · 198 MB' : 'Zipformer · 134 MB'
+    $('speechPackNote').textContent = engine + ' · ' + (caps.voice ? t('已就绪') : pick('Not installed', '未安装', 'Sin instalar')) + '. ' + pick(
+      'The mic test and floating bar use the same language. Audio stays on this device. A remote planner may receive transcripts and screenshots.',
+      '麦克风测试和悬浮栏共用识别语言。音频留在本机，转写文字和画面可能发给已连接的远程模型。',
+      'La prueba de micrófono y la barra flotante usan el mismo idioma. El audio se queda en el dispositivo. El modelo remoto puede recibir transcripciones y capturas.',
+    )
+  }
   $('speechWarmupBox').hidden = !native || !caps.voice
   $('speechWarmup').disabled = !!caps.speechWarmupDisabledByEnv
   $('speechWarmup').checked = !!speechWarmup && !caps.speechWarmupDisabledByEnv
@@ -1485,16 +2149,20 @@ function showVoiceProgress() {
 }
 
 function refreshVoice() {
+  refreshSpeechPrefs()
+  const isMulti = speechPack === 'multilingual'
+  caps.speechPack = speechPack
+  caps.speechLanguage = speechLanguage
   launch?.refresh(caps, voiceState)
   const busy = voiceState === 'loading' || voiceState === 'importing'
   const failed = voiceState === 'failed' || voiceState === 'importFailed'
   $('voiceLabel').textContent = caps.voice
-    ? en
-      ? 'Offline speech · Ready'
-      : '离线语音 · 已就绪'
+    ? pick('Offline speech · Ready', '离线语音 · 已就绪', 'Voz sin conexión · Lista')
     : t('离线语音')
   $('downloadVoice').hidden = $('importVoice').hidden = caps.voice || !caps.canInstallVoice
   $('downloadVoice').disabled = $('importVoice').disabled = busy
+  $('launchSpeechLang').disabled = $('launchSpeechPack').disabled = busy
+  $('speechLanguage').disabled = $('speechPack').disabled = busy
   $('downloadVoice').textContent = t(voiceState === 'loading' ? '正在下载…' : voiceState === 'failed' ? '重新下载' : '下载语音包')
   const note = $('voiceNote')
   note.dataset.error = failed ? 'yes' : 'no'
@@ -1505,10 +2173,18 @@ function refreshVoice() {
   else if (failed)
     $('launchVoiceState').textContent = note.textContent = t(voiceError || (voiceState === 'importFailed' ? '导入失败' : '下载失败，请检查网络或镜像后重试'))
   else if (!caps.canInstallVoice) note.textContent = t('请检查语音包路径')
+  else if (isMulti)
+    note.textContent = pick(
+      'Download 198 MB from GitHub or import the Whisper Base .tar.bz2 archive with silero_vad.onnx in the same folder.',
+      '从 GitHub 下载 198 MB，或离线导入 Whisper Base 的 .tar.bz2 归档和同目录下的 silero_vad.onnx。',
+      'Descarga 198 MB de GitHub o importa el archivo .tar.bz2 de Whisper Base con silero_vad.onnx en la misma carpeta.',
+    )
   else
-    note.textContent = en
-      ? 'Download 134 MB from GitHub or import a local .tar.bz2 archive to recognize Mandarin and English locally. Typing works without it.'
-      : '从 GitHub 下载 134 MB，或导入本地 .tar.bz2 离线归档，在本机识别中文和英语。只打字可跳过。'
+    note.textContent = pick(
+      'Download 134 MB from GitHub or import a local .tar.bz2 archive to recognize Mandarin and English locally. Typing works without it.',
+      '从 GitHub 下载 134 MB，或导入本地 .tar.bz2 离线归档，在本机识别中文和英语。只打字可跳过。',
+      'Descarga 134 MB desde GitHub o importa un archivo local .tar.bz2 para voz sin conexión (chino e inglés). Puedes omitirlo si prefieres escribir.',
+    )
 }
 
 function refreshModels() {
@@ -1516,7 +2192,7 @@ function refreshModels() {
   $('mode').querySelector('[value=alternate]')?.remove()
   primary.disabled = !caps.vision
   if (!native) return
-  const label = (profile) => (profile.textOnly ? 'OCR · ' : en ? 'Vision · ' : '视觉 · ') + profile.model
+  const label = (profile) => (profile.textOnly ? 'OCR · ' : pick('Vision · ', '视觉 · ', 'Visión · ')) + profile.model
   primary.textContent = caps.vision ? label(caps) : t('视觉模型')
   if (caps.vision && caps.alternate) primary.after(new Option(label(caps.alternate), 'alternate'))
   for (const provider of ['valen', 'gemini', 'anthropic', 'chat', 'deepseek', 'codex']) {
@@ -1528,16 +2204,14 @@ function refreshModels() {
           ? 'Valen · ' +
             caps.valen.model +
             (caps.valen.endpoint === 'https://api.valen-team.workers.dev'
-              ? en
-                ? ' (Free)'
-                : '（免费）'
+              ? pick(' (Free)', '（免费）', ' (Gratis)')
               : '')
           : provider === 'gemini'
             ? 'Gemini · ' + caps.gemini.model
             : provider === 'anthropic'
               ? 'Claude · ' + caps.anthropic.model
               : provider === 'chat'
-                ? (caps.chat.local ? (en ? 'Local · ' : '本地 · ') : 'Chat · ') + caps.chat.model
+                ? (caps.chat.local ? pick('Local · ', '本地 · ', 'Local · ') : 'Chat · ') + caps.chat.model
                 : provider === 'codex'
                   ? caps.codex.model && caps.codex.model !== 'codex' ? 'Codex · ' + caps.codex.model : 'Codex'
                 : t('DeepSeek 视觉') + ' · ' + caps.deepseek.model
@@ -1625,6 +2299,19 @@ function refreshMcpBridge(next = mcpBridgeState, errorMessage = '') {
   }
 }
 
+function selectedLiveProvider() {
+  if (
+    (liveState.ready || liveState.state === 'connecting') &&
+    (liveState.provider === 'openai' || liveState.provider === 'gemini')
+  ) {
+    return liveState.provider
+  }
+  if (liveProviderChoice === 'openai' || liveProviderChoice === 'gemini') return liveProviderChoice
+  if (caps.geminiLive?.configured) return 'gemini'
+  if (caps.openaiRealtime?.configured) return 'openai'
+  return 'gemini'
+}
+
 function refreshLive() {
   const box = $('liveBox')
   const pill = $('panelLive')
@@ -1633,20 +2320,66 @@ function refreshLive() {
     return
   }
   box.hidden = false
-  const info = caps.geminiLive || { configured: false, model: 'gemini-live-1', endpoint: 'https://generativelanguage.googleapis.com' }
+  const provider = selectedLiveProvider()
+  const isOpenAi = provider === 'openai'
+  const providerSelect = $('liveProvider')
+  if (providerSelect) {
+    providerSelect.value = provider
+    providerSelect.disabled = liveBusy
+  }
+  const info = isOpenAi
+    ? caps.openaiRealtime || {
+        configured: false,
+        model: 'gpt-realtime',
+        voice: 'alloy',
+        endpoint: 'https://api.openai.com',
+      }
+    : caps.geminiLive || {
+        configured: false,
+        model: 'gemini-live-1',
+        endpoint: 'https://generativelanguage.googleapis.com',
+      }
   const connected = liveState.ready === true
   const connecting = liveState.state === 'connecting'
   const sharing = connected && liveState.screenSharing === true
   const speaking = connected && liveState.speaking === true
+  const voiceRow = $('liveVoiceRow')
+  const voiceSelect = $('liveVoice')
+  if (voiceRow && voiceSelect) {
+    voiceRow.hidden = !isOpenAi
+    if (isOpenAi && !liveVoiceTouched && info.voice) {
+      if (![...voiceSelect.options].some((o) => o.value === info.voice)) {
+        const opt = document.createElement('option')
+        opt.value = info.voice
+        opt.textContent = info.voice
+        voiceSelect.appendChild(opt)
+      }
+      voiceSelect.value = info.voice
+    }
+    voiceSelect.disabled = liveBusy || connected || connecting
+  }
+  const keyStatus = $('liveKeyStatus')
+  if (keyStatus) {
+    keyStatus.dataset.ready = info.configured ? 'yes' : 'no'
+    keyStatus.textContent = isOpenAi
+      ? t(info.configured ? '官方 OpenAI 密钥已就绪' : '缺少官方 OpenAI 密钥')
+      : t(info.configured ? 'Gemini 密钥已就绪' : '缺少 Gemini 密钥')
+  }
   const displayId = cfg.displayId ?? cfg.region?.displayId
   const missing = displayId != null && !caps.displays?.some((d) => String(d.id) === String(displayId))
-  const screen = missing ? (en ? 'Display unavailable' : '屏幕不可用') : displayShortName(caps.displays, displayId)
+  const screen = missing ? pick('Display unavailable', '屏幕不可用', 'Pantalla no disponible') : displayShortName(caps.displays, displayId)
   const area = !cfg.desktop ? t('桌面选区') : cfg.region
     ? screen + ' · ' + t('工作区') + ' ' + cfg.region.width + '×' + cfg.region.height
     : screen
-  $('liveDisclosure').textContent = en
-    ? `Off by default. Starting Live Voice streams continuous 16 kHz microphone audio to Google Gemini (${info.endpoint}, ${info.model}); API charges may apply. Screen sharing of ${area} (with the assistant panel masked) stays off unless you enable it separately. Without screen sharing, Live is voice-only and never executes desktop input. Local mode never falls back to cloud Live.`
-    : `默认关闭。开启实时语音后会向 Google Gemini（${info.endpoint}，${info.model}）持续传输 16kHz 麦克风音频，可能产生 API 费用。${area}画面（已遮罩助手面板）需另行开启后才会发送；未开启画面共享时仅语音对话，禁止执行桌面输入。本地模式失败时不会自动切换到云端 Live。`
+  $('liveDisclosure').textContent = isOpenAi
+    ? pick(
+        `Off by default. Starting OpenAI Realtime streams continuous 24 kHz microphone audio to OpenAI (${info.endpoint}, ${info.model}); real-time API charges may apply. Only an explicit official OpenAI API key is accepted (proxies, custom endpoints, ChatGPT sign-in, and third-party keys are excluded). Screen sharing of ${area} (with the assistant panel masked) stays off unless you enable it separately. Without screen sharing, Realtime is voice-only and never executes desktop input. Local mode never falls back to cloud Realtime.`,
+        `默认关闭。开启 OpenAI Realtime 后会向 OpenAI（${info.endpoint}，${info.model}）持续传输 24kHz 麦克风音频，可能产生实时 API 费用。仅使用明确配置的官方 OpenAI API 密钥（不包含代理、自定义端点、ChatGPT 登录或第三方密钥）。${area}画面（已遮罩助手面板）需另行开启后才会发送；未开启画面共享时仅语音对话，禁止执行桌面输入。纯本地模式下绝不隐式外发画面或回退到云端实时语音。`,
+        `Desactivado de forma predeterminada. OpenAI Realtime transmite audio continuo del micrófono a 24 kHz a OpenAI (${info.endpoint}, ${info.model}). Pueden aplicarse cargos de API. Se requiere una clave de API oficial de OpenAI. No se admiten proxies, servidores personalizados, cuentas de ChatGPT ni claves de terceros. La pantalla de ${area} solo se comparte si lo activas por separado y el panel del asistente se oculta. Sin pantalla compartida solo se permite conversar por voz. El modo local nunca cambia automáticamente a la nube.`,
+      )
+    : en
+      ? `Off by default. Starting Live Voice streams continuous 16 kHz microphone audio to Google Gemini (${info.endpoint}, ${info.model}); API charges may apply. Screen sharing of ${area} (with the assistant panel masked) stays off unless you enable it separately. Without screen sharing, Live is voice-only and never executes desktop input. Local mode never falls back to cloud Live.`
+      : `默认关闭。开启实时语音后会向 Google Gemini（${info.endpoint}，${info.model}）持续传输 16kHz 麦克风音频，可能产生 API 费用。${area}画面（已遮罩助手面板）需另行开启后才会发送；未开启画面共享时仅语音对话，禁止执行桌面输入。本地模式失败时不会自动切换到云端 Live。`
   $('liveBadge').textContent = sharing
     ? t('已连接 · 画面共享')
     : connected
@@ -1659,7 +2392,7 @@ function refreshLive() {
     : connected
       ? t('实时语音已连接（仅语音）')
       : connecting
-        ? t('正在连接 Gemini Live…')
+        ? t(isOpenAi ? '正在连接 OpenAI Realtime…' : '正在连接 Gemini Live…')
         : t('未连接')
   const toggle = $('liveVoiceToggle')
   toggle.textContent = t(connected || connecting ? '关闭实时语音' : '开启实时语音')
@@ -1671,13 +2404,15 @@ function refreshLive() {
   screenToggle.disabled = liveBusy || !connected || (!sharing && !canShareScreen)
   const note = $('liveNote')
   if (!info.configured) {
-    note.textContent = t('请先配置 Gemini API 密钥，再开启 Gemini Live。')
+    note.textContent = isOpenAi
+      ? t('请先在模型设置中配置官方 OpenAI API 密钥（不支持代理网关或 ChatGPT 订阅登录），再开启 OpenAI Realtime。')
+      : t('请先配置 Gemini API 密钥，再开启 Gemini Live。')
   } else if (!connected) {
     note.textContent = t('开启实时语音后可语音对话；如需查看画面并执行受控桌面动作，请另行勾选画面共享。')
   } else if (!cfg.desktop) {
     note.textContent = t('当前未开启桌面控制或标注，仅允许语音对话，不会发送画面或执行桌面输入。')
   } else if (missing) {
-    note.textContent = en ? 'Select the display again before sharing.' : '请重新选择屏幕后再共享。'
+    note.textContent = pick('Select the display again before sharing.', '请重新选择屏幕后再共享。', 'Vuelve a elegir la pantalla antes de compartir.')
   } else if (!canShareScreen) {
     note.textContent = t('纯本地模式下禁止开启云端画面共享，请切换到视觉模式或开启仅标注模式。')
   } else if (!sharing) {
@@ -1717,6 +2452,7 @@ function refreshTray() {
   const conflictParts = []
   if (conflicts?.toggle) conflictParts.push(t('切换快捷键冲突'))
   if (conflicts?.voice) conflictParts.push(t('语音快捷键冲突'))
+  if (conflicts?.controlNumbers) conflictParts.push(t('控件编号快捷键冲突'))
   if (conflicts?.globalPtt) conflictParts.push(t('全局按住说话快捷键冲突'))
   if (conflicts?.emergencyStop) conflictParts.push(t('紧急停止快捷键冲突'))
   if (conflictParts.length) {
@@ -1852,7 +2588,7 @@ function refreshUpdate(next = updateState) {
   }
   box.hidden = autoBox.hidden = false
   $('autoUpdate').checked = next.autoCheck !== false
-  $('updateLabel').textContent = (en ? 'Updates · v' : '软件更新 · v') + next.currentVersion
+  $('updateLabel').textContent = pick('Updates · v', '软件更新 · v', 'Actualizaciones · v') + next.currentVersion
   const busy = next.phase === 'checking' || next.phase === 'downloading'
   $('checkUpdate').disabled = busy
   $('checkUpdate').textContent = t(next.phase === 'checking' ? '正在检查…' : '检查更新')
@@ -1862,22 +2598,30 @@ function refreshUpdate(next = updateState) {
   badge.hidden = !actionable || cfg.desktop
   badge.textContent =
     next.phase === 'ready'
-      ? (en ? 'Update v' : '更新 v') + next.latestVersion
-      : (en ? 'New v' : '新版本 v') + next.latestVersion
+      ? pick('Update v', '更新 v', 'Actualizar v') + next.latestVersion
+      : pick('New v', '新版本 v', 'Nueva v') + next.latestVersion
   note.dataset.error = next.phase === 'error' ? 'yes' : 'no'
   if (next.phase === 'downloading') {
     const pct = Number.isFinite(next.progress) ? ` (${next.progress}%)` : ''
-    note.textContent = (en ? `Downloading v${next.latestVersion} and verifying SHA-256…` : `正在下载并校验 v${next.latestVersion}…`) + pct
+    note.textContent = pick(
+      `Downloading v${next.latestVersion} and verifying SHA-256…`,
+      `正在下载并校验 v${next.latestVersion}…`,
+      `Descargando v${next.latestVersion} y verificando SHA-256…`,
+    ) + pct
     note.hidden = false
   } else if (next.phase === 'ready') {
-    note.textContent = en
-      ? `v${next.latestVersion} verified and ready. Restart to finish updating.`
-      : `v${next.latestVersion} 已校验就绪，点击「重启并更新」完成安装。`
+    note.textContent = pick(
+      `v${next.latestVersion} verified and ready. Restart to finish updating.`,
+      `v${next.latestVersion} 已校验就绪，点击「重启并更新」完成安装。`,
+      `v${next.latestVersion} verificada y lista. Reinicia para completar la actualización.`,
+    )
     note.hidden = false
   } else if (next.phase === 'available') {
-    note.textContent = en
-      ? `v${next.latestVersion} is available on GitHub Releases.`
-      : `发现新版本 v${next.latestVersion}，可前往发布页下载更新。`
+    note.textContent = pick(
+      `v${next.latestVersion} is available on GitHub Releases.`,
+      `发现新版本 v${next.latestVersion}，可前往发布页下载更新。`,
+      `v${next.latestVersion} disponible en GitHub Releases.`,
+    )
     note.hidden = false
   } else if (next.phase === 'up-to-date') {
     note.textContent = t('当前已是最新版本')
@@ -1892,6 +2636,7 @@ function refreshUpdate(next = updateState) {
 if (native) {
   launch = createLaunch({
     call,
+    refreshSettings: notice,
     micDevice: () => micDeviceId,
     getCfg: () => cfg,
     closeSettings,
@@ -2019,17 +2764,17 @@ if (native) {
         if (needsConfirm) {
           const button = document.createElement('button')
           button.type = 'button'
-          button.textContent = en ? `Send this key to ${endpoint}` : `确认将密钥发往 ${endpoint}`
+          button.textContent = pick(`Send this key to ${endpoint}`, `确认将密钥发往 ${endpoint}`, `Enviar esta clave a ${endpoint}`)
           button.onclick = () => {
             confirmedSettingsKeyProvider = provider
             renderSettingsKeyDetect()
           }
           box.append(button)
         } else {
-          box.textContent = en ? `Destination confirmed: ${endpoint}` : `已确认密钥接收地址：${endpoint}`
+          box.textContent = pick(`Destination confirmed: ${endpoint}`, `已确认密钥接收地址：${endpoint}`, `Destino confirmado: ${endpoint}`)
         }
       } else if (!box.hidden) {
-        box.textContent = en ? 'Enter a local endpoint first.' : '请先填写本机或内网服务地址。'
+        box.textContent = pick('Enter a local endpoint first.', '请先填写本机或内网服务地址。', 'Ingresa primero una dirección local.')
       }
       syncSettingsKeyLock()
       return
@@ -2211,12 +2956,12 @@ if (native) {
       $('codexCancelPrepare').hidden = !codexPreparing
       if (!info?.installed || info.code === 'codexMissing') {
         statusText.dataset.error = 'no'
-        statusText.textContent = t('未检测到本机官方登录组件。你可以点击下方按钮从官方发布页准备，或离线导入组件包。')
+        statusText.textContent = probeMessage('codexMissing', 'codex') + ' ' + t('也可以在下方下载或离线导入官方登录组件。')
         $('codexPrepBox').hidden = false
       } else if (info?.isolated && info.code === 'codexUnauthenticated') {
         statusText.dataset.error = 'no'
         statusText.textContent =
-          (en ? `Codex CLI ${info.cliVersion} (isolated) · ` : `Codex CLI ${info.cliVersion}（隔离校验通过）· `) +
+          pick(`Codex CLI ${info.cliVersion} (isolated) · `, `Codex CLI ${info.cliVersion}（隔离校验通过）· `, `Codex CLI ${info.cliVersion} (aislado) · `) +
           probeMessage('codexUnauthenticated', 'codex')
         $('codexLogin').hidden = false
         $('codexLogin').textContent = t('登录 ChatGPT 账号')
@@ -2226,7 +2971,7 @@ if (native) {
       } else {
         settingsCodexReady = true
         const plan = info.planType ? ` (${info.planType})` : ''
-        const def = info.defaultModel ? (en ? `, default: ${info.defaultModel}` : `，默认模型：${info.defaultModel}`) : ''
+        const def = info.defaultModel ? pick(`, default: ${info.defaultModel}`, `，默认模型：${info.defaultModel}`, `, modelo predeterminado: ${info.defaultModel}`) : ''
         if (!$('modelId').value && info.defaultModel) $('modelId').placeholder = info.defaultModel
         if (!settingsCodexConfirmed) {
           statusText.dataset.error = 'no'
@@ -2684,6 +3429,27 @@ if (native) {
     $('updateBox').scrollIntoView({ block: 'center' })
     if (!$('applyUpdate').hidden) $('applyUpdate').focus()
   }
+  $('liveProvider').onchange = async () => {
+    const nextProvider = $('liveProvider').value === 'openai' ? 'openai' : 'gemini'
+    liveProviderChoice = nextProvider
+    if (liveState.ready || liveState.state === 'connecting') {
+      liveBusy = true
+      refreshLive()
+      try {
+        liveAudio.stop()
+        endMic()
+        await call('liveStop')
+      } catch (e) {
+        report(e)
+      } finally {
+        liveBusy = false
+      }
+    }
+    refreshLive()
+  }
+  $('liveVoice').onchange = () => {
+    liveVoiceTouched = true
+  }
   $('liveVoiceToggle').onclick = async () => {
     if (liveBusy) return
     liveBusy = true
@@ -2694,7 +3460,12 @@ if (native) {
         endMic()
         await call('liveStop')
       } else {
-        const res = await call('liveStart', { consent: true })
+        const provider = selectedLiveProvider()
+        const res = await call('liveStart', {
+          provider,
+          consent: true,
+          ...(provider === 'openai' ? { voice: $('liveVoice').value || 'alloy' } : {}),
+        })
         if (res?.sampleRate) {
           await openMic(res.sampleRate, {
             deviceId: micDeviceId,
@@ -2736,15 +3507,17 @@ if (native) {
     }
   }
   $('liveInterrupt').onclick = () => {
+    const playedMs = liveAudio.playedMs()
     if (liveState.sessionId && liveState.turnId) blockedAudioTurn = `${liveState.sessionId}:${liveState.turnId}`
     liveAudio.stop()
-    call('liveInterrupt').catch(report)
+    call('liveInterrupt', { playedMs }).catch(report)
   }
   $('panelLive').onclick = () => {
     if (liveState.speaking) {
+      const playedMs = liveAudio.playedMs()
       if (liveState.sessionId && liveState.turnId) blockedAudioTurn = `${liveState.sessionId}:${liveState.turnId}`
       liveAudio.stop()
-      call('liveInterrupt').catch(report)
+      call('liveInterrupt', { playedMs }).catch(report)
       return
     }
     if (!settingsOpen) showSettings()
@@ -2879,34 +3652,65 @@ if (native) {
   window.addEventListener('keyup', (e) => {
     if (pttController.triggerKind() === 'key') void pttController.release('key', e.code)
   })
-  async function syncSpeechPrefs() {
+  async function syncSpeechPrefs({ nextPack, nextLanguage } = {}) {
     speechWarmup = $('speechWarmup').checked && !caps.speechWarmupDisabledByEnv
     const ttsEnabled = $('ttsEnabled').checked
     const ttsHeadphones = ttsEnabled && $('ttsHeadphones').checked
+    if (nextLanguage !== undefined) {
+      speechLanguage = nextLanguage
+      if (['bn', 'hi', 'auto'].includes(speechLanguage)) speechPack = 'multilingual'
+      else if (nextPack === undefined) speechPack = 'zh-en'
+    }
+    if (nextPack !== undefined) {
+      speechPack = nextPack
+      if (speechPack === 'zh-en' && ['bn', 'hi', 'auto'].includes(speechLanguage)) {
+        speechLanguage = en ? 'en' : 'zh'
+      }
+    }
+    if (nextPack !== undefined || nextLanguage !== undefined) {
+      launch?.stopCheck()
+      voiceError = ''
+      voiceState = 'idle'
+      $('launchMirrorOption').hidden = $('mirrorOption').hidden = true
+    }
     try {
       localStorage.setItem('speechWarmup', speechWarmup ? 'on' : 'off')
       localStorage.setItem('ttsEnabled', ttsEnabled ? 'on' : 'off')
       localStorage.setItem('ttsHeadphones', ttsHeadphones ? 'on' : 'off')
+      localStorage.setItem('speechPack', speechPack)
+      localStorage.setItem('speechLanguage', speechLanguage)
     } catch {}
     try {
       const updated = await call('setSpeechPrefs', {
         speechWarmup,
         ttsEnabled,
         ttsHeadphones,
-        language: en ? 'en' : 'zh',
+        speechPack,
+        speechLanguage,
+        language: lang,
       })
       if (updated?.tts) ttsState = { ...ttsState, ...updated.tts }
       if (typeof updated?.speechWarmup === 'boolean') speechWarmup = updated.speechWarmup
+      if (typeof updated?.voice === 'boolean') caps.voice = updated.voice
+      if (updated?.speechPack) speechPack = caps.speechPack = updated.speechPack
+      if (updated?.speechLanguage) speechLanguage = caps.speechLanguage = updated.speechLanguage
+      if (Array.isArray(updated?.speechPacks)) caps.speechPacks = updated.speechPacks
+      if ('voiceSource' in (updated ?? {})) caps.voiceSource = updated.voiceSource
+      if (nextPack !== undefined || nextLanguage !== undefined) voiceState = caps.voice ? 'ready' : 'idle'
     } catch (e) {
       report(e)
     } finally {
-      refreshSpeechPrefs()
+      refreshVoice()
       refresh()
     }
   }
-  $('speechWarmup').onchange = syncSpeechPrefs
-  $('ttsEnabled').onchange = syncSpeechPrefs
-  $('ttsHeadphones').onchange = syncSpeechPrefs
+  $('speechWarmup').onchange = () => syncSpeechPrefs()
+  $('ttsEnabled').onchange = () => syncSpeechPrefs()
+  $('ttsHeadphones').onchange = () => syncSpeechPrefs()
+  $('speechLanguage').onchange = () => syncSpeechPrefs({ nextLanguage: $('speechLanguage').value })
+  $('launchSpeechLang').onchange = () => syncSpeechPrefs({ nextLanguage: $('launchSpeechLang').value })
+  $('speechPack').onchange = () => syncSpeechPrefs({ nextPack: $('speechPack').value })
+  $('launchSpeechPack').onchange = () => syncSpeechPrefs({ nextPack: $('launchSpeechPack').value })
   $('advanced').ontoggle = () => {
     if ($('advanced').open) refreshMicDevices()
   }
@@ -2922,12 +3726,13 @@ if (native) {
     refreshVoice()
     if (settingsOpen) $('voiceNote').scrollIntoView({ block: 'nearest' })
     try {
-      const info = await (mode === 'offline' ? call('importVoice') : call('installVoice', mode))
+      const info = await call(mode === 'offline' ? 'importVoice' : 'installVoice', { mode, pack: speechPack })
       if (info.canceled) {
         voiceState = 'idle'
         return
       }
       caps.voice = info.voice
+      if (info.speechPacks) caps.speechPacks = info.speechPacks
       caps.voiceSource = info.voiceSource ?? caps.voiceSource
       voiceState = info.voice ? 'ready' : 'failed'
       $('launchMirrorOption').hidden = $('mirrorOption').hidden = !info.offerMirrors
@@ -2946,7 +3751,7 @@ if (native) {
 }
 setupLab(
   () => {
-    if (['running', 'thinking'].includes(phase)) call('pause')
+    if (['running', 'thinking'].includes(phase) && !walkthroughState?.active) call('pause')
   },
   (a) => {
     if (native && a) call('anchors', a)
@@ -2972,6 +3777,7 @@ $('apply').onclick = async () => {
       displayId: selectedDisplayId,
       region,
       moveTakeover: !$('moveTakeoverBox').hidden && $('moveTakeover').checked,
+      backgroundBrowser: !$('backgroundBrowserBox').hidden && $('backgroundBrowser').checked,
       localOcr: !$('ocrBox').hidden && $('localOcr').checked,
       quick: $('quick').checked,
       desktop: $('target').value === 'desktop',
@@ -3058,7 +3864,7 @@ $('brain').onchange = () => {
   }
   notice()
 }
-for (const id of ['askPolicy', 'verifyGoal', 'quick']) $(id).onchange = notice
+for (const id of ['askPolicy', 'verifyGoal', 'quick', 'backgroundBrowser']) $(id).onchange = notice
 $('instructions').oninput = notice
 $('guide').onchange = () => {
   $('continuous').checked = false
@@ -3094,7 +3900,7 @@ $('runDemo').onclick = () => {
   const sunset = document.querySelector('.poster').dataset.theme !== 'dusk'
   const theme = t(sunset ? '把配色换成日落' : '把配色换成森林')
   const title = t(sunset ? '把标题改成 Golden Hour' : '把标题改成 Pine Trails')
-  const prompt = [theme, title, t('圈出收藏按钮')].join(en ? ' then ' : '，然后')
+  const prompt = [theme, title, t('圈出收藏按钮')].join(pick(' then ', '，然后', ' y luego '))
   // Use the ordinary local planner and practice cursor. Leave any draft in the input intact.
   call('submit', prompt).catch(report)
 }
@@ -3104,7 +3910,7 @@ $('crop').onclick = async () => {
   try {
     const label = displayShortName(caps.displays, selectedDisplayId)
     const selected = await call('selectRegion', {
-      language: en ? 'en' : 'zh',
+      language: lang,
       displayId: selectedDisplayId,
       label,
     })
@@ -3124,6 +3930,107 @@ $('fullScreen').onclick = () => {
   changeScope()
 }
 $('closeSettings').onclick = () => closeSettings(true)
+for (const id of ['workflowsBtn', 'panelWorkflows']) {
+  $(id).onclick = () => (workflowsOpen ? closeWorkflowsPanel(true) : openWorkflowsPanel('list'))
+}
+$('closeWorkflows').onclick = () => closeWorkflowsPanel(true)
+async function startSaveLastWorkflow() {
+  clearWorkflowMessages()
+  try {
+    const draft = await call('workflowLastDraft')
+    if (!draft) throw Error('没有可保存的最近任务')
+    openWorkflowEditor(draft, false)
+  } catch (e) {
+    if (workflowsOpen) showWorkflowError(e)
+    else report(e)
+  }
+}
+$('wfNewFromLast').onclick = startSaveLastWorkflow
+$('saveWorkflowBtn').onclick = startSaveLastWorkflow
+$('wfCancelEdit').onclick = () => {
+  editingWorkflow = null
+  clearWorkflowMessages()
+  setWorkflowView('list')
+}
+$('wfSaveEdit').onclick = async () => {
+  if (!editingWorkflow) return
+  clearWorkflowMessages()
+  try {
+    editingWorkflow.name = $('wfName').value.trim()
+    editingWorkflow.description = $('wfDesc').value.trim()
+    await call('workflowSave', editingWorkflow)
+    const list = await call('workflowList')
+    if (Array.isArray(list)) workflows = list
+    editingWorkflow = null
+    renderWorkflowList()
+    setWorkflowView('list')
+    showWorkflowNotice('已保存工作流')
+  } catch (e) {
+    showWorkflowError(e)
+  }
+}
+$('wfImportToggle').onclick = () => openWorkflowJsonView('import', '')
+$('wfExportAll').onclick = async () => {
+  clearWorkflowMessages()
+  try {
+    const json = await call('workflowExport', null)
+    openWorkflowJsonView('export', json)
+  } catch (e) {
+    showWorkflowError(e)
+  }
+}
+$('wfJsonClose').onclick = () => {
+  clearWorkflowMessages()
+  setWorkflowView('list')
+}
+$('wfJsonCopy').onclick = async () => {
+  try {
+    await navigator.clipboard?.writeText?.($('wfJsonArea').value)
+    showWorkflowNotice('已复制无敏工作流 JSON')
+  } catch {
+    $('wfJsonArea').select()
+  }
+}
+$('wfJsonImportSubmit').onclick = async () => {
+  clearWorkflowMessages()
+  try {
+    const res = await call('workflowImport', { json: $('wfJsonArea').value })
+    if (Array.isArray(res?.workflows)) workflows = res.workflows
+    renderWorkflowList()
+    setWorkflowView('list')
+    showWorkflowNotice('已导入工作流')
+  } catch (e) {
+    showWorkflowError(e)
+  }
+}
+$('wfParamCancel').onclick = () => closeWorkflowsPanel(true)
+$('wfParamSubmit').onclick = async () => {
+  if (!pendingWorkflowParamReq) return
+  clearWorkflowMessages()
+  const values = { ...pendingWorkflowParamReq.providedParams }
+  for (const input of $('wfParamFields').querySelectorAll('input[data-wf-param]')) {
+    const val = input.value.trim()
+    if (!val) {
+      input.focus()
+      return showWorkflowError(`请填写参数：${input.dataset.wfParam}`)
+    }
+    values[input.dataset.wfParam] = val
+  }
+  const req = pendingWorkflowParamReq
+  pendingWorkflowParamReq = null
+  try {
+    const res = await call('workflowRun', {
+      id: req.workflow.id,
+      params: values,
+      voice: req.voice,
+      fromPending: true,
+    })
+    if (res?.status === 'started') closeWorkflowsPanel()
+  } catch (e) {
+    pendingWorkflowParamReq = req
+    showWorkflowError(e)
+  }
+}
 $('forget').onclick = () => {
   closeSettings()
   call('reset')
@@ -3223,6 +4130,11 @@ document.addEventListener('pointerdown', (e) => {
     !e.target.closest('#settings,#config,#connection,#computer,#more,#launchSettings,#panelBrain,#panelLive,#updateBadge')
   )
     closeSettings()
+  if (
+    workflowsOpen &&
+    !e.target.closest('#workflowsPanel,#workflowsBtn,#panelWorkflows,#saveWorkflowBtn')
+  )
+    closeWorkflowsPanel()
 })
 refresh()
 document.body.dataset.ready = 'yes'

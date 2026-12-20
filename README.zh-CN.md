@@ -30,12 +30,17 @@
 
 选择显示器或框选工作区。可以先试试让 Open Skydive 在浏览器中找到一条笔记，再起草回复。
 
-1. **说话或打字。** 可选的 Sherpa-ONNX 语音包约 134 MB，支持在本机转写中英文。打字无需下载语音包。[Gemini Live](#connections) 是单独开启的云端语音功能。
-2. **查看蓝色指针。** 规划时，透明叠加层上的蓝色指针会标出目标，你仍能使用鼠标。在 macOS、Windows 和 X11 上，点击时会短暂移动系统光标，只有在你未接管时才会归位。
-3. **核对目标。** 选择**智能审批**后，经核验的低风险操作可以自动执行。**双脑**模式下，自动点击还需复核方在无标记截图上独立定位到同一目标，并判定为低风险。点击通过后，输入文字仍需单独核验。智能审批和每次询问都会在发送消息前请你确认。单脑模式下，可为本次会话开启 [Turbo](docs/getting-started.zh-CN.md#approval)，让文字指令自动发送普通单行消息。删除、支付、发布和授权仍需确认。
-4. **停止或接管。** 按一次 **Esc** 中断任务并停止收音和播报，一秒内按两次 **Esc** 退出桌面控制。开启**移动鼠标即接管**后，规划期间也可以移动鼠标中断任务。
+1. **说话或打字。** `134 MB` Apache-2.0 Sherpa-ONNX Zipformer 语音包在本机离线转写中英文（v0.6.2 为按需下载，v0.6.3 默认安装包直接内置）。v0.7.0 新增可选 `198 MB` MIT Whisper Base + Silero VAD 多语言离线语音包，支持孟加拉语（`বাংলা`）、印地语（`हिन्दी`）及多语自动识别（`#145`）。打字无需任何语音包。[Gemini Live](#connections) 与 v0.7.0 可选的 **OpenAI Realtime** 是单独开启的云端实时语音功能。
+2. **查看蓝色指针。** 规划时，透明叠加层上的蓝色指针会标出目标，你仍能使用鼠标。在 macOS、Windows 和 X11 上，点击时会短暂移动系统光标，只有在你未接管时才会归位。v0.6.3 支持在真实桌面先零输入预演一次可逆滚动，再按需检查控制权限；v0.7.0 新增离线 **控件编号**（`1`–`48`，`CommandOrControl+Shift+G`）与 **只标注，不操作** 多步教学（`#148`）。
+3. **核对目标。** 选择**智能审批**后，经核验的低风险操作可以自动执行。**双脑**模式下，自动点击还需复核方在无标记截图上独立定位到同一目标，并判定为低风险。点击通过后，输入文字仍需单独核验。智能审批和每次询问都会在发送消息前请你确认。单脑模式下，可为本次会话开启 [Turbo](docs/getting-started.zh-CN.md#approval)，让文字指令自动发送普通单行消息。删除、支付、发布、授权、语音发送及 v0.7.0 保存工作流中的发送步骤仍强制确认。
+4. **停止或接管。** 按一次 **Esc** 中断任务并停止收音和播报，一秒内按两次 **Esc** 退出桌面控制。开启**移动鼠标即接管**后，规划期间也可以移动鼠标中断任务。v0.6.3 新增默认关闭的**全局按住说话**（macOS / Linux X11 默认 `CommandOrControl+Shift+Space`，Windows 默认 `CommandOrControl+Alt+Space`），不抢当前窗口焦点，按 `Esc`、锁屏、休眠或满 60 秒自动取消。
 
-<a id="news"></a>
+## 桌面版本计划
+
+| 版本 | 功能 | 权限与可用性 |
+| --- | --- | --- |
+| **v0.6.3** | 无需账号即可预演滚动。支持使用 ChatGPT 账号、API Key、已有本机服务或自定义端点连接模型。发布版安装包内置中英语音包。 | 预演无需桌面控制权限，实际滚动时才检查权限。官方 Codex CLI 组件安装在应用专用目录，系统 `PATH` 保持不变。Wayland 用户可在面板内按住说话或切换收音。 |
+| **v0.7.0** | 本地控件读取（macOS AX、Windows UIA、Linux AT-SPI）、控件编号、可选多语言语音包、OpenAI Realtime、逐步教学、保存工作流和实验性后台检索。 | 向单脑视觉模型共享控件信息需要单独授权。每次后台检索都需确认域名与查询词。详见 [30 项基准与待验证的真机场景](docs/performance.md)。 |
 
 ## News · 版本动态
 
@@ -81,19 +86,20 @@ irm https://raw.githubusercontent.com/Valen-Team/open-skydive/main/scripts/insta
 
 ## 连接方式、隐私与操作边界
 
-使用本地语音识别时，麦克风音频留在本机。视觉请求可能包含截图、转写片段、指令和近期操作。单独开启 **Gemini Live** 后，麦克风音频会实时发往 Google。应用在本机识别密钥前缀，遇到 `sk-` 等多个服务共用的前缀时，会请你在测试前确认接收方。
+使用本地语音识别时，麦克风音频留在本机。视觉请求可能包含截图、转写片段、指令和近期操作。开启 **Gemini Live** 后，麦克风音频会实时发往 Google。开启 **OpenAI Realtime**（v0.7.0）后，音频会发往 OpenAI。两者都需要单独授权才能共享画面。应用在本机识别密钥前缀，遇到 `sk-` 等多个服务共用的前缀时，会请你在测试前确认接收方。
 
 | 连接方式 | 可用范围 | 所需条件 | 截图与音频发往哪里 | 双脑复核与费用说明 |
 | --- | --- | --- | --- | --- |
-| **离线画布 / 本地指令** | v0.6.2 与源码 | 无需密钥（可选约 134 MB 本机语音包） | 截图与音频均留在本机 | 无远端请求；免费 |
+| **离线画布 / 本地指令与免 Key 试用** | v0.6.2（画布/本地指令）、v0.6.3（免 Key 桌面试用与内置 134 MB 中英语音包）、v0.7.0（离线控件编号与 198 MB 多语言语音包） | 无需密钥（语音留在本机；多语言 `bn`/`hi`/`auto` 按需下载约 198 MB Whisper Base + Silero VAD） | 截图、本地控件读取与音频均留在本机 | 无远端请求；免费 |
 | **OpenAI** | v0.6.2 与源码 | `OPENAI_API_KEY`（默认 `gpt-6.1-terra`） | 截图、指令、转写片段与近期操作发往 OpenAI，语音留在本机 | 开启双脑时默认把无标记工作区截图与转写发给 Valen（或自配 `SKYDIVE_DUAL_DECIDER`），API 按量计费 |
-| **DeepSeek** | v0.6.2 与源码 | `DEEPSEEK_API_KEY`（默认 `deepseek-flash`） | 同上发往 DeepSeek，若开启提前定位，打开麦克风即发一张截图 | 双脑同上，API 按量计费 |
+| **OpenAI Realtime** | v0.7.0，默认关闭 | 官方 `OPENAI_API_KEY`（不支持代理网关或 ChatGPT 订阅登录），可选 `OPENAI_REALTIME_MODEL`（默认 `gpt-realtime`）、`OPENAI_REALTIME_VOICE`（默认 `alloy`） | 确认说明后实时麦克风音频发往 `wss://api.openai.com/v1/realtime`；共享画面需单独授权 | 通过 `AudioCoordinator` 与本机麦克风/PTT/TTS 严格互斥；桌面动作遵守审批与安全底线，API 按量计费 |
+| **DeepSeek** | v0.6.2 与源码 | `DEEPSEEK_API_KEY`（默认 `deepseek-flash`） | 截图、指令、转写片段与近期操作发往 DeepSeek，音频留在本机。开启提前定位后，打开麦克风即发送一张截图 | 双脑同上，API 按量计费 |
 | **Gemini Vision** | v0.6.2 与源码 | `GEMINI_API_KEY`，可选 `GEMINI_MODEL`（默认 `gemini-2.5-flash`） | 截图、指令、转写片段与近期操作发往 `generativelanguage.googleapis.com`，语音留在本机 | 双脑同上，按 Google AI API 计费 |
-| **Anthropic Claude** | v0.6.2 与源码 | `ANTHROPIC_API_KEY`（默认 `claude-sonnet-4-5`） | 截图与上下文发往 Anthropic Messages API，语音留在本机 | 双脑同上，API 按量计费 |
-| **OpenRouter** | v0.6.2 与源码 | `OPENROUTER_API_KEY` | 截图与上下文发往 OpenRouter Chat Completions，语音留在本机 | 双脑同上，API 按量计费 |
-| **本机 Ollama / LM Studio** | v0.6.2 支持自动发现 | 本机视觉模型，Ollama 使用 `127.0.0.1:11434`，LM Studio 使用 `127.0.0.1:1234` | 只在本机处理时，请选用本地部署的模型和单脑模式，并关闭云端功能 | 远端双脑复核会把截图发给界面显示的复核方 |
-| **Codex 账号** | v0.6.2 与源码 | 通过官方 Codex CLI 登录 | 本机 `codex app-server` 将截图和任务上下文发往 Codex 服务。只读会话禁用外部工具、MCP、网页搜索和本地历史记录。 | 使用 Codex 账号额度。查看[设置和平台验证情况](docs/getting-started.zh-CN.md#model-setup) |
+| **Anthropic Claude、OpenRouter 与 NVIDIA NIM** | v0.6.2 支持 Claude 和 OpenRouter，#151 后的源码增加 NIM 预设 | `ANTHROPIC_API_KEY`（默认 `claude-sonnet-4-5`）、`OPENROUTER_API_KEY` 或设置页中的 NVIDIA NIM 预设 | 截图与上下文发往所选服务商接口，语音留在本机 | 双脑同上，API 按量计费 |
+| **本机 Ollama / LM Studio** | v0.6.2 自动发现；v0.6.3 独立只读连接卡片 | 本机视觉模型，Ollama 使用 `127.0.0.1:11434`，LM Studio 使用 `127.0.0.1:1234` | 只在本机处理时，请选用本地部署的模型和单脑模式，并关闭云端功能 | 绝不代为下载模型或启停服务；开启远端双脑复核会把截图发给界面显示的复核方 |
+| **ChatGPT / Codex 账号** | v0.6.2（本机 CLI）；v0.6.3（按需 SHA-256 校验准备官方组件与离线导入） | 通过官方 Codex CLI 登录（**使用 ChatGPT 账号**） | 本机 `codex app-server` 将截图和任务上下文发往 Codex 服务。只读会话禁用外部工具、MCP、网页搜索和本地历史记录。 | 使用 ChatGPT / Codex 额度，取消不覆盖原配置。查看[设置和平台验证情况](docs/getting-started.zh-CN.md#model-setup) |
 | **Gemini Live** | v0.6.2 与源码，默认关闭 | `GEMINI_API_KEY`，可选 `GEMINI_LIVE_MODEL`（默认 `gemini-live-1`） | Google 接收实时麦克风音频。共享所选屏幕或选区需要另行确认。 | 纯语音不能操作桌面。共享画面后仍按当前设置核验和审批，可能产生 API 费用。 |
+| **实验性后台浏览器检索** | v0.7.0，默认关闭（`#147`） | 需在设置中显式启用，并逐次审批目标域名与查询词 | 独立无登录临时浏览器仅访问已批准域名执行只读查询 | 不复用个人登录态，不抢焦点不改剪贴板，遇验证码/登录墙/POST/下载立即停止，绝不回退前台 |
 | **自定义服务** | v0.6.2 与源码 | 服务地址（公网须 HTTPS，本机或私有 IP 可用明文 HTTP）、模型 ID、设置页面要求填写 API 密钥 | 截图与上下文发往你配置的服务端（Responses 或 Chat Completions） | 双脑同上，按所选服务计费 |
 
 **桌面控制和隐私**
@@ -209,5 +215,6 @@ Open Skydive 是 [Valen Team](https://github.com/Valen-Team) 独立开发的 [Op
     <td align="center"><a href="https://github.com/yumestk"><img src="https://github.com/yumestk.png?size=128" width="64" height="64" alt="yumestk"><br><sub><b>yumestk</b></sub></a></td>
     <td align="center"><a href="https://github.com/hailong-oki"><img src="https://github.com/hailong-oki.png?size=128" width="64" height="64" alt="hailong-oki"><br><sub><b>hailong-oki</b></sub></a></td>
     <td align="center"><a href="https://github.com/jigs1188"><img src="https://github.com/jigs1188.png?size=128" width="64" height="64" alt="jigs1188"><br><sub><b>jigs1188</b></sub></a></td>
+    <td align="center"><a href="https://github.com/ARG-NILLS"><img src="https://github.com/ARG-NILLS.png?size=128" width="64" height="64" alt="ARG-NILLS"><br><sub><b>ARG-NILLS</b></sub></a></td>
   </tr>
 </table>

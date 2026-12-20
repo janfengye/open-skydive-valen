@@ -103,6 +103,12 @@ export function draftConfig(input, base = {}) {
     SKYDIVE_OCR_LANG: base.ocrLang,
     SKYDIVE_PROVIDER: provider,
     VALEN_DISABLED: '1',
+    ...(provider === 'openai' && base.openaiRealtimeModel
+      ? { OPENAI_REALTIME_MODEL: base.openaiRealtimeModel }
+      : {}),
+    ...(provider === 'openai' && base.openaiRealtimeVoice
+      ? { OPENAI_REALTIME_VOICE: base.openaiRealtimeVoice }
+      : {}),
   }
   if (provider === 'codex')
     return loadConfig(devNull, {

@@ -164,7 +164,7 @@ function projectAxCandidate(c) {
   return Object.freeze(projected)
 }
 
-export function createAxContext(observation) {
+export function createAxContext(observation, { maxPromptChars = AX_MAX_PROMPT_CHARS } = {}) {
   if (
     !observation ||
     typeof observation !== 'object' ||
@@ -225,7 +225,7 @@ export function createAxContext(observation) {
     }
     const projected = projectAxCandidate(c)
     const itemLen = JSON.stringify(projected).length + (promptList.length ? 1 : 0)
-    if (promptChars + itemLen > AX_MAX_PROMPT_CHARS) break
+    if (promptChars + itemLen > maxPromptChars) break
     promptChars += itemLen
     promptList.push(projected)
     if (projected.name) labels.add(projected.name)
@@ -335,7 +335,11 @@ export function resolveAxBinding(a, expectedCtx) {
 }
 
 export function isAxClick(a) {
-  return Boolean(a?.name === 'click' && a[axTarget] && axRefs.has(a[axTarget]))
+  return Boolean(
+    (a?.name === 'click' || a?.name === 'doubleClick' || a?.name === 'rightClick') &&
+      a[axTarget] &&
+      axRefs.has(a[axTarget]),
+  )
 }
 
 export function sameAction(a, b) {
@@ -430,6 +434,8 @@ export function action(input) {
   if (['mark', 'arrow', 'draw'].includes(a.name)) {
     a.color = colors.has(input.color) ? input.color : 'blue'
     if (input.label) a.label = string(input.label, 100)
+    if (input.verifiedStep) a.verifiedStep = string(input.verifiedStep, 120, { nonblank: true })
+    if (input.stepEvidence) a.stepEvidence = string(input.stepEvidence, 200, { nonblank: true })
   }
   if (input.expectedEffect && !visibleOnly.has(a.name)) a.expectedEffect = string(input.expectedEffect, 240)
   if (input.note && a.name !== 'done') a.note = string(input.note, 200)

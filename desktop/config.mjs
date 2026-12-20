@@ -3,6 +3,13 @@ import { readFileSync } from 'node:fs'
 import { DEFAULT_VALEN_MODEL, DEFAULT_VALEN_URL } from './valen-decision.mjs'
 import { DEFAULT_ANTHROPIC_MODEL } from './anthropic.mjs'
 import { DEFAULT_GEMINI_LIVE_MODEL, GEMINI_LIVE_ORIGIN } from './gemini-live.mjs'
+import {
+  DEFAULT_OPENAI_REALTIME_MODEL,
+  DEFAULT_OPENAI_REALTIME_VOICE,
+  OPENAI_REALTIME_ORIGIN,
+  normalizeOpenAiRealtimeModel,
+  normalizeOpenAiRealtimeVoice,
+} from './openai-realtime.mjs'
 import { DEFAULT_GEMINI_MODEL, GEMINI_ORIGIN, normalizeGeminiModel } from './gemini-vision.mjs'
 import { isOllamaCloudModel } from './local-discovery.mjs'
 import { isLoopbackUrl, isPrivateNetworkUrl } from './chat-vision.mjs'
@@ -45,6 +52,23 @@ export function loadConfig(file, env = process.env) {
     inspectApiKey(rawOpenAiKey).kind !== 'suggested'
       ? rawOpenAiKey
       : ''
+  let openaiRealtimeModel = DEFAULT_OPENAI_REALTIME_MODEL
+  try {
+    openaiRealtimeModel = normalizeOpenAiRealtimeModel(
+      opts.OPENAI_REALTIME_MODEL?.trim() || DEFAULT_OPENAI_REALTIME_MODEL,
+      explicitOpenAiKey,
+    )
+  } catch {
+    openaiRealtimeModel = null
+  }
+  let openaiRealtimeVoice = DEFAULT_OPENAI_REALTIME_VOICE
+  try {
+    openaiRealtimeVoice = normalizeOpenAiRealtimeVoice(
+      opts.OPENAI_REALTIME_VOICE?.trim() || DEFAULT_OPENAI_REALTIME_VOICE,
+    )
+  } catch {
+    openaiRealtimeVoice = DEFAULT_OPENAI_REALTIME_VOICE
+  }
   const model = opts.SKYDIVE_MODEL?.trim() || (proxy ? 'deepseek-v4.1-flash' : DEFAULT_OPENAI_MODEL)
   const alternate = opts.SKYDIVE_ALTERNATE_MODEL?.trim()
   const profile = (name) => ({
@@ -108,6 +132,8 @@ export function loadConfig(file, env = process.env) {
   return {
     provider: inferredProvider,
     explicitOpenAiKey,
+    openaiRealtimeModel,
+    openaiRealtimeVoice,
     responses,
     ...profile(model),
     alternate: alternate && alternate !== model ? profile(alternate) : null,
@@ -243,6 +269,14 @@ export function modelMenu(config) {
         configured: true,
         model: config.geminiLiveModel,
         endpoint: GEMINI_LIVE_ORIGIN,
+      },
+    }),
+    ...(hasExplicitOpenAiKey(config) && config.openaiRealtimeModel && {
+      openaiRealtime: {
+        configured: true,
+        model: config.openaiRealtimeModel,
+        voice: config.openaiRealtimeVoice,
+        endpoint: OPENAI_REALTIME_ORIGIN,
       },
     }),
     ...(config.anthropicKey && {

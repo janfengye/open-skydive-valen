@@ -6,6 +6,13 @@ import { buildDeciders, configureExecution, developmentDecisions } from './decis
 import { DuplexPreview } from './duplex-preview.mjs'
 import { AudioCoordinator, speechEvidence, SpeechTurns } from './duplex.mjs'
 import { GeminiLiveSession, LIVE_INPUT_SAMPLE_RATE, submitLiveProposal } from './gemini-live.mjs'
+import {
+  OpenAiRealtimeSession,
+  normalizeOpenAiRealtimeModel,
+  normalizeOpenAiRealtimeVoice,
+  resolveOpenAiRealtimeApiKey,
+  submitRealtimeProposal,
+} from './openai-realtime.mjs'
 import { IncrementalPlan, speechRoute, VoiceOnset } from './incremental.mjs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join, dirname } from 'node:path'
@@ -34,6 +41,7 @@ import {
   createLocalAxAccess,
   observeDesktopFrame,
 } from './ax.mjs'
+import { createControlNumberController } from './control-numbers.mjs'
 import { VisualStream } from './visual-stream.mjs'
 import { watchPlanning } from './planning-watch.mjs'
 import { VoiceFlow, awaitingReplacement, literalClicks } from './voice-flow.mjs'
@@ -52,21 +60,36 @@ import {
 import { defaultVisionSlot, loadConfig, modelMenu, selectModel } from './config.mjs'
 import { createOcrReader, resolveLabel } from './ocr.mjs'
 import { screenRows, textPlan } from './text-model.mjs'
-import { nativePlanner as createNativePlanner, supportsAxTree, verifyScreenGoal, visualReviewer } from './native-route.mjs'
+import { inspectWalkthroughScreen, nativePlanner as createNativePlanner, supportsAxTree, verifyScreenGoal, visualReviewer } from './native-route.mjs'
+import { GuidedWalkthrough, isWalkthroughPauseCommand, isWalkthroughRequest, parseWalkthroughRevision, sanitizeWalkthroughProposal } from './walkthrough.mjs'
 import { landmarks, tagLiveFrame } from './landmarks.mjs'
 import { indexDeepSeek } from './deepseek-vision.mjs'
 import { ControlIndex } from './control-index.mjs'
 import { planWithGoalCheck, requiresSave } from './goal-check.mjs'
 import { MAC_SETTINGS_URLS, runDoctor } from './doctor.mjs'
-import { resolveVoice } from './speech.mjs'
+import {
+  DEFAULT_SPEECH_PACK,
+  MULTILINGUAL_SPEECH_PACK,
+  getSpeechPack,
+  listSpeechPacks,
+  normalizeSpeechLanguage,
+  normalizeSpeechPackId,
+  parseSpeechPackId,
+  resolveSpeechSelection,
+  resolveVoicePack,
+} from './speech.mjs'
 import { LocalTts } from './tts.mjs'
 import { createBridgeController } from './bridge.mjs'
-import { createUpdater } from './updater.mjs'
+import { createUpdater, resolveMacBundlePath } from './updater.mjs'
 import { claimSingleInstance, revealWindow } from './single-instance.mjs'
-import { assertScreenUnlocked, registerShortcuts, sameWindowUrl, shouldMinimizeOnClose } from './window-policy.mjs'
+import { assertScreenUnlocked, createGuideEscape, registerShortcuts, sameWindowUrl, shouldMinimizeOnClose } from './window-policy.mjs'
 import { macScreenLocked } from './macos.mjs'
 import { createTrayController } from './tray.mjs'
 import { PttSession } from './ptt.mjs'
+import { extractWorkflowDraft, parseWorkflowTrigger } from '../src/workflows.mjs'
+import { createWorkflowRunner, createWorkflowStore } from './workflows.mjs'
+import { createBackgroundBrowser } from './background-browser.mjs'
+import { isSafeVerifiedSourceUrl } from '../src/background-browser.mjs'
 import { createGlobalPttController, createShortcutManager, detectGlobalPttCapability } from './global-ptt.mjs'
 
 const { app, BrowserWindow, Menu, dialog, globalShortcut, ipcMain, screen, shell, systemPreferences } = electron
@@ -84,6 +107,8 @@ let config = base,
   setup,
   codexBootstrap,
   updater,
+  workflowStore,
+  workflowRunner,
   installing,
   voiceProgress = ''
 
@@ -122,7 +147,7 @@ let win,
   geometry,
   shortcut = '',
   voiceShortcut = '',
-  shortcutConflicts = { toggle: false, voice: false, globalPtt: false, emergencyStop: false }
+  shortcutConflicts = { toggle: false, voice: false, controlNumbers: false, globalPtt: false, emergencyStop: false }
 const primaryInstance = claimSingleInstance(app, () =>
   trayController ? trayController.handleSecondInstance() : revealWindow(win),
 )
@@ -147,16 +172,21 @@ const tts = new LocalTts({
   },
 })
 const ocr = createOcrReader()
+const backgroundBrowser = createBackgroundBrowser(electron)
 let mic = false,
   liveMic = false,
   liveRun = 0,
   geminiLive = null,
+  openaiRealtime = null,
   liveFrameTimer = null,
   liveFrameController = null,
   testingMic = false,
   standby = false,
   practiceReady = false,
   speechWarmupEnabled = process.env.SKYDIVE_SPEECH_WARMUP !== '0',
+  speechPack,
+  speechLanguage = 'zh',
+  speechPrefsInitialized = false,
   openedMicAt = -Infinity,
   utteranceId = 0,
   onset,
@@ -171,21 +201,48 @@ const executedActions = new WeakMap()
 const send = (op, value) => {
   if (win && !win.isDestroyed()) win.webContents.send('event', op, value)
 }
-const activeVoice = () =>
-  resolveVoice({
+function speechResolveOpts() {
+  return {
     voicePath: config.voicePath,
     env: process.env,
     resourcesPath: process.resourcesPath,
     appRoot: root,
+  }
+}
+
+function speechPacksSnapshot() {
+  const list = listSpeechPacks(speechResolveOpts())
+  const byId = Object.fromEntries(list.map((item) => [item.id, item]))
+  const selection = resolveSpeechSelection({
+    pack: speechPack,
+    language: speechLanguage,
+    packs: byId,
   })
-const activeVoiceDir = () => activeVoice()?.dir
+  return { list, byId, selection }
+}
+
+function activeSpeechConfig(speed = session.config.speed) {
+  const { byId, selection } = speechPacksSnapshot()
+  const resolved = byId[selection.effectivePack]
+  return {
+    path: resolved?.dir,
+    pack: selection.effectivePack,
+    language: selection.language,
+    speed,
+    ready: selection.ready,
+  }
+}
+
 const voiceTest = createVoiceTest({
   speech,
   audio,
   send,
   busy: () => testingMic || mic || ptt.isActive() || control || pendingPortal || session.controller,
   allowMic: () => process.platform !== 'darwin' || systemPreferences.askForMediaAccess('microphone'),
-  getConfig: () => ({ path: activeVoiceDir(), speed: session.config.speed }),
+  getConfig: () => {
+    const cfg = activeSpeechConfig(session.config.speed)
+    return { path: cfg.path, speed: cfg.speed, pack: cfg.pack, language: cfg.language }
+  },
 })
 function restrict(w) {
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -290,6 +347,15 @@ const localAx = createLocalAxAccess({
   sessionType: axSessionType,
 })
 
+const controlNumbers = createControlNumberController({
+  localAx,
+  getConfig: () => session.config,
+  getFocusToken: () => focusToken(),
+  getArea: () => control?.area ?? null,
+  getPanels: () => (win && !win.isDestroyed() ? [win.getBounds()] : []),
+  overlay: (a) => mark(a),
+})
+
 // Only a digest crosses the observation boundary. Never cache a previous frame as new evidence.
 const digest = (value) => createHash('sha256').update(value).digest('hex')
 async function observeFrame(task, signal, compact) {
@@ -309,11 +375,14 @@ async function observeFrame(task, signal, compact) {
     hasControl: !!control,
     digest,
     describeFrame: (sample) => targets.describeFrame(sample),
-    allowListUpdate: task.flow
+    allowListUpdate: task.flow && typeof task.flow === 'object'
       ? !task.flow.tail && task.flow.index < task.flow.units.length
       : task.history.length < (literal?.length ?? 0),
     allowDistantChange: Boolean(control && task.config.fastDecision && !task.voice && !task.flow && !literal),
-    earlyCheckWait: Boolean(task.config.fastDecision && (literal || task.flow?.sequence || task.flow?.started)),
+    earlyCheckWait: Boolean(
+      task.config.fastDecision &&
+        (literal || (typeof task.flow === 'object' && (task.flow?.sequence || task.flow?.started))),
+    ),
     canRecordAx: () => Boolean(control && task.config.axTree && session.config.axTree && supportsAxTree()),
     async captureSample() {
       const sample = await captureDesktopSample({
@@ -351,7 +420,7 @@ async function observeFrame(task, signal, compact) {
       return sample
     },
     fallbackCheck(evidence, prev) {
-      const { flow } = task
+      const flow = task.flow && typeof task.flow === 'object' ? task.flow : null
       const ack = executedActions.get(task.activity)
       const completed =
         flow?.ended && flow.sequence && !flow.tail && flow.index === flow.units.length
@@ -692,10 +761,95 @@ async function planNativeDual(task, scene, native, signal, retried = false) {
   })
 }
 
+const walkthroughEngine = new GuidedWalkthrough({
+  async observe(signal) {
+    const frame = await image(signal, true)
+    signal.throwIfAborted()
+    const hash = digest(frame)
+    if (!control) {
+      const controls = await request('controls', null, signal)
+      signal.throwIfAborted()
+      return { frame, hash, controls, state: {} }
+    }
+    const provider = session.config.mode === 'vision' ? selectModel(config, session.config.modelSlot) : null
+    if (provider?.textOnly) {
+      const labels = await ocr.scan(frame, signal, config.ocrLang)
+      signal.throwIfAborted()
+      const ocrRows = screenRows(labels ?? []).map((row) => row.map(([, text]) => text))
+      return { frame, hash, labels, state: { ocrRows } }
+    }
+    return { frame, hash, state: {} }
+  },
+  async inspect(context, observation, signal) {
+    if (session.config.mode !== 'vision') {
+      throw Error('桌面多步引导教学需要视觉模型，请先在设置中连接视觉模型')
+    }
+    if (session.config.modelSlot === 'valen') {
+      throw Error('Valen-Decision 仅支持单步定位，多步引导教学请切换到视觉模型')
+    }
+    const provider = selectModel(config, session.config.modelSlot)
+    if (provider.textOnly) {
+      const raw = await textPlan(
+        provider,
+        {
+          goal: context.goal,
+          config: { ...session.config, guide: true, speed: 'fast', incremental: false },
+          history: [],
+          memory: [],
+          rounds: 1,
+          activity: session.task?.activity,
+          walkthrough: context,
+          controls: observation.controls,
+        },
+        observation.labels,
+        signal,
+      )
+      signal.throwIfAborted()
+      return sanitizeWalkthroughProposal(raw, {
+        language: context.language,
+        currentStep: context.currentStep ?? null,
+      })
+    }
+    const planner = nativePlanner(session.config.modelSlot, provider)
+    return inspectWalkthroughScreen(
+      planner,
+      {
+        goal: context.goal,
+        config: session.config,
+        activity: session.task?.activity,
+        walkthrough: context,
+        controls: observation.controls,
+      },
+      observation,
+      signal,
+    )
+  },
+  overlay(a) {
+    if (control) {
+      mark(a)
+      return
+    }
+    send('walkthroughMark', a)
+  },
+  async movePanel(a, signal) {
+    if (!control) return
+    await control.dodgePanelFor(a, signal)
+  },
+})
+
 const host = {
   timing,
   focusToken,
   focusName: (focus) => control?.driver.focusName?.(focus),
+  walkthrough: {
+    shouldStart: (text, cfg) =>
+      Boolean(cfg?.guide && !(cfg.mode === 'vision' && cfg.modelSlot === 'valen') && isWalkthroughRequest(text)),
+    parseRevision: (text) => parseWalkthroughRevision(text),
+    isPause: (text) => isWalkthroughPauseCommand(text),
+    cancel: (reason) => walkthroughEngine.cancel(reason),
+    run: (options) => walkthroughEngine.run(options),
+  },
+  backgroundSearch: (req, signal, onProgress) => backgroundBrowser.run(req, signal, onProgress),
   async openAddress({ url, edge }, signal) {
     if (session.config.dryRun) throw Error('预演模式下禁止打开外部链接或应用')
     signal.throwIfAborted()
@@ -731,7 +885,7 @@ const host = {
   },
   discardPlan(task) {
     currentDraft(task)?.cancel()
-    task.flow?.discardProposal()
+    task.flow?.discardProposal?.()
     decisionScenes.delete(task.activity)
     observedFrames.delete(task.activity)
     if (stream.active) stream.invalidate()
@@ -754,7 +908,7 @@ const host = {
     mark({ name: 'clearPreview' })
   },
   hitTest(request, signal) {
-    if (!control || !session.config.axTree || !supportsAxTree() || !axCollector) {
+    if (!control || !canUseAxCollector(session.config) || !axCollector) {
       return Promise.resolve({ ok: false, reason: 'ax_unavailable' })
     }
     const st = axSessionType()
@@ -769,6 +923,23 @@ const host = {
       },
       signal,
     )
+  },
+  controlNumbers(op, signal) {
+    if (op === 'hide') return Promise.resolve(controlNumbers.hide('command'))
+    if (op === 'toggle') return controlNumbers.toggle(signal)
+    return controlNumbers.show(signal)
+  },
+  resolveControlNumber(cmd, signal) {
+    return controlNumbers.resolveNumber(cmd.number, cmd.gesture, signal)
+  },
+  resolveControlName(cmd, signal) {
+    return controlNumbers.resolveByName(cmd.label, cmd.gesture, signal)
+  },
+  invalidateControlNumbers(reason) {
+    controlNumbers.invalidate(reason)
+  },
+  onControlNumberActionComplete() {
+    controlNumbers.onActionComplete()
   },
   async recheck(before, a, signal, compact) {
     mark({ name: 'clearPreview' })
@@ -866,7 +1037,7 @@ const host = {
   },
   async plan(task, signal) {
     if (task.live) return planLiveProposal(task, signal)
-    const flow = task.flow
+    const flow = task.flow && typeof task.flow === 'object' ? task.flow : null
     let feedback
     if (flow) {
       if (flow.issued)
@@ -1107,7 +1278,9 @@ const host = {
     }
   },
   cancel() {
-    session.task?.flow?.cancel()
+    backgroundBrowser.cancel()
+    workflowRunner?.cancelPendingParams()
+    session.task?.flow?.cancel?.()
     const draft = turns.current?.draft
     if (draft && session.task?.activity === draft.activity) draft.cancel()
     control?.release()
@@ -1134,7 +1307,7 @@ function preferredWarmSpeed() {
 // Preload local recognizer weights in the background without opening the mic
 // or requesting audio capture permissions.
 function warmSpeech(speed = preferredWarmSpeed()) {
-  const voiceDir = activeVoiceDir()
+  const active = activeSpeechConfig(speed)
   if (
     !speechWarmupEnabled ||
     mic ||
@@ -1144,20 +1317,26 @@ function warmSpeech(speed = preferredWarmSpeed()) {
     win.isDestroyed() ||
     !win.isVisible() ||
     win.isMinimized() ||
-    !voiceDir
+    !active.ready
   )
     return false
   const started = performance.now()
   return speech.warm({
-    path: voiceDir,
-    speed,
+    path: active.path,
+    speed: active.speed,
+    pack: active.pack,
+    language: active.language,
     onWarm: () => timing('speechWarm', started),
     onError: () => {},
   })
 }
 
+function activeLive() {
+  return geminiLive || openaiRealtime
+}
+
 function speakState(state) {
-  if (geminiLive) return
+  if (activeLive()) return
   if (!['done', 'error', 'review'].includes(state.phase)) {
     stopSpeaking('session-' + state.phase)
     return
@@ -1165,9 +1344,21 @@ function speakState(state) {
   void tts.speakStatus(state, win)
 }
 
+function escapeSession() {
+  if (selecting) return
+  stopLive('escape')
+  stopSpeaking('escape')
+  stopMic('escape')
+  session.escape()
+}
+
+const guideEscape = createGuideEscape(globalShortcut, escapeSession)
 const session = new Session(host, (state) => {
+  const needsEscape = control && !control.capabilities.keyState && state.walkthrough?.active && !state.walkthrough.paused
+  const registered = guideEscape(needsEscape)
+  if (needsEscape && !registered) state = { ...state, walkthrough: { ...state.walkthrough, escapeUnavailable: true } }
   if (state.checkingTarget || !['thinking', 'running'].includes(state.phase)) stream.stop()
-  else if (state.phase === 'thinking' && session.task?.flow) startStream(turns.current)
+  else if (state.phase === 'thinking' && session.task?.flow && typeof session.task.flow === 'object') startStream(turns.current)
   speakState(state)
   // Growing the panel before the fresh screenshot would invalidate a valid
   // draft by changing the mask. Only the first planning status stays inline.
@@ -1206,7 +1397,10 @@ function mark(a) {
     overlay.webContents.send('mark', a)
   } else {
     if (a.name === 'clear') pendingOverlayMarks = [a]
-    else if (a.name === 'clearPreview') pendingOverlayMarks = pendingOverlayMarks.filter((item) => !item.preview && item.name !== 'pointer')
+    else if (a.name === 'clearPreview')
+      pendingOverlayMarks = pendingOverlayMarks.filter((item) => !item.preview && item.name !== 'pointer')
+    else if (a.name === 'clearControlNumbers')
+      pendingOverlayMarks = pendingOverlayMarks.filter((item) => item.name !== 'controlNumbers')
     else pendingOverlayMarks.push(a)
   }
 }
@@ -1341,7 +1535,18 @@ const turns = new SpeechTurns({
     }
     const draft = turns.current?.draft
     const flow = turns.current?.flow
-    const result = session.submit(flow?.finalText || text, {
+    const commandText = flow?.finalText || text
+    if (workflowRunner && parseWorkflowTrigger(commandText)) {
+      draft?.cancel()
+      flow?.cancel?.()
+      try {
+        workflowRunner.handleCommand(commandText, { voice: true })
+      } catch (e) {
+        send('error', e.message)
+      }
+      return
+    }
+    const result = session.submit(commandText, {
       voice: true,
       voiceActivity: draft?.activity,
       flow,
@@ -1358,6 +1563,14 @@ const ptt = new PttSession({
   onCommit: (text) => {
     send('voiceStage', '')
     send('transcript', { text: '', final: true, ptt: true })
+    if (workflowRunner && parseWorkflowTrigger(text)) {
+      try {
+        workflowRunner.handleCommand(text, { voice: true })
+      } catch (e) {
+        send('error', e.message)
+      }
+      return
+    }
     session.submit(text, { voice: true })
   },
   onDiscard: (reason) => {
@@ -1391,7 +1604,7 @@ function stopLiveFrameLoop() {
 }
 
 async function captureLiveFrame(force = false) {
-  const live = geminiLive
+  const live = activeLive()
   if (!live?.ready || !live.screenSharing || !control || liveFrameController) return
   const turnId = live.turnId
   const controller = (liveFrameController = new AbortController())
@@ -1400,7 +1613,7 @@ async function captureLiveFrame(force = false) {
     const beforeFocus = focusToken()
     const frame = await image(controller.signal, true)
     const afterFocus = focusToken()
-    if (controller.signal.aborted || geminiLive !== live || !live.ready || !live.screenSharing) return
+    if (controller.signal.aborted || activeLive() !== live || !live.ready || !live.screenSharing) return
     if (beforeFocus !== afterFocus || turnId !== live.turnId) return
     const evidence = visualEvidence(electron.nativeImage, frame)
     live.sendFrame(frame, {
@@ -1412,7 +1625,7 @@ async function captureLiveFrame(force = false) {
       force,
     })
   } catch {
-    if (!controller.signal.aborted && geminiLive === live && live.screenSharing) {
+    if (!controller.signal.aborted && activeLive() === live && live.screenSharing) {
       live.notifyDisplayChanged()
       stopLiveFrameLoop()
     }
@@ -1433,15 +1646,16 @@ function startLiveFrameLoop() {
 async function planLiveProposal(task, signal) {
   signal.throwIfAborted()
   const live = task.live
+  const active = activeLive()
   if (task.rounds === 1) {
-    if (!geminiLive?.isCallCurrent(live)) {
+    if (!active?.isCallCurrent(live)) {
       throw Error('实时语音轮次已失效，已取消操作')
     }
     const hasInput = live.actions.some((a) => !visibleOnly.has(a.name))
     if (hasInput && task.config.mode === 'local') {
       throw Error('纯本地模式下禁止通过云端 Live 执行桌面输入')
     }
-    if (hasInput && (!control || !geminiLive.screenSharing)) {
+    if (hasInput && (!control || !active.screenSharing)) {
       throw Error('未开启画面共享，禁止执行桌面输入')
     }
     if (control) {
@@ -1508,17 +1722,20 @@ async function planLiveProposal(task, signal) {
 function stopLive(reason = 'closed') {
   liveRun++
   stopLiveFrameLoop()
-  const live = geminiLive
+  const live = activeLive()
   geminiLive = null
+  openaiRealtime = null
   const hadLiveMic = liveMic
   liveMic = false
   audio.releaseInput('gemini-live')
+  audio.releaseInput('openai-realtime')
   audio.stopOutput(reason)
   send('liveAudioStop', { reason })
   if (live) live.close(reason)
   if (session.task?.live) session.stop(undefined, reason)
   if (hadLiveMic) send('endMic')
   send('liveState', {
+    provider: null,
     state: 'disconnected',
     ready: false,
     screenSharing: false,
@@ -1528,6 +1745,94 @@ function stopLive(reason = 'closed') {
 }
 
 async function startLive(options = {}) {
+  const provider = options?.provider === 'openai' ? 'openai' : 'gemini'
+  if (provider === 'openai') {
+    if (options?.consent !== true) throw Error('请先确认 OpenAI Realtime 数据共享说明后再开启')
+    const apiKey = resolveOpenAiRealtimeApiKey(config)
+    if (!apiKey) throw Error('OpenAI Realtime 需要先配置官方 OpenAI API 密钥')
+    const model = options?.model
+      ? normalizeOpenAiRealtimeModel(options.model, apiKey)
+      : config.openaiRealtimeModel
+    if (!model) throw Error('OpenAI Realtime 模型名称无效')
+    const voice = options?.voice
+      ? normalizeOpenAiRealtimeVoice(options.voice)
+      : config.openaiRealtimeVoice
+    stopLive('restarting')
+    const run = liveRun
+    const allowed = process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone')
+    if (run !== liveRun) return null
+    if (!allowed) throw Error('麦克风权限未开启')
+    audio.claimInput({
+      id: 'openai-realtime',
+      stop: (reason) => stopLive(reason),
+    })
+    const live = (openaiRealtime = new OpenAiRealtimeSession(
+      {
+        apiKey,
+        model,
+        voice,
+        inputSampleRate: LIVE_INPUT_SAMPLE_RATE,
+        tagFrame: (frame, id) => tagLiveFrame(electron.nativeImage, frame, id),
+      },
+      {
+        onState(status) {
+          if (openaiRealtime === live) send('liveState', { provider: 'openai', ...status })
+        },
+        onAudioChunk(chunk) {
+          if (openaiRealtime !== live) return
+          audio.claimOutput({
+            id: 'openai-realtime-audio',
+            stop: (reason) => send('liveAudioStop', { reason }),
+          })
+          send('liveAudioChunk', chunk)
+        },
+        onStopAudio(reason, playback) {
+          if (playback) {
+            audio.releaseOutput('openai-realtime-audio')
+            return request('stopLiveAudio', playback, AbortSignal.timeout(500))
+          }
+          if (audio.outputOwner?.id === 'openai-realtime-audio') audio.stopOutput(reason)
+          else send('liveAudioStop', { reason })
+        },
+        onTranscript(entry) {
+          if (openaiRealtime === live) send('liveTranscript', { provider: 'openai', ...entry })
+        },
+        onText(entry) {
+          if (openaiRealtime === live) send('liveTranscript', { provider: 'openai', role: 'model', ...entry })
+        },
+        onProposeActions(entry) {
+          if (openaiRealtime !== live || !live.isCallCurrent(entry)) {
+            return { status: 'cancelled', reason: 'stale_turn', executed: false }
+          }
+          return submitRealtimeProposal(session, entry)
+        },
+        onError(reason) {
+          if (openaiRealtime === live) send('error', reason)
+        },
+        onClose() {
+          if (openaiRealtime !== live) return
+          openaiRealtime = null
+          stopLiveFrameLoop()
+          const hadMic = liveMic
+          liveMic = false
+          audio.releaseInput('openai-realtime')
+          audio.stopOutput('disconnected')
+          send('liveAudioStop', { reason: 'disconnected' })
+          if (hadMic) send('endMic')
+        },
+      },
+    ))
+    try {
+      await live.connect()
+      if (openaiRealtime !== live) return null
+      liveMic = true
+      live.setMicActive(true)
+      return { sampleRate: LIVE_INPUT_SAMPLE_RATE, provider: 'openai', ...live.status() }
+    } catch (e) {
+      if (openaiRealtime === live) stopLive('connect_failed')
+      throw e
+    }
+  }
   if (options?.consent !== true) throw Error('请先确认 Gemini Live 数据共享说明后再开启')
   if (!config.geminiKey) throw Error('Gemini Live 需要先配置 Gemini API 密钥')
   if (!config.geminiLiveModel) throw Error('Gemini Live 模型名称无效')
@@ -1548,7 +1853,7 @@ async function startLive(options = {}) {
     },
     {
       onState(status) {
-        if (geminiLive === live) send('liveState', status)
+        if (geminiLive === live) send('liveState', { provider: 'gemini', ...status })
       },
       onAudioChunk(chunk) {
         if (geminiLive !== live) return
@@ -1563,10 +1868,10 @@ async function startLive(options = {}) {
         else send('liveAudioStop', { reason })
       },
       onTranscript(entry) {
-        if (geminiLive === live) send('liveTranscript', entry)
+        if (geminiLive === live) send('liveTranscript', { provider: 'gemini', ...entry })
       },
       onText(entry) {
-        if (geminiLive === live) send('liveTranscript', { role: 'model', ...entry })
+        if (geminiLive === live) send('liveTranscript', { provider: 'gemini', role: 'model', ...entry })
       },
       onProposeActions(entry) {
         if (geminiLive !== live || !live.isCallCurrent(entry)) {
@@ -1595,7 +1900,7 @@ async function startLive(options = {}) {
     if (geminiLive !== live) return null
     liveMic = true
     live.setMicActive(true)
-    return { sampleRate: LIVE_INPUT_SAMPLE_RATE, ...live.status() }
+    return { sampleRate: LIVE_INPUT_SAMPLE_RATE, provider: 'gemini', ...live.status() }
   } catch (e) {
     if (geminiLive === live) stopLive('connect_failed')
     throw e
@@ -1603,21 +1908,22 @@ async function startLive(options = {}) {
 }
 
 function setLiveScreenShare(options = {}) {
+  const live = activeLive()
   const enabled = options?.enabled === true
   if (!enabled) {
     stopLiveFrameLoop()
-    geminiLive?.setScreenSharing(false, 'user_stopped')
-    return geminiLive?.status() ?? { state: 'disconnected', ready: false, screenSharing: false }
+    live?.setScreenSharing(false, 'user_stopped')
+    return live?.status() ?? { provider: null, state: 'disconnected', ready: false, screenSharing: false }
   }
   if (options?.consent !== true) throw Error('请先确认共享选区画面说明后再开启')
-  if (!geminiLive?.ready) throw Error('请先开启 Gemini Live 实时语音连接')
+  if (!live?.ready) throw Error('请先开启实时语音连接')
   if (!control) throw Error('请先开启桌面控制或桌面标注，再开启画面共享')
   if (session.config.mode === 'local' && !session.config.guide) {
     throw Error('纯本地模式下禁止开启云端画面共享，请切换到视觉模式或开启仅标注模式')
   }
-  geminiLive.setScreenSharing(true)
+  live.setScreenSharing(true)
   startLiveFrameLoop()
-  return geminiLive.status()
+  return { provider: live === openaiRealtime ? 'openai' : 'gemini', ...live.status() }
 }
 
 function stopMic(reason = 'mic-stop') {
@@ -1631,7 +1937,7 @@ function stopMic(reason = 'mic-stop') {
   void globalPttController?.cancel(reason, pttId)
   targets.clear()
   stream.stop()
-  if (session.task?.flow && session.controller) session.stop()
+  if (session.task?.flow && typeof session.task.flow === 'object' && session.controller) session.stop()
   turns.reset()
   mic = false
   openedMicAt = -Infinity
@@ -1655,6 +1961,7 @@ function supersedeSpeech() {
 function dispose({ keepSpeech = false } = {}) {
   pendingPortal?.abort()
   pendingPortal = null
+  backgroundBrowser.cancel()
   void globalPttController?.cancel('dispose')
   stopLive('dispose')
   audio.stopAll('dispose')
@@ -1662,6 +1969,7 @@ function dispose({ keepSpeech = false } = {}) {
   if (!keepSpeech) speech.close()
   session.forget()
   closeCodexRuntime()
+  controlNumbers.invalidate('scope_changed')
   closeAxCollector()
   control?.close()
   control = null
@@ -1690,7 +1998,7 @@ function suspendCaptureAndBridge(reason = 'tray-hide') {
 
 function exitDesktopForDisplay(message) {
   if (!control && !pendingPortal) return
-  geminiLive?.notifyDisplayChanged()
+  activeLive()?.notifyDisplayChanged()
   closeSession()
   send('error', message)
 }
@@ -1725,7 +2033,12 @@ async function chooseRegion(options) {
   if (selecting) return
   checkDesktopStart()
   stopMic()
-  session.takeOver()
+  if (session.task?.walkthrough) {
+    session.stop('正在切换共享区域，引导教学已停止', 'region-picker')
+  } else {
+    session.takeOver()
+  }
+  controlNumbers.invalidate('area_changed')
   const request = typeof options === 'string' ? { language: options } : (options ?? {})
   const display = resolveDisplay(screen, request.displayId ?? null)
   const picker = (selecting = new BrowserWindow({
@@ -1742,7 +2055,7 @@ async function chooseRegion(options) {
   restrict(picker)
   picker.setBounds(display.bounds)
   picker.setAlwaysOnTop(true, 'screen-saver')
-  const lang = request.language === 'zh' ? 'zh' : 'en'
+  const lang = request.language === 'zh' ? 'zh' : request.language === 'es' ? 'es' : 'en'
   const result = Promise.withResolvers()
   function onSelect(event, region) {
     if (event.sender !== picker.webContents || event.senderFrame !== picker.webContents.mainFrame) return
@@ -1899,29 +2212,28 @@ async function configure(options, notify = true) {
       }
       control = new Control(electron, win, {
         dryRun: settings.dryRun,
+        localAx: settings.localAx && axSessionType() !== 'wayland',
+        axTree: settings.axTree,
         displayId: targetDisplay.id,
         region,
+        guide: settings.guide,
         timing,
         overlay: mark,
         locate: host.locate,
         focus: (id) => {
           localAx.observeFocus(id)
           session.observeFocus(id)
+          controlNumbers.observeFocus(id)
         },
-        escape: () => {
-          if (!selecting) {
-            stopLive('escape')
-            stopSpeaking('escape')
-            stopMic('escape')
-            session.escape()
-          }
-        },
+        scroll: () => controlNumbers.notifyScroll(),
+        escape: escapeSession,
         user: ({ onPanel, changedFocus, duringInput, jitter }) => {
           if (
             !shouldTakeOver({
               phase: session.state.phase,
               countdownMs: session.state.countdownMs,
-              navigation: Boolean(session.task?.navigation),
+              navigation: Boolean(session.task?.navigation || session.task?.backgroundBrowser),
+              guide: Boolean(session.config.guide),
               moveTakeover: Boolean(session.config.moveTakeover),
               onPanel,
               changedFocus,
@@ -1932,8 +2244,9 @@ async function configure(options, notify = true) {
             return
           if (!onPanel && (changedFocus || turns.acoustic || (turns.current && !turns.current.committed)))
             supersedeSpeech()
-          const liveActiveAction = Boolean((session.controller && session.task?.live) || geminiLive?.pendingCalls.size > 0)
-          if (!onPanel && liveActiveAction) geminiLive?.interrupt('takeover')
+          const live = activeLive()
+          const liveActiveAction = Boolean((session.controller && session.task?.live) || live?.pendingCalls.size > 0)
+          if (!onPanel && liveActiveAction) live?.interrupt('takeover')
           session.takeOver()
         },
         fault: (reason) => {
@@ -1946,7 +2259,11 @@ async function configure(options, notify = true) {
       makePanel()
       if (!trayController?.isHidden()) bridge?.resumeDesktop?.()
     } else if (wasDesktop) makeStudio()
+    if (!app.isPackaged && process.env.SKYDIVE_BG_ALLOW_LOOPBACK === '1') {
+      effectiveSettings = { ...effectiveSettings, backgroundBrowserAllowLoopback: true }
+    }
     session.config = effectiveSettings
+    controlNumbers.notifyLocalAxChanged(effectiveSettings.localAx === true)
     if (effectiveSettings.localAx || effectiveSettings.axTree) getAxCollector()?.warmup()
     else closeAxCollector()
   } catch (e) {
@@ -1984,28 +2301,38 @@ async function startMic(options = false) {
     throw Error('麦克风权限未开启')
   }
   if (run !== voiceRun) return
-  const voiceDir = activeVoiceDir()
-  if (!voiceDir) {
+  const active = activeSpeechConfig(session.config.speed)
+  if (!active.ready) {
     if (isPtt && ptt.currentId() === pttId) ptt.cancel('voice-pack-missing')
-    throw Error('运行 npm run voice:install 安装中英语音包')
+    throw Error(
+      active.pack === MULTILINGUAL_SPEECH_PACK
+        ? '请先下载或导入多语言离线语音包'
+        : '运行 npm run voice:install 安装中英语音包',
+    )
   }
   audio.claimInput({
     id: 'local-mic',
     stop: (reason) => stopMic(reason),
   })
   const started = performance.now()
+  const streamingPack = Boolean(getSpeechPack(active.pack).streaming)
   bargeInOnset = new VoiceOnset()
-  if (!isPtt && !inStudio && (session.config.incremental || session.config.fastDecision)) {
+  // Non-streaming Whisper + Silero VAD emits no partials until utterance end + decode.
+  // Skip acoustic streaming-partial onset quarantine so >2.2s utterances are never dropped.
+  if (!isPtt && !inStudio && streamingPack && (session.config.incremental || session.config.fastDecision)) {
     onset = new VoiceOnset(timing)
   }
   speech.start({
-    path: voiceDir,
-    speed: session.config.speed,
-    lookahead: isPtt
-      ? false
-      : session.config.continuous
-        ? 'continuous'
-        : session.config.incremental && !session.config.localOcr,
+    path: active.path,
+    speed: active.speed,
+    pack: active.pack,
+    language: active.language,
+    lookahead:
+      isPtt || active.pack !== DEFAULT_SPEECH_PACK
+        ? false
+        : session.config.continuous
+          ? 'continuous'
+          : session.config.incremental && !session.config.localOcr,
     onError() {
       if (run === voiceRun) fault('语音模型启动失败，请检查模型文件')
     },
@@ -2072,8 +2399,8 @@ function permissionHandlers() {
   })
 }
 
-async function installSpeechPack(mode) {
-  const args = [join(root, 'tools', 'voice-install.mjs')]
+async function installSpeechPack(mode, pack) {
+  const args = [join(root, 'tools', 'voice-install.mjs'), '--pack', pack]
   const offline = mode === 'offline'
   if (offline) {
     const picked = await dialog.showOpenDialog(win, {
@@ -2083,7 +2410,7 @@ async function installSpeechPack(mode) {
     if (picked.canceled || !picked.filePaths?.[0]) return { canceled: true }
     const archive = picked.filePaths[0]
     if (!/\.tar\.bz2$/i.test(archive)) throw Error('请选择 .tar.bz2 格式的离线语音包归档')
-    args.push('--archive', archive)
+    args.push('--archive', archive, '--offline-only')
   }
   const useMirrors = mode === 'mirrors'
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
@@ -2105,7 +2432,8 @@ async function installSpeechPack(mode) {
     await download
   } catch (error) {
     if (offline) {
-      if (error.stderr?.includes('校验失败')) throw Error('离线语音归档校验失败，请确认文件完整且为官方中英语音包')
+      if (error.stderr?.includes('silero_vad.onnx')) throw Error('离线导入多语言语音包需要同目录下的 silero_vad.onnx')
+      if (error.stderr?.includes('校验失败')) throw Error('离线语音归档校验失败，请确认文件完整且为官方语音包')
       throw Error('离线语音归档导入失败，请检查文件后重试')
     }
     // voice-install exits with 2 when the source fails. Local I/O errors can't be fixed by mirrors.
@@ -2114,15 +2442,27 @@ async function installSpeechPack(mode) {
     }
     throw Error('语音包安装失败，请检查磁盘空间和写入权限')
   }
-  const voice = activeVoice()
+  const voice = resolveVoicePack(pack, speechResolveOpts())
   if (!voice) throw Error('请检查语音包路径')
   warmSpeech()
-  return { voice: true, voiceSource: voice.source }
+  return speechStatus()
+}
+
+function speechStatus() {
+  const { list: speechPacks, byId, selection } = speechPacksSnapshot()
+  const resolvedVoice = byId[selection.effectivePack]
+  return {
+    voice: selection.ready,
+    voiceSource: resolvedVoice?.source || null,
+    speechPack: selection.effectivePack,
+    speechRequestedPack: speechPack,
+    speechLanguage: selection.language,
+    speechPacks,
+  }
 }
 
 function capabilities() {
   const axSupported = supportsAxTree()
-  const voice = activeVoice()
   return {
     connection: { ...setup.status(), hasSaved: setup.hasSaved() },
     standby,
@@ -2137,8 +2477,7 @@ function capabilities() {
     fastDecider: fastProvider ? { name: fastProvider.name, model: fastProvider.model, endpoint: fastProvider.endpoint } : null,
     goalVerifier: goalVerifier ? { name: goalVerifier.name, endpoint: goalVerifier.endpoint } : null,
     defaultVisionSlot: defaultVisionSlot(config),
-    voice: Boolean(voice),
-    voiceSource: voice?.source || null,
+    ...speechStatus(),
     speechWarmup: speechWarmupEnabled,
     speechWarmupDisabledByEnv: process.env.SKYDIVE_SPEECH_WARMUP === '0',
     tts: tts.status(),
@@ -2150,7 +2489,7 @@ function capabilities() {
       ? globalPttController.capability()
       : detectGlobalPttCapability({ platform: process.platform, env: process.env }),
     shortcuts: shortcutManager ? shortcutManager.status() : null,
-    controlNumbers: false,
+    controlNumbers: axSupported,
     platform: process.platform,
     linuxSession:
       process.platform === 'linux'
@@ -2162,6 +2501,7 @@ function capabilities() {
         : null,
     controlCapabilities: control?.capabilities ?? null,
     displays: listDisplays(screen),
+    backgroundBrowser: { supported: true, experimental: true },
     axTree: {
       supported: axSupported,
       disabledByEnv: process.env.SKYDIVE_AX_TREE === '0',
@@ -2174,6 +2514,11 @@ function capabilities() {
       wayland: process.platform === 'linux' ? isWaylandSession(process.env) : false,
     },
   }
+}
+
+function toggleControlNumbers() {
+  if (!win || win.isDestroyed() || selecting || recordingShortcuts || trayController.captureBlocked()) return
+  void session.changeControlNumbers('toggle')
 }
 
 function setShortcutRecording(active) {
@@ -2200,6 +2545,7 @@ function setShortcutRecording(active) {
 }
 
 function register() {
+  const macBundle = process.platform === 'darwin' && app.isPackaged ? resolveMacBundlePath(process.execPath) : null
   let probing = false
   let verifiedLocal = null
   // Bind a successful image test to this exact connection without retaining the key.
@@ -2219,8 +2565,10 @@ function register() {
     // A late test packet must never reach Live or the command recognizer.
     if (testId !== undefined) return voiceTest.push(testId, chunk)
     if (tts.isGatingMic()) return
-    if (liveMic && geminiLive?.ready && audio.inputOwner?.id === 'gemini-live') {
-      geminiLive.pushAudio(chunk)
+    const live = activeLive()
+    const liveOwnerId = live === openaiRealtime ? 'openai-realtime' : 'gemini-live'
+    if (liveMic && live?.ready && audio.inputOwner?.id === liveOwnerId) {
+      live.pushAudio(chunk)
       return
     }
     if (!mic || audio.inputOwner?.id !== 'local-mic') return
@@ -2243,13 +2591,14 @@ function register() {
     if (!valid(e)) return
     try {
       if (trayController?.captureBlocked() && (
-        ['configure', 'submit', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveScreenShare', 'resume'].includes(op) ||
+        ['configure', 'submit', 'controlNumbers', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveScreenShare', 'resume', 'workflowRun', 'workflowDisambiguate'].includes(op) ||
         (op === 'voiceTest' && !data?.stop) ||
         (op === 'testMic' && data) || (op === 'mic' && data && data.action !== 'cancel')
       )) throw Error('应用已暂停，请先唤出窗口')
       switch (op) {
         case 'boot':
-          trayController?.setLanguage(data === 'en')
+          trayController?.setLanguage(data)
+          if (!speechPrefsInitialized) speechLanguage = data === 'zh' ? 'zh' : 'en'
           return capabilities()
         case 'expand':
           if (standby) makeStudio()
@@ -2262,14 +2611,37 @@ function register() {
         case 'voiceTest':
           if (!Number.isSafeInteger(data?.id)) return false
           if (data.stop) return voiceTest.stop(data.id)
-          if (!activeVoiceDir()) return 'missing'
+          if (!activeSpeechConfig().ready) return 'missing'
           return await voiceTest.start(data.id)
         case 'stopTts':
           return stopSpeaking('ui-stop')
         case 'setSpeechPrefs': {
+          let speechChanged = false
           if (data && typeof data === 'object') {
             if (typeof data.language === 'string') tts.setLanguage(data.language)
             if (typeof data.ttsHeadphones === 'boolean') tts.setHeadphones(data.ttsHeadphones)
+            if (typeof data.speechPack === 'string') {
+              const nextPack = normalizeSpeechPackId(data.speechPack, speechPack ?? DEFAULT_SPEECH_PACK)
+              if (nextPack !== speechPack) {
+                speechPack = nextPack
+                speechChanged = true
+              }
+              speechPrefsInitialized = true
+            }
+            if (typeof data.speechLanguage === 'string') {
+              const nextLang = normalizeSpeechLanguage(data.speechLanguage, speechLanguage)
+              if (nextLang !== speechLanguage) {
+                speechLanguage = nextLang
+                speechChanged = true
+              }
+              speechPrefsInitialized = true
+            }
+            if (speechChanged) {
+              if (voiceTest.active) voiceTest.stop(undefined, { cancelled: true })
+              if (mic || ptt.isActive()) stopMic('speech-switch')
+              if (!activeSpeechConfig().ready) speech.close()
+              else if (speechWarmupEnabled && (standby || control || practiceReady)) warmSpeech()
+            }
             if (typeof data.speechWarmup === 'boolean' && process.env.SKYDIVE_SPEECH_WARMUP !== '0') {
               speechWarmupEnabled = data.speechWarmup
               if (!speechWarmupEnabled && !mic && !voiceTest.active) speech.close()
@@ -2281,12 +2653,14 @@ function register() {
             speechWarmup: speechWarmupEnabled,
             speechWarmupDisabledByEnv: process.env.SKYDIVE_SPEECH_WARMUP === '0',
             tts: tts.status(),
+            ...speechStatus(),
           }
         }
         case 'permissions':
           if (process.platform === 'darwin') return {
             accessibility: systemPreferences.isTrustedAccessibilityClient(false),
             screen: systemPreferences.getMediaAccessStatus('screen') === 'granted',
+            canRevealApp: Boolean(macBundle),
           }
           break
         case 'doctor':
@@ -2304,6 +2678,10 @@ function register() {
           if (outcome?.action === 'openExternal' && outcome.url) await shell.openExternal(outcome.url)
           return updater.status()
         }
+        case 'revealMacApp':
+          // Reveal the running bundle, never a path supplied by the renderer.
+          if (macBundle) shell.showItemInFolder(macBundle)
+          break
         case 'openSettings':
           if (process.platform === 'win32' && data === 'microphone')
             await shell.openExternal('ms-settings:privacy-microphone')
@@ -2411,13 +2789,15 @@ function register() {
         case 'installVoice': {
           if (installing) return await installing
           // A reloaded window may rejoin a download, but must never start one.
-          const voice = activeVoice()
-          if (voice) return { voice: true, voiceSource: voice.source }
-          if (data === 'watch') return { voice: false }
+          const mode = typeof data === 'string' ? data : data?.mode
+          if (mode === 'watch') return speechStatus()
+          const pack = parseSpeechPackId(data?.pack ?? speechPack ?? DEFAULT_SPEECH_PACK)
+          if (!pack) throw Error('不支持的语音包')
+          if (resolveVoicePack(pack, speechResolveOpts())) return speechStatus()
           if (selecting || config.voicePath) throw Error('请检查语音包路径')
-          const mode = op === 'importVoice' ? 'offline' : data === 'mirrors' ? 'mirrors' : 'direct'
-          voiceProgress = mode === 'offline' ? null : ''
-          installing = installSpeechPack(mode).finally(() => {
+          const source = op === 'importVoice' ? 'offline' : mode === 'mirrors' ? 'mirrors' : 'direct'
+          voiceProgress = source === 'offline' ? null : ''
+          installing = installSpeechPack(source, pack).finally(() => {
             installing = null
             voiceProgress = ''
           })
@@ -2460,8 +2840,80 @@ function register() {
         case 'submit':
           if (typeof data === 'string') {
             supersedeSpeech()
-            geminiLive?.interrupt('superseded')
-            session.submit(data)
+            activeLive()?.interrupt('superseded')
+            if (workflowRunner && parseWorkflowTrigger(data)) {
+              workflowRunner.handleCommand(data, { voice: false })
+            } else {
+              session.submit(data)
+            }
+          }
+          break
+        case 'workflowList':
+          return workflowStore ? workflowStore.list() : []
+        case 'workflowLastDraft':
+          return session.lastCompletedTask ? extractWorkflowDraft(session.lastCompletedTask) : null
+        case 'workflowSave': {
+          if (!workflowStore) throw Error('工作流存储未初始化')
+          const saved = workflowStore.save(data)
+          send('workflowsChanged', workflowStore.list())
+          return saved
+        }
+        case 'workflowDelete': {
+          if (!workflowStore) throw Error('工作流存储未初始化')
+          const removed = workflowStore.remove(data)
+          send('workflowsChanged', removed.workflows)
+          return removed
+        }
+        case 'workflowExport':
+          if (!workflowStore) throw Error('工作流存储未初始化')
+          return workflowStore.exportJson(Array.isArray(data) ? data : data ? [data] : null)
+        case 'workflowImport': {
+          if (!workflowStore) throw Error('工作流存储未初始化')
+          const rawJson = typeof data === 'string' ? data : data?.json
+          const imported = workflowStore.importJson(rawJson, { replace: data?.replace === true })
+          send('workflowsChanged', imported.workflows)
+          return imported
+        }
+        case 'workflowRun': {
+          if (!workflowRunner) throw Error('工作流运行器未初始化')
+          supersedeSpeech()
+          activeLive()?.interrupt('superseded')
+          const res = data?.fromPending
+            ? workflowRunner.submitPendingParams({
+                id: data.id,
+                params: data.params,
+                voice: data.voice === true,
+              })
+            : workflowRunner.trigger(data?.id, {
+                providedParams: data?.params || {},
+                voice: data?.voice === true,
+                source: data?.source || 'ui',
+              })
+          return {
+            status: res.status,
+            workflow: res.workflow,
+            ...(res.missing ? { missing: res.missing } : {}),
+            voice: res.voice === true,
+          }
+        }
+        case 'workflowDisambiguate':
+          if (!data?.candidateId) throw Error('请选择要操作的目标控件')
+          session.resolveWorkflowDisambiguation(data.candidateId)
+          return { ok: true }
+        case 'workflowCancelPending':
+          workflowRunner?.cancelPendingParams()
+          return { ok: true }
+        case 'controlNumbers':
+          return session.changeControlNumbers(data?.action)
+        case 'openVerifiedSource':
+          if (
+            typeof data === 'string' &&
+            isSafeVerifiedSourceUrl(data, {
+              allowLoopbackHttp: Boolean(session.config.backgroundBrowserAllowLoopback),
+            }) &&
+            session.state.backgroundResult?.sources?.some((s) => s.url === data)
+          ) {
+            await shell.openExternal(data)
           }
           break
         case 'trialRunScroll': {
@@ -2469,7 +2921,7 @@ function register() {
             throw Error('请先开启真实桌面控制后再实际执行')
           }
           supersedeSpeech()
-          geminiLive?.interrupt('superseded')
+          activeLive()?.interrupt('superseded')
           const activeControl = control
           const capture = async (signal) => {
             if (process.platform === 'darwin' && systemPreferences.getMediaAccessStatus('screen') !== 'granted') return null
@@ -2481,10 +2933,12 @@ function register() {
           return await runTrialScroll(session, activeControl, data, capture)
         }
         case 'erase':
+          controlNumbers.invalidate('cleared')
           mark({ name: 'clear' })
           break
         case 'stop':
           pendingPortal?.abort()
+          controlNumbers.invalidate('stopped')
           stopLive('stop')
           stopMic('stop')
           session.stop()
@@ -2493,11 +2947,7 @@ function register() {
         case 'escape':
           pendingPortal?.abort()
           // Desktop Escape is handled independently by the hardware poll when available.
-          if (!control || !control.capabilities?.keyState) {
-            stopLive('escape')
-            stopMic('escape')
-            session.escape()
-          }
+          if (!control || !control.capabilities?.keyState) escapeSession()
           break
         case 'exit':
           closeSession()
@@ -2532,7 +2982,7 @@ function register() {
             hotkey: shortcut,
             voiceHotkey: voiceShortcut,
             shortcutConflicts,
-            controlNumbers: false,
+            controlNumbers: supportsAxTree(),
           }
         case 'setShortcuts': {
           if (!shortcutManager) return { ok: false, error: '快捷键管理未就绪' }
@@ -2571,14 +3021,16 @@ function register() {
           return await startLive(data)
         case 'liveStop':
           stopLive('user_stopped')
-          return { state: 'disconnected', ready: false, screenSharing: false }
+          return { provider: null, state: 'disconnected', ready: false, screenSharing: false }
         case 'liveScreenShare':
           return setLiveScreenShare(data)
-        case 'liveInterrupt':
-          geminiLive?.interrupt('user_interrupt')
-          return geminiLive?.status() ?? { state: 'disconnected', ready: false, screenSharing: false }
+        case 'liveInterrupt': {
+          const live = activeLive()
+          live?.interrupt('user_interrupt', data && typeof data === 'object' ? { playedMs: data.playedMs } : undefined)
+          return live?.status() ?? { provider: null, state: 'disconnected', ready: false, screenSharing: false }
+        }
         case 'livePlaybackEnded':
-          geminiLive?.notifyPlaybackEnded(data)
+          activeLive()?.notifyPlaybackEnded(data)
           break
         case 'review':
           stopSpeaking('review')
@@ -2586,7 +3038,7 @@ function register() {
           break
         case 'pause':
           supersedeSpeech()
-          geminiLive?.interrupt('paused')
+          activeLive()?.interrupt('paused')
           session.takeOver()
           break
         case 'resume':
@@ -2624,8 +3076,9 @@ function register() {
 }
 
 function cancelExternalMcpTask() {
-  if (session.task?.external && !session.task.navigation) {
+  if (session.task?.external && !session.task.navigation && !session.task.backgroundBrowser) {
     session.stop()
+    controlNumbers.invalidate('stopped')
     mark({ name: 'clearPreview' })
     mark({ name: 'clear' })
   }
@@ -2640,6 +3093,56 @@ else app.whenReady().then(async () => {
     safeStorage: electron.safeStorage,
     directory: userDataDir,
     base,
+  })
+  workflowStore = createWorkflowStore({
+    directory: app.getPath('userData'),
+  })
+  workflowRunner = createWorkflowRunner({
+    session,
+    store: workflowStore,
+    getConfig: () => session.config,
+    hasControl: () => Boolean(control),
+    assertDisplay: () => control?.assertDisplay(),
+    getArea: () => control?.area ?? null,
+    getFocusToken: focusToken,
+    getFocusName: (token) => control?.driver?.focusName?.(token),
+    getLocalAx: () => localAx,
+    getCanvasControls: (signal) => request('controls', null, signal),
+    locateOcr: (cmd, signal) => host.locate(cmd, signal),
+    hasAuthorizedVisionModel: () => {
+      if (standby || session.config.mode !== 'vision') return false
+      try {
+        const provider = selectModel(config, session.config.modelSlot)
+        return Boolean(provider && !provider.textOnly)
+      } catch {
+        return false
+      }
+    },
+    async relocateWithVision({ step, task, signal }) {
+      const cfg = task.config
+      const provider = selectModel(config, cfg.modelSlot)
+      const frame = await image(signal, cfg.speed === 'fast' && !cfg.localOcr)
+      signal.throwIfAborted()
+      const planner = nativePlanner(cfg.modelSlot, provider)
+      const actions = await planner(task, frame, signal)
+      signal.throwIfAborted()
+      const match = Array.isArray(actions) && actions.length === 1 && actions[0].name === step.name ? actions[0] : null
+      if (!match) {
+        return {
+          status: 'pause',
+          reason: 'target_not_found',
+          message: `视觉定位未能确认目标“${step.target || step.name}”，已暂停重放。`,
+        }
+      }
+      return { status: 'ready', action: match, controlLabel: step.target || '' }
+    },
+    async captureEvidence(signal) {
+      if (!control) return null
+      const frame = await image(signal, session.config.speed === 'fast' && !session.config.localOcr)
+      return visualEvidence(electron.nativeImage, frame)
+    },
+    compareEvidence,
+    onEvent: (op, value) => send(op, value),
   })
   updater = createUpdater({
     currentVersion: app.getVersion(),
@@ -2686,7 +3189,7 @@ else app.whenReady().then(async () => {
       isDesktopActive: () => !!control,
       isSelecting: () => !!selecting,
       hasGlobalShortcut: () => Boolean(shortcut || voiceShortcut),
-      canRevealListen: () => Boolean(activeVoiceDir() && !selecting),
+      canRevealListen: () => Boolean(activeSpeechConfig().ready && !selecting),
       onStopAll: (reason) => suspendCaptureAndBridge(reason),
       onResumeDesktopGate: () => bridge?.resumeDesktop?.(),
       onRevealWindow: () => revealWindow(win),
@@ -2700,6 +3203,7 @@ else app.whenReady().then(async () => {
     },
   })
   function triggerEmergencyStop(reason = 'emergency-stop') {
+    controlNumbers.invalidate('stopped')
     pendingPortal?.abort()
     void globalPttController?.cancel(reason)
     stopLive(reason)
@@ -2731,7 +3235,7 @@ else app.whenReady().then(async () => {
       electron.powerMonitor.getSystemIdleState(1) === 'locked' ||
       (process.platform === 'darwin' && macScreenLocked()),
     isCaptureBlocked: () => Boolean(trayController?.captureBlocked() || selecting || recordingShortcuts),
-    hasVoicePack: () => Boolean(activeVoiceDir()),
+    hasVoicePack: () => activeSpeechConfig().ready,
     isRealtimeActive: () => Boolean(liveMic || (audio.inputOwner && audio.inputOwner.id !== 'local-mic')),
     onStart: async (pttId) => {
       if (!win || win.isDestroyed() || selecting || recordingShortcuts || standby || (!control && !practiceReady)) {
@@ -2759,6 +3263,7 @@ else app.whenReady().then(async () => {
     voiceShortcut = st.registered.voiceToggle
     shortcutConflicts = {
       toggle: registered.conflicts.toggle,
+      controlNumbers: st.conflicts.controlNumbers,
       voice: st.conflicts.voiceToggle,
       globalPtt: st.conflicts.globalPtt,
       emergencyStop: st.conflicts.emergencyStop,
@@ -2779,8 +3284,9 @@ else app.whenReady().then(async () => {
     env: process.env,
     directory: app.getPath('userData'),
     reservedExternal: () => (shortcut ? [shortcut] : []),
-    controlNumbersEnabled: () => false,
+    controlNumbersEnabled: () => supportsAxTree(),
     handlers: {
+      controlNumbers: toggleControlNumbers,
       globalPtt: () => {
         if (recordingShortcuts) return
         void globalPttController.trigger()
@@ -2795,7 +3301,7 @@ else app.whenReady().then(async () => {
           send('globalPttBlocked', { reason: 'realtime-active', source: 'voiceToggle' })
           return
         }
-        if (!activeVoiceDir()) {
+        if (!activeSpeechConfig().ready) {
           send('globalPttBlocked', { reason: 'voice-pack-missing', source: 'voiceToggle' })
           return
         }

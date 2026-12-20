@@ -141,6 +141,29 @@ export function createMacKeyStateReader(api) {
   }
 }
 
+function macWorkspace(koffi) {
+  koffi.load('/System/Library/Frameworks/AppKit.framework/AppKit')
+  const objc = koffi.load('/usr/lib/libobjc.A.dylib')
+  const cls = objc.func('void *objc_getClass(const char *)')
+  const sel = objc.func('void *sel_registerName(const char *)')
+  const object = objc.func('objc_msgSend', 'void *', ['void *', 'void *'])
+  const pid = objc.func('objc_msgSend', 'int', ['void *', 'void *'])
+  const workspace = object(cls('NSWorkspace'), sel('sharedWorkspace'))
+  const frontSel = sel('frontmostApplication')
+  const pidSel = sel('processIdentifier')
+  function foreground() {
+    const current = workspace && object(workspace, frontSel)
+    const id = current && pid(current, pidSel)
+    return id && id !== process.pid ? id : null
+  }
+  return { objc, cls, sel, object, foreground }
+}
+
+export function openMacFocus() {
+  const { foreground } = macWorkspace(createRequire(import.meta.url)('koffi'))
+  return { foreground }
+}
+
 // Use private synthetic events at the session tap. The HID activity poll sees
 // only input presence, pointer position and Esc. No persistent global key hook.
 function macApi({ systemPreferences }) {
@@ -151,8 +174,7 @@ function macApi({ systemPreferences }) {
   const koffi = createRequire(import.meta.url)('koffi')
   const cg = koffi.load('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
   const cf = koffi.load('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
-  koffi.load('/System/Library/Frameworks/AppKit.framework/AppKit')
-  const objc = koffi.load('/usr/lib/libobjc.A.dylib')
+  const { objc, cls, sel, object, foreground } = macWorkspace(koffi)
   const point = koffi.struct({ x: 'double', y: 'double' })
   const release = cf.func('void CFRelease(void *)')
   const source = cg.func('void *CGEventSourceCreate(int)')(-1)
@@ -188,18 +210,11 @@ function macApi({ systemPreferences }) {
   const doubleBuf = Buffer.alloc(8)
   const rectBuf = Buffer.alloc(32)
   const strBuf = Buffer.alloc(256)
-  const cls = objc.func('void *objc_getClass(const char *)')
-  const sel = objc.func('void *sel_registerName(const char *)')
-  const object = objc.func('objc_msgSend', 'void *', ['void *', 'void *'])
   const utf8 = objc.func('objc_msgSend', 'str', ['void *', 'void *'])
-  const pid = objc.func('objc_msgSend', 'int', ['void *', 'void *'])
   const boolMsg = objc.func('objc_msgSend', 'bool', ['void *', 'void *'])
   const lookup = objc.func('objc_msgSend', 'void *', ['void *', 'void *', 'int'])
   const activate = objc.func('objc_msgSend', 'bool', ['void *', 'void *', 'unsigned long'])
-  const workspace = object(cls('NSWorkspace'), sel('sharedWorkspace'))
   const runningApp = cls('NSRunningApplication')
-  const frontSel = sel('frontmostApplication')
-  const pidSel = sel('processIdentifier')
   const terminatedSel = sel('isTerminated')
   const lookupSel = sel('runningApplicationWithProcessIdentifier:')
   const unhideSel = sel('unhide')
@@ -287,10 +302,7 @@ function macApi({ systemPreferences }) {
       if (!area || !Number.isFinite(area.width) || !Number.isFinite(area.height)) return null
       return findWindow({ area, minSize: 80, excludeSystemChrome: true })
     },
-    foreground() {
-      const current = workspace && object(workspace, frontSel)
-      return (current && pid(current, pidSel)) || 0
-    },
+    foreground,
     focusName(id) {
       const target = runningApp && lookup(runningApp, lookupSel, id)
       const name = target && !boolMsg(target, terminatedSel) && object(target, sel('localizedName'))
@@ -308,6 +320,8 @@ function macApi({ systemPreferences }) {
     },
     // Read physical key downs from HID, independently of the private event source above.
     counter: () => counter(1, 10),
+    // Read combined-session scroll wheel event count (kCGEventScrollWheel = 22).
+    wheelCounter: () => counter(0, 22),
     pressed: (code) => pressed(1, code),
     held: (btn) => held(1, btn),
     move(pos, type, btn) {
@@ -395,11 +409,13 @@ export function openMac(platform, _display, api = macApi(platform)) {
       const n = api.counter()
       const typing = n !== keysCounter && !esc
       keysCounter = n
+      const wheelSeq = typeof api.wheelCounter === 'function' ? api.wheelCounter() : undefined
       return {
         ...pos,
         esc,
         typing,
         buttons: Number(Boolean(api.held(0))) | (Number(Boolean(api.held(1))) << 2),
+        ...(wheelSeq !== undefined ? { wheelSeq } : {}),
       }
     },
     move(pos, dragging) {
