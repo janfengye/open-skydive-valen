@@ -15,7 +15,8 @@ import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { createSetup } from './setup.mjs'
 import { probeConnection } from './probe.mjs'
-import { cancelCodexLogin, closeCodexRuntime, readCodexStatus, startCodexLogin } from './codex-planner.mjs'
+import { createCodexBootstrapController } from './codex-bootstrap.mjs'
+import { cancelCodexLogin, closeCodexRuntime, readCodexStatus, setCodexUserDataDir, startCodexLogin } from './codex-planner.mjs'
 import { discoverLocalModels } from './local-discovery.mjs'
 import { SpeechPool } from './speech-pool.mjs'
 import electron from 'electron'
@@ -25,12 +26,20 @@ import { canvasGoal, canvasGoalMet, paletteNames } from '../src/canvas-state.mjs
 import { Session, defaults } from '../src/session.mjs'
 import { StalePlan } from '../src/planning-turn.mjs'
 import { snapshot, snapshotWithMeta, visualEvidence, compareEvidence, inspectTarget, isTargetStable, selectionPanels, revalidateAction, targetPadding } from './capture.mjs'
-import { captureAxPreview, captureDesktopSample, createAxCollector, observeDesktopFrame } from './ax.mjs'
+import {
+  canUseAxCollector,
+  captureAxPreview,
+  captureDesktopSample,
+  createAxCollector,
+  createLocalAxAccess,
+  observeDesktopFrame,
+} from './ax.mjs'
 import { VisualStream } from './visual-stream.mjs'
 import { watchPlanning } from './planning-watch.mjs'
 import { VoiceFlow, awaitingReplacement, literalClicks } from './voice-flow.mjs'
 import { cancelled, unfinished, voiceLabel } from './voice-intent.mjs'
 import { Control, applyControlCapabilitiesToSettings } from './control.mjs'
+import { runTrialScroll } from './trial-scroll.mjs'
 import { hasVerifiedWaylandEmergencyStop, isWaylandPortalDisabled, isWaylandSession, openWaylandPortal } from './wayland.mjs'
 import {
   createOverlayCaptureGuard,
@@ -49,7 +58,7 @@ import { indexDeepSeek } from './deepseek-vision.mjs'
 import { ControlIndex } from './control-index.mjs'
 import { planWithGoalCheck, requiresSave } from './goal-check.mjs'
 import { MAC_SETTINGS_URLS, runDoctor } from './doctor.mjs'
-import { modelFiles } from './speech.mjs'
+import { resolveVoice } from './speech.mjs'
 import { LocalTts } from './tts.mjs'
 import { createBridgeController } from './bridge.mjs'
 import { createUpdater } from './updater.mjs'
@@ -58,8 +67,9 @@ import { assertScreenUnlocked, registerShortcuts, sameWindowUrl, shouldMinimizeO
 import { macScreenLocked } from './macos.mjs'
 import { createTrayController } from './tray.mjs'
 import { PttSession } from './ptt.mjs'
+import { createGlobalPttController, createShortcutManager, detectGlobalPttCapability } from './global-ptt.mjs'
 
-const { app, BrowserWindow, Menu, globalShortcut, ipcMain, screen, shell, systemPreferences } = electron
+const { app, BrowserWindow, Menu, dialog, globalShortcut, ipcMain, screen, shell, systemPreferences } = electron
 const screenshotSize = (frame) => electron.nativeImage.createFromDataURL(frame).getSize()
 const nativePlanner = (slot, provider) => createNativePlanner(slot, provider, screenshotSize)
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -72,8 +82,10 @@ let config = base,
   fastDecider,
   fastGoalVerifier,
   setup,
+  codexBootstrap,
   updater,
-  installing = false
+  installing,
+  voiceProgress = ''
 
 function syncDeciders(next = config) {
   config = next
@@ -103,10 +115,14 @@ let win,
   axCollector,
   bridge,
   trayController,
+  globalPttController,
+  shortcutManager,
+  recordingShortcuts = false,
+  toggleShortcutHandler = null,
   geometry,
   shortcut = '',
   voiceShortcut = '',
-  shortcutConflicts = { toggle: false, voice: false }
+  shortcutConflicts = { toggle: false, voice: false, globalPtt: false, emergencyStop: false }
 const primaryInstance = claimSingleInstance(app, () =>
   trayController ? trayController.handleSecondInstance() : revealWindow(win),
 )
@@ -155,13 +171,21 @@ const executedActions = new WeakMap()
 const send = (op, value) => {
   if (win && !win.isDestroyed()) win.webContents.send('event', op, value)
 }
+const activeVoice = () =>
+  resolveVoice({
+    voicePath: config.voicePath,
+    env: process.env,
+    resourcesPath: process.resourcesPath,
+    appRoot: root,
+  })
+const activeVoiceDir = () => activeVoice()?.dir
 const voiceTest = createVoiceTest({
   speech,
   audio,
   send,
   busy: () => testingMic || mic || ptt.isActive() || control || pendingPortal || session.controller,
   allowMic: () => process.platform !== 'darwin' || systemPreferences.askForMediaAccess('microphone'),
-  getConfig: () => ({ path: config.voicePath, speed: session.config.speed }),
+  getConfig: () => ({ path: activeVoiceDir(), speed: session.config.speed }),
 })
 function restrict(w) {
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -207,12 +231,64 @@ function timing(stage, start) {
   else if (typeof stage === 'string' && stage.startsWith('invalidated')) console.warn('[skydive]', stage, ms + 'ms')
 }
 
+function axDisplayMeta(display) {
+  if (!display) return null
+  const origin =
+    display.bounds && typeof screen?.dipToScreenPoint === 'function'
+      ? screen.dipToScreenPoint({ x: display.bounds.x, y: display.bounds.y })
+      : null
+  return {
+    id: display.id,
+    bounds: display.bounds ? { ...display.bounds } : null,
+    scaleFactor: display.scaleFactor ?? 1,
+    ...(origin && Number.isFinite(origin.x) && Number.isFinite(origin.y)
+      ? { physicalOrigin: { x: Math.round(origin.x), y: Math.round(origin.y) } }
+      : {}),
+  }
+}
+
+function axDisplaysMeta() {
+  if (typeof screen?.getAllDisplays !== 'function') return null
+  return screen.getAllDisplays().map(axDisplayMeta).filter(Boolean)
+}
+
+function axSessionType() {
+  if (process.platform !== 'linux') return null
+  return isWaylandSession(process.env) ? 'wayland' : 'x11'
+}
+
+function resolveAxPid(id) {
+  return control?.driver?.focusPid?.(id) ?? null
+}
+
+function closeAxCollector() {
+  localAx.clear()
+  if (axCollector) {
+    void axCollector.close()
+    axCollector = null
+  }
+}
+
 function getAxCollector() {
-  if (!control || !session.config.axTree || !supportsAxTree()) return null
+  if (!control || !canUseAxCollector(session.config)) return null
   control.assertUnlocked()
   if (!axCollector) axCollector = createAxCollector()
   return axCollector
 }
+
+const localAx = createLocalAxAccess({
+  getConfig: () => session.config,
+  hasControl: () => Boolean(control),
+  assertAuthorized: () => control?.assertDisplay(),
+  getFocusToken: () => focusToken(),
+  resolvePid: resolveAxPid,
+  getArea: () => control?.area ?? null,
+  getPanels: () => (win && !win.isDestroyed() ? [win.getBounds()] : []),
+  getDisplay: () => axDisplayMeta(control?.display),
+  getDisplays: axDisplaysMeta,
+  getCollector: getAxCollector,
+  sessionType: axSessionType,
+})
 
 // Only a digest crosses the observation boundary. Never cache a previous frame as new evidence.
 const digest = (value) => createHash('sha256').update(value).digest('hex')
@@ -262,9 +338,13 @@ async function observeFrame(task, signal, compact) {
           return meta
         },
         focusToken,
+        resolvePid: resolveAxPid,
+        platform: process.platform,
+        sessionType: axSessionType(),
         getPanelBounds: () => win.getBounds(),
         getArea: () => control.area,
-        getDisplay: () => control.display,
+        getDisplay: () => axDisplayMeta(control.display),
+        getDisplays: axDisplaysMeta,
         assertDisplay: () => control.assertDisplay(),
         getAxCollector,
       })
@@ -376,7 +456,15 @@ function prepareSpeech(turn) {
       // its own frame and AX bindings, even if the spoken label is unchanged.
       if (settings.axTree) {
         const collector = getAxCollector()
-        if (collector) return captureAxPreview(control, collector, focusToken(), signal)
+        if (collector) {
+          return captureAxPreview(control, collector, focusToken(), signal, {
+            platform: process.platform,
+            resolvePid: resolveAxPid,
+            display: axDisplayMeta(control.display),
+            displays: axDisplaysMeta(),
+            sessionType: axSessionType(),
+          })
+        }
         return
       }
       if (settings.prelocate && intent && !intent.desired) {
@@ -609,6 +697,7 @@ const host = {
   focusToken,
   focusName: (focus) => control?.driver.focusName?.(focus),
   async openAddress({ url, edge }, signal) {
+    if (session.config.dryRun) throw Error('预演模式下禁止打开外部链接或应用')
     signal.throwIfAborted()
     try {
       if (!edge || process.platform === 'win32') {
@@ -668,7 +757,18 @@ const host = {
     if (!control || !session.config.axTree || !supportsAxTree() || !axCollector) {
       return Promise.resolve({ ok: false, reason: 'ax_unavailable' })
     }
-    return axCollector.hitTest({ ...request, excludePid: process.pid }, signal)
+    const st = axSessionType()
+    const displays = axDisplaysMeta()
+    return axCollector.hitTest(
+      {
+        ...request,
+        display: axDisplayMeta(control.display),
+        ...(Array.isArray(displays) ? { displays } : {}),
+        ...(st ? { sessionType: st } : {}),
+        excludePid: process.pid,
+      },
+      signal,
+    )
   },
   async recheck(before, a, signal, compact) {
     mark({ name: 'clearPreview' })
@@ -1034,6 +1134,7 @@ function preferredWarmSpeed() {
 // Preload local recognizer weights in the background without opening the mic
 // or requesting audio capture permissions.
 function warmSpeech(speed = preferredWarmSpeed()) {
+  const voiceDir = activeVoiceDir()
   if (
     !speechWarmupEnabled ||
     mic ||
@@ -1043,12 +1144,12 @@ function warmSpeech(speed = preferredWarmSpeed()) {
     win.isDestroyed() ||
     !win.isVisible() ||
     win.isMinimized() ||
-    !modelFiles(config.voicePath)
+    !voiceDir
   )
     return false
   const started = performance.now()
   return speech.warm({
-    path: config.voicePath,
+    path: voiceDir,
     speed,
     onWarm: () => timing('speechWarm', started),
     onError: () => {},
@@ -1094,10 +1195,20 @@ const overlayCaptureGuard = createOverlayCaptureGuard({
   },
 })
 
+let overlayReady = false
+let pendingOverlayMarks = []
+
 function mark(a) {
   if (!a || typeof a !== 'object') return
   overlayCaptureGuard.noteMark(a)
-  if (overlay && !overlay.isDestroyed()) overlay.webContents.send('mark', a)
+  if (!overlay || overlay.isDestroyed()) return
+  if (overlayReady) {
+    overlay.webContents.send('mark', a)
+  } else {
+    if (a.name === 'clear') pendingOverlayMarks = [a]
+    else if (a.name === 'clearPreview') pendingOverlayMarks = pendingOverlayMarks.filter((item) => !item.preview && item.name !== 'pointer')
+    else pendingOverlayMarks.push(a)
+  }
 }
 
 // Only opt-in OCR can use a speculative frame. Neither the partial text
@@ -1514,7 +1625,10 @@ function stopMic(reason = 'mic-stop') {
   testingMic = false
   stopSpeaking(reason)
   audio.releaseInput('local-mic')
+  // A global hold can be starting while we retire a panel hold or toggle mic.
+  const pttId = ptt.currentId()
   ptt.cancel(reason)
+  void globalPttController?.cancel(reason, pttId)
   targets.clear()
   stream.stop()
   if (session.task?.flow && session.controller) session.stop()
@@ -1541,20 +1655,20 @@ function supersedeSpeech() {
 function dispose({ keepSpeech = false } = {}) {
   pendingPortal?.abort()
   pendingPortal = null
+  void globalPttController?.cancel('dispose')
   stopLive('dispose')
   audio.stopAll('dispose')
   stopMic('dispose')
   if (!keepSpeech) speech.close()
   session.forget()
   closeCodexRuntime()
-  if (axCollector) {
-    void axCollector.close()
-    axCollector = null
-  }
+  closeAxCollector()
   control?.close()
   control = null
   if (overlay && !overlay.isDestroyed()) overlay.destroy()
   overlay = null
+  overlayReady = false
+  pendingOverlayMarks = []
   overlayCaptureGuard.reset()
 }
 
@@ -1712,12 +1826,19 @@ function makePanel() {
   overlay.setIgnoreMouseEvents(true, { forward: true })
   overlay.setAlwaysOnTop(true, 'pop-up-menu')
   overlay.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
-  overlay.loadFile(join(root, 'ui/overlay.html')).then(() => {
-    if (overlay && !overlay.isDestroyed()) {
-      overlay.setBounds(control.area)
-      overlay.showInactive()
+  const currentOverlay = overlay
+  overlayReady = false
+  pendingOverlayMarks = []
+  currentOverlay.loadFile(join(root, 'ui/overlay.html')).then(() => {
+    if (overlay === currentOverlay && !currentOverlay.isDestroyed()) {
+      currentOverlay.setBounds(control.area)
+      currentOverlay.showInactive()
+      overlayReady = true
+      const queued = pendingOverlayMarks
+      pendingOverlayMarks = []
+      for (const item of queued) currentOverlay.webContents.send('mark', item)
     }
-  })
+  }).catch(() => {})
 }
 
 function makeStudio() {
@@ -1764,7 +1885,7 @@ async function configure(options, notify = true) {
   try {
     if (settings.desktop) {
       checkDesktopStart()
-      if (process.platform === 'linux' && isWaylandSession()) {
+      if (process.platform === 'linux' && isWaylandSession() && !settings.dryRun) {
         pendingPortal = pending = new AbortController()
         portal = await openWaylandPortal(electron, targetDisplay, {
           signal: pending.signal,
@@ -1777,12 +1898,16 @@ async function configure(options, notify = true) {
         if (!sameDisplayMetrics(targetDisplay, portal.display)) throw Error('显示器已变化，请重新选择屏幕')
       }
       control = new Control(electron, win, {
+        dryRun: settings.dryRun,
         displayId: targetDisplay.id,
         region,
         timing,
         overlay: mark,
         locate: host.locate,
-        focus: (id) => session.observeFocus(id),
+        focus: (id) => {
+          localAx.observeFocus(id)
+          session.observeFocus(id)
+        },
         escape: () => {
           if (!selecting) {
             stopLive('escape')
@@ -1822,7 +1947,8 @@ async function configure(options, notify = true) {
       if (!trayController?.isHidden()) bridge?.resumeDesktop?.()
     } else if (wasDesktop) makeStudio()
     session.config = effectiveSettings
-    if (effectiveSettings.axTree) getAxCollector()?.warmup()
+    if (effectiveSettings.localAx || effectiveSettings.axTree) getAxCollector()?.warmup()
+    else closeAxCollector()
   } catch (e) {
     portal?.close()
     if (pending?.signal.aborted && pendingPortal !== pending) throw Error('已取消 Wayland Portal 授权')
@@ -1841,19 +1967,28 @@ async function configure(options, notify = true) {
 async function startMic(options = false) {
   const inStudio = typeof options === 'object' && options !== null ? options.inStudio === true : options === true
   const isPtt = typeof options === 'object' && options !== null && options.ptt === true
+  const isGlobalPtt = isPtt && options.global === true
   const pttId = isPtt ? options.pttId : null
   if (inStudio && (session.config.mode !== 'local' || control || session.config.guide || session.controller))
     throw Error('请先回到本地练习画布')
+  if (isGlobalPtt && (liveMic || (audio.inputOwner && audio.inputOwner.id !== 'local-mic'))) {
+    throw Error('实时语音通话进行中，已暂停全局按住说话以避免双重收音')
+  }
   stopSpeaking('mic-start')
   liveRun++
   if (mic || ptt.isActive()) stopMic('mic-restart')
   const run = ++voiceRun
   if (isPtt) ptt.begin(pttId)
   if (process.platform === 'darwin' && !(await systemPreferences.askForMediaAccess('microphone'))) {
+    if (isPtt && ptt.currentId() === pttId) ptt.cancel('mic-permission-denied')
     throw Error('麦克风权限未开启')
   }
   if (run !== voiceRun) return
-  if (!modelFiles(config.voicePath)) throw Error('运行 npm run voice:install 安装中英语音包')
+  const voiceDir = activeVoiceDir()
+  if (!voiceDir) {
+    if (isPtt && ptt.currentId() === pttId) ptt.cancel('voice-pack-missing')
+    throw Error('运行 npm run voice:install 安装中英语音包')
+  }
   audio.claimInput({
     id: 'local-mic',
     stop: (reason) => stopMic(reason),
@@ -1864,7 +1999,7 @@ async function startMic(options = false) {
     onset = new VoiceOnset(timing)
   }
   speech.start({
-    path: config.voicePath,
+    path: voiceDir,
     speed: session.config.speed,
     lookahead: isPtt
       ? false
@@ -1937,21 +2072,73 @@ function permissionHandlers() {
   })
 }
 
+async function installSpeechPack(mode) {
+  const args = [join(root, 'tools', 'voice-install.mjs')]
+  const offline = mode === 'offline'
+  if (offline) {
+    const picked = await dialog.showOpenDialog(win, {
+      properties: ['openFile'],
+      filters: [{ name: 'Speech Pack (.tar.bz2)', extensions: ['bz2'] }],
+    })
+    if (picked.canceled || !picked.filePaths?.[0]) return { canceled: true }
+    const archive = picked.filePaths[0]
+    if (!/\.tar\.bz2$/i.test(archive)) throw Error('请选择 .tar.bz2 格式的离线语音包归档')
+    args.push('--archive', archive)
+  }
+  const useMirrors = mode === 'mirrors'
+  const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+  if (useMirrors && !base.customVoiceSource) env.SKYDIVE_GITHUB_MIRRORS = 'auto'
+  const download = promisify(execFile)(process.execPath, args, {
+    env,
+    windowsHide: true,
+    timeout: 900000,
+    maxBuffer: 4 * 1024 * 1024,
+  })
+  createInterface({ input: download.child.stdout }).on('line', (line) => {
+    const match = /^已下载 (\d+\.\d MB(?: \d+%)?)$/.exec(line)
+    if (match) {
+      voiceProgress = match[1]
+      send('voiceProgress', voiceProgress)
+    }
+  })
+  try {
+    await download
+  } catch (error) {
+    if (offline) {
+      if (error.stderr?.includes('校验失败')) throw Error('离线语音归档校验失败，请确认文件完整且为官方中英语音包')
+      throw Error('离线语音归档导入失败，请检查文件后重试')
+    }
+    // voice-install exits with 2 when the source fails. Local I/O errors can't be fixed by mirrors.
+    if (error.code === 2 || error.killed) {
+      return { voice: false, offerMirrors: !base.customVoiceSource && !useMirrors }
+    }
+    throw Error('语音包安装失败，请检查磁盘空间和写入权限')
+  }
+  const voice = activeVoice()
+  if (!voice) throw Error('请检查语音包路径')
+  warmSpeech()
+  return { voice: true, voiceSource: voice.source }
+}
+
 function capabilities() {
   const axSupported = supportsAxTree()
+  const voice = activeVoice()
   return {
-    connection: setup.status(),
+    connection: { ...setup.status(), hasSaved: setup.hasSaved() },
     standby,
     updater: updater ? updater.status() : null,
     mcpBridge: bridge ? bridge.status() : null,
     canInstallVoice: !config.voicePath,
+    voiceDownload: installing ? voiceProgress : null,
+    voiceImporting: installing != null && voiceProgress === null,
     mode: session.config.mode,
     settings: session.config,
     ...modelMenu(config),
     fastDecider: fastProvider ? { name: fastProvider.name, model: fastProvider.model, endpoint: fastProvider.endpoint } : null,
     goalVerifier: goalVerifier ? { name: goalVerifier.name, endpoint: goalVerifier.endpoint } : null,
     defaultVisionSlot: defaultVisionSlot(config),
-    voice: !!modelFiles(config.voicePath),
+    voice: Boolean(voice),
+    voiceSource: voice?.source || null,
     speechWarmup: speechWarmupEnabled,
     speechWarmupDisabledByEnv: process.env.SKYDIVE_SPEECH_WARMUP === '0',
     tts: tts.status(),
@@ -1959,7 +2146,11 @@ function capabilities() {
     voiceHotkey: voiceShortcut,
     shortcutConflicts,
     tray: trayController ? trayController.status() : null,
-    globalPtt: { supported: false, reason: 'in-panel-only' },
+    globalPtt: globalPttController
+      ? globalPttController.capability()
+      : detectGlobalPttCapability({ platform: process.platform, env: process.env }),
+    shortcuts: shortcutManager ? shortcutManager.status() : null,
+    controlNumbers: false,
     platform: process.platform,
     linuxSession:
       process.platform === 'linux'
@@ -1974,9 +2165,38 @@ function capabilities() {
     axTree: {
       supported: axSupported,
       disabledByEnv: process.env.SKYDIVE_AX_TREE === '0',
-      trusted: axSupported ? Boolean(systemPreferences.isTrustedAccessibilityClient?.(false)) : false,
+      platform: process.platform,
+      trusted: axSupported
+        ? process.platform === 'darwin'
+          ? Boolean(systemPreferences.isTrustedAccessibilityClient?.(false))
+          : null
+        : false,
+      wayland: process.platform === 'linux' ? isWaylandSession(process.env) : false,
     },
   }
+}
+
+function setShortcutRecording(active) {
+  const want = active === true
+  if (recordingShortcuts === want) return recordingShortcuts
+  recordingShortcuts = want
+  if (want) {
+    void globalPttController?.cancel('recording-shortcuts')
+    if (shortcut) {
+      try {
+        globalShortcut.unregister(shortcut)
+      } catch {}
+    }
+    shortcutManager?.setSuspended(true)
+  } else {
+    if (shortcut && toggleShortcutHandler) {
+      try {
+        globalShortcut.register(shortcut, toggleShortcutHandler)
+      } catch {}
+    }
+    shortcutManager?.setSuspended(false)
+  }
+  return recordingShortcuts
 }
 
 function register() {
@@ -2023,7 +2243,7 @@ function register() {
     if (!valid(e)) return
     try {
       if (trayController?.captureBlocked() && (
-        ['configure', 'submit', 'selectRegion', 'liveStart', 'liveScreenShare', 'resume'].includes(op) ||
+        ['configure', 'submit', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveScreenShare', 'resume'].includes(op) ||
         (op === 'voiceTest' && !data?.stop) ||
         (op === 'testMic' && data) || (op === 'mic' && data && data.action !== 'cancel')
       )) throw Error('应用已暂停，请先唤出窗口')
@@ -2042,7 +2262,7 @@ function register() {
         case 'voiceTest':
           if (!Number.isSafeInteger(data?.id)) return false
           if (data.stop) return voiceTest.stop(data.id)
-          if (!modelFiles(config.voicePath)) return 'missing'
+          if (!activeVoiceDir()) return 'missing'
           return await voiceTest.start(data.id)
         case 'stopTts':
           return stopSpeaking('ui-stop')
@@ -2070,7 +2290,7 @@ function register() {
           }
           break
         case 'doctor':
-          return await runDoctor({ systemPreferences, config })
+          return await runDoctor({ systemPreferences, config, resourcesPath: process.resourcesPath, appRoot: root })
         case 'checkUpdate':
           return await updater.check()
         case 'setAutoUpdate':
@@ -2120,6 +2340,36 @@ function register() {
           // The renderer cannot navigate. Reload only the existing packaged window.
           win.webContents.reload()
           break
+        case 'codexPrepare': {
+          if (control || selecting) throw Error('请先退出桌面控制')
+          if (!codexBootstrap) return { ok: false, code: 'unsupportedPlatform' }
+          const res = await codexBootstrap.prepare({
+            useMirrors: data === 'mirrors',
+            onProgress: (progress) => send('codexProgress', progress),
+          })
+          return res.ok
+            ? { ok: true, version: res.version, source: res.source, tag: res.tag }
+            : { ok: false, code: res.code || 'downloadFailed', offerMirrors: res.offerMirrors === true }
+        }
+        case 'codexImportArchive': {
+          if (control || selecting) throw Error('请先退出桌面控制')
+          if (!codexBootstrap) return { ok: false, code: 'unsupportedPlatform' }
+          const asset = codexBootstrap.assetInfo()
+          const extensions = asset?.archiveType === 'zip' ? ['zip'] : ['gz', 'tgz']
+          const picked = await dialog.showOpenDialog(win, {
+            properties: ['openFile'],
+            filters: [{ name: 'Codex Archive', extensions }],
+          })
+          if (picked.canceled || !picked.filePaths?.[0]) return { ok: false, code: 'cancelled' }
+          const res = await codexBootstrap.importArchive(picked.filePaths[0], {
+            onProgress: (progress) => send('codexProgress', progress),
+          })
+          return res.ok
+            ? { ok: true, version: res.version, source: res.source, tag: res.tag }
+            : { ok: false, code: res.code || 'checksumMismatch' }
+        }
+        case 'codexCancelPrepare':
+          return codexBootstrap ? codexBootstrap.cancel() : false
         case 'codexStatus':
           return await readCodexStatus()
         case 'codexLogin':
@@ -2157,31 +2407,22 @@ function register() {
           syncDeciders(setup.config)
           await configure({ ...defaults }, false)
           return capabilities()
-        case 'installVoice':
-          if (selecting || installing || config.voicePath) throw Error('请检查语音包路径')
-          if (!modelFiles()) {
-            installing = true
-            try {
-              const download = promisify(execFile)(process.execPath, [join(root, 'tools', 'voice-install.mjs')], {
-                env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-                windowsHide: true,
-                timeout: 900000,
-                maxBuffer: 4 * 1024 * 1024,
-              })
-              createInterface({ input: download.child.stdout }).on('line', (line) => {
-                const match = /^已下载 (\d+\.\d MB(?: \d+%)?)$/.exec(line)
-                if (match) send('voiceProgress', match[1])
-              })
-              await download
-              if (!modelFiles()) throw Error()
-            } catch {
-              throw Error('下载失败，请检查网络或镜像后重试')
-            } finally {
-              installing = false
-            }
-          }
-          warmSpeech()
-          return capabilities()
+        case 'importVoice':
+        case 'installVoice': {
+          if (installing) return await installing
+          // A reloaded window may rejoin a download, but must never start one.
+          const voice = activeVoice()
+          if (voice) return { voice: true, voiceSource: voice.source }
+          if (data === 'watch') return { voice: false }
+          if (selecting || config.voicePath) throw Error('请检查语音包路径')
+          const mode = op === 'importVoice' ? 'offline' : data === 'mirrors' ? 'mirrors' : 'direct'
+          voiceProgress = mode === 'offline' ? null : ''
+          installing = installSpeechPack(mode).finally(() => {
+            installing = null
+            voiceProgress = ''
+          })
+          return await installing
+        }
         case 'displays':
           return listDisplays(screen)
         case 'selectRegion':
@@ -2207,6 +2448,15 @@ function register() {
         case 'configure':
           await configure(data)
           break
+        case 'localAxSnapshot':
+          return await localAx.snapshot(data && typeof data === 'object' ? data : {})
+        case 'localAxHitTest':
+          return await localAx.hitTest(data && typeof data === 'object' ? data : {})
+        case 'localAxState':
+          return localAx.getCached()
+        case 'localAxClear':
+          localAx.clear()
+          return true
         case 'submit':
           if (typeof data === 'string') {
             supersedeSpeech()
@@ -2214,6 +2464,22 @@ function register() {
             session.submit(data)
           }
           break
+        case 'trialRunScroll': {
+          if (!control || control.closed || !session.config.desktop || session.config.dryRun || session.config.guide) {
+            throw Error('请先开启真实桌面控制后再实际执行')
+          }
+          supersedeSpeech()
+          geminiLive?.interrupt('superseded')
+          const activeControl = control
+          const capture = async (signal) => {
+            if (process.platform === 'darwin' && systemPreferences.getMediaAccessStatus('screen') !== 'granted') return null
+            const frame = await snapshot(electron, activeControl, win, session.config.region, signal, false, {
+              overlay: overlayCaptureGuard,
+            })
+            return digest(frame)
+          }
+          return await runTrialScroll(session, activeControl, data, capture)
+        }
         case 'erase':
           mark({ name: 'clear' })
           break
@@ -2257,6 +2523,50 @@ function register() {
           return trayController ? trayController.hideToTray('renderer-hide') : false
         case 'trayStatus':
           return trayController ? trayController.status() : null
+        case 'getShortcuts':
+          return {
+            shortcuts: shortcutManager ? shortcutManager.status() : null,
+            globalPtt: globalPttController
+              ? globalPttController.capability()
+              : detectGlobalPttCapability({ platform: process.platform, env: process.env }),
+            hotkey: shortcut,
+            voiceHotkey: voiceShortcut,
+            shortcutConflicts,
+            controlNumbers: false,
+          }
+        case 'setShortcuts': {
+          if (!shortcutManager) return { ok: false, error: '快捷键管理未就绪' }
+          setShortcutRecording(false)
+          const result = shortcutManager.update(data)
+          return {
+            ...result,
+            globalPtt: globalPttController ? globalPttController.capability() : null,
+            hotkey: shortcut,
+            voiceHotkey: voiceShortcut,
+            shortcutConflicts,
+          }
+        }
+        case 'resetShortcuts': {
+          if (!shortcutManager) return { ok: false, error: '快捷键管理未就绪' }
+          setShortcutRecording(false)
+          const result = shortcutManager.reset()
+          return {
+            ...result,
+            globalPtt: globalPttController ? globalPttController.capability() : null,
+            hotkey: shortcut,
+            voiceHotkey: voiceShortcut,
+            shortcutConflicts,
+          }
+        }
+        case 'setShortcutRecording':
+          return setShortcutRecording(data === true)
+        case 'globalPttEvent': {
+          if (!globalPttController || !data || typeof data !== 'object') return false
+          if (data.action === 'mic-lost' || data.action === 'mic-error' || data.action === 'cancel') {
+            return await globalPttController.cancel(data.reason || data.action, data.pttId ?? undefined)
+          }
+          return false
+        }
         case 'liveStart':
           return await startLive(data)
         case 'liveStop':
@@ -2323,9 +2633,12 @@ function cancelExternalMcpTask() {
 
 if (!primaryInstance) app.quit()
 else app.whenReady().then(async () => {
+  const userDataDir = app.getPath('userData')
+  setCodexUserDataDir(userDataDir)
+  codexBootstrap = createCodexBootstrapController({ userDataDir })
   setup = createSetup({
     safeStorage: electron.safeStorage,
-    directory: app.getPath('userData'),
+    directory: userDataDir,
     base,
   })
   updater = createUpdater({
@@ -2373,7 +2686,7 @@ else app.whenReady().then(async () => {
       isDesktopActive: () => !!control,
       isSelecting: () => !!selecting,
       hasGlobalShortcut: () => Boolean(shortcut || voiceShortcut),
-      canRevealListen: () => Boolean(modelFiles(config.voicePath) && !selecting),
+      canRevealListen: () => Boolean(activeVoiceDir() && !selecting),
       onStopAll: (reason) => suspendCaptureAndBridge(reason),
       onResumeDesktopGate: () => bridge?.resumeDesktop?.(),
       onRevealWindow: () => revealWindow(win),
@@ -2381,41 +2694,123 @@ else app.whenReady().then(async () => {
         if (wantOn === false) stopMic('tray-stop-voice')
         else send('voiceToggle', { fromTray: true })
       },
-      onEmergencyStop: () => {
-        pendingPortal?.abort()
-        stopLive('tray-emergency-stop')
-        stopMic('tray-emergency-stop')
-        session.stop()
-        mark({ name: 'clear' })
-      },
+      onEmergencyStop: () => triggerEmergencyStop('tray-emergency-stop'),
       onStatusChange: (status) => send('trayStatus', status),
       onQuit: () => app.quit(),
     },
   })
-  const registered = registerShortcuts(globalShortcut, process.platform, {
-    toggle: () => {
-      if (!win || win.isDestroyed() || selecting) return
-      if (win.isVisible() && !trayController.isHidden()) {
-        if (trayController.status().trayEnabled) {
-          trayController.hideToTray('shortcut-toggle')
-        } else {
-          closeSession()
-          if (win.isVisible()) win.hide()
-        }
+  function triggerEmergencyStop(reason = 'emergency-stop') {
+    pendingPortal?.abort()
+    void globalPttController?.cancel(reason)
+    stopLive(reason)
+    stopMic(reason)
+    session.stop()
+    mark({ name: 'clear' })
+  }
+  toggleShortcutHandler = () => {
+    if (!win || win.isDestroyed() || selecting || recordingShortcuts) return
+    if (win.isVisible() && !trayController.isHidden()) {
+      if (trayController.status().trayEnabled) {
+        trayController.hideToTray('shortcut-toggle')
       } else {
-        trayController.reveal()
+        closeSession()
+        if (win.isVisible()) win.hide()
       }
-    },
-    voice: () => {
-      if (!win || win.isDestroyed() || selecting) return
-      stopSpeaking('voice-hotkey')
-      trayController.reveal({ allowListen: false })
-      if (!trayController.captureBlocked()) send('voiceToggle')
-    },
+    } else {
+      trayController.reveal()
+    }
+  }
+  const registered = registerShortcuts(globalShortcut, process.platform, {
+    toggle: toggleShortcutHandler,
   })
   shortcut = registered.toggle
-  voiceShortcut = registered.voice
-  shortcutConflicts = registered.conflicts
+  globalPttController = createGlobalPttController({
+    platform: process.platform,
+    env: process.env,
+    isScreenLocked: () =>
+      electron.powerMonitor.getSystemIdleState(1) === 'locked' ||
+      (process.platform === 'darwin' && macScreenLocked()),
+    isCaptureBlocked: () => Boolean(trayController?.captureBlocked() || selecting || recordingShortcuts),
+    hasVoicePack: () => Boolean(activeVoiceDir()),
+    isRealtimeActive: () => Boolean(liveMic || (audio.inputOwner && audio.inputOwner.id !== 'local-mic')),
+    onStart: async (pttId) => {
+      if (!win || win.isDestroyed() || selecting || recordingShortcuts || standby || (!control && !practiceReady)) {
+        return false
+      }
+      const sampleRate = await startMic({ ptt: true, pttId, global: true })
+      if (!sampleRate) return false
+      // Never focus or activate the Open Skydive window during Global PTT.
+      send('globalPttStart', { pttId, sampleRate })
+      return true
+    },
+    onCommit: async (pttId) => await commitPttMic(pttId),
+    onCancel: async (reason, pttId) => {
+      if (ptt.currentId() === pttId) stopMic(reason)
+    },
+    onBlocked: (reason, detail) => {
+      send('globalPttBlocked', { reason, detail })
+    },
+    onStateChange: (next) => {
+      send('globalPttState', next)
+      trayController?.refreshMenu()
+    },
+  })
+  const syncShortcutState = (st) => {
+    voiceShortcut = st.registered.voiceToggle
+    shortcutConflicts = {
+      toggle: registered.conflicts.toggle,
+      voice: st.conflicts.voiceToggle,
+      globalPtt: st.conflicts.globalPtt,
+      emergencyStop: st.conflicts.emergencyStop,
+    }
+    globalPttController.setAccelerator(st.values.globalPtt)
+    globalPttController.setEnabled(st.globalPttEnabled)
+    send('shortcutsUpdated', {
+      shortcuts: st,
+      globalPtt: globalPttController.capability(),
+      hotkey: shortcut,
+      voiceHotkey: voiceShortcut,
+      shortcutConflicts,
+    })
+  }
+  shortcutManager = createShortcutManager({
+    globalShortcut,
+    platform: process.platform,
+    env: process.env,
+    directory: app.getPath('userData'),
+    reservedExternal: () => (shortcut ? [shortcut] : []),
+    controlNumbersEnabled: () => false,
+    handlers: {
+      globalPtt: () => {
+        if (recordingShortcuts) return
+        void globalPttController.trigger()
+      },
+      voiceToggle: () => {
+        if (!win || win.isDestroyed() || selecting || recordingShortcuts) return
+        if (globalPttController?.isActive()) {
+          void globalPttController.cancel('voice-hotkey')
+          return
+        }
+        if (liveMic || (audio.inputOwner && audio.inputOwner.id !== 'local-mic')) {
+          send('globalPttBlocked', { reason: 'realtime-active', source: 'voiceToggle' })
+          return
+        }
+        if (!activeVoiceDir()) {
+          send('globalPttBlocked', { reason: 'voice-pack-missing', source: 'voiceToggle' })
+          return
+        }
+        stopSpeaking('voice-hotkey')
+        trayController.reveal({ allowListen: false })
+        if (!trayController.captureBlocked()) send('voiceToggle')
+      },
+      emergencyStop: () => {
+        if (recordingShortcuts) return
+        triggerEmergencyStop('shortcut-emergency-stop')
+      },
+    },
+    onChange: (st) => syncShortcutState(st),
+  })
+  syncShortcutState(shortcutManager.status())
   win.webContents.on('before-input-event', (_event, input) => {
     if (input.type === 'keyDown' && (input.meta || input.control) && input.key.toLowerCase() === 'q') {
       trayController.quit()
@@ -2430,7 +2825,11 @@ else app.whenReady().then(async () => {
     selecting?.destroy()
     dispose()
   })
+  win.on('blur', () => {
+    if (recordingShortcuts) setShortcutRecording(false)
+  })
   win.on('hide', () => {
+    if (recordingShortcuts) setShortcutRecording(false)
     voiceTest.stop(undefined, { cancelled: true })
     stopSpeaking('window-hide')
     if (!mic) speech.close()
@@ -2458,9 +2857,11 @@ else app.whenReady().then(async () => {
   }
   electron.powerMonitor.on('suspend', () => {
     trayController.handlePowerSuspend()
+    void globalPttController?.handleSystemEvent('power-suspend')
   })
   electron.powerMonitor.on('lock-screen', () => {
     trayController.handlePowerSuspend('lock')
+    void globalPttController?.handleSystemEvent('screen-locked')
   })
   electron.powerMonitor.on('resume', () => {
     trayController.handlePowerResume()
@@ -2482,6 +2883,7 @@ else app.whenReady().then(async () => {
           ? { width: session.config.region.width, height: session.config.region.height }
           : null,
         guide: Boolean(session.config.guide),
+        dryRun: Boolean(session.config.dryRun),
         localOcr: Boolean(session.config.localOcr),
         phase: session.state.phase,
         pid: process.pid,
@@ -2531,7 +2933,11 @@ app.on('before-quit', () => {
 })
 app.on('window-all-closed', () => app.quit())
 app.on('will-quit', () => {
+  codexBootstrap?.cancel()
+  closeCodexRuntime()
   trayController?.destroy()
+  void globalPttController?.dispose()
+  shortcutManager?.unregisterAll()
   dispose()
   tts.dispose()
   updater?.dispose()
