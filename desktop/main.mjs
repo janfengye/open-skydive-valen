@@ -84,6 +84,7 @@ import { createUpdater, resolveMacBundlePath } from './updater.mjs'
 import { claimSingleInstance, revealWindow } from './single-instance.mjs'
 import { assertScreenUnlocked, createGuideEscape, registerShortcuts, sameWindowUrl, shouldMinimizeOnClose } from './window-policy.mjs'
 import { macScreenLocked } from './macos.mjs'
+import { createMacPermissionRequest } from './mac-permissions.mjs'
 import { createTrayController } from './tray.mjs'
 import { PttSession } from './ptt.mjs'
 import { extractWorkflowDraft, parseWorkflowTrigger } from '../src/workflows.mjs'
@@ -476,7 +477,7 @@ const stream = new VisualStream({
 })
 function recentImage(signal, compact = false, after = -Infinity) {
   return stream.active
-    ? stream.read(signal, { after, maxAge: after === -Infinity ? 110 : 360 })
+    ? stream.read(signal, { after, maxAge: after === -Infinity ? 110 : 360, slowMaxAge: 3000 })
     : image(signal, compact)
 }
 function startStream(turn) {
@@ -1287,7 +1288,7 @@ const host = {
     mark({ name: 'clearPreview' })
     send('cancel')
   },
-  exit: closeSession,
+  exit: exitControl,
 }
 
 function resetBargeInOnset() {
@@ -2003,6 +2004,11 @@ function exitDesktopForDisplay(message) {
   send('error', message)
 }
 
+function exitControl() {
+  if (control && process.platform === 'darwin' && trayController.hideToTray('exit-desktop')) return
+  closeSession()
+}
+
 function closeSession() {
   stopLive('exit')
   if (control) {
@@ -2110,7 +2116,9 @@ function positionPanel(height, display = control?.display ?? screen.getPrimaryDi
   win.setAlwaysOnTop(true, 'floating')
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
   win.setBounds({
-    x: workArea.x + Math.max(0, workArea.width - width - 16),
+    x: workArea.x + (process.platform === 'darwin'
+      ? Math.round((workArea.width - width) / 2)
+      : Math.max(0, workArea.width - width - 16)),
     y: workArea.y + 14,
     width,
     height: Math.min(height, workArea.height),
@@ -2154,11 +2162,12 @@ function makePanel() {
   }).catch(() => {})
 }
 
-function makeStudio() {
+function makeStudio(surface) {
   standby = false
   const area = screen.getPrimaryDisplay().workArea
-  const width = Math.min(1120, area.width)
-  const height = Math.min(820, area.height)
+  const intro = surface === 'intro'
+  const width = Math.min(intro || surface === 'tools' ? 506 : surface === 'models' ? 620 : 1120, area.width)
+  const height = Math.min(intro ? 540 : surface === 'tools' ? 390 : 820, area.height)
   win.setAlwaysOnTop(false)
   win.setVisibleOnAllWorkspaces(false)
   win.setResizable(true)
@@ -2466,6 +2475,7 @@ function capabilities() {
   return {
     connection: { ...setup.status(), hasSaved: setup.hasSaved() },
     standby,
+    macOnboarding: process.platform === 'darwin',
     updater: updater ? updater.status() : null,
     mcpBridge: bridge ? bridge.status() : null,
     canInstallVoice: !config.voicePath,
@@ -2545,7 +2555,14 @@ function setShortcutRecording(active) {
 }
 
 function register() {
-  const macBundle = process.platform === 'darwin' && app.isPackaged ? resolveMacBundlePath(process.execPath) : null
+  // Our DMG retains the Electron executable name, so isPackaged alone misses it.
+  const macBundle = process.platform === 'darwin' && !process.defaultApp && root === join(process.resourcesPath, 'app')
+    ? resolveMacBundlePath(process.execPath) : null
+  const requestMacPermission = createMacPermissionRequest({
+    systemPreferences, dialog, win, bundle: macBundle,
+    available: () => process.platform === 'darwin' && !win.isDestroyed() && win.isVisible() &&
+      !trayController.captureBlocked() && !control && !selecting && !session.controller,
+  })
   let probing = false
   let verifiedLocal = null
   // Bind a successful image test to this exact connection without retaining the key.
@@ -2603,6 +2620,19 @@ function register() {
         case 'expand':
           if (standby) makeStudio()
           break
+        case 'macSurface':
+          if (process.platform !== 'darwin' || control || selecting) break
+          if (data === 'bar') {
+            standby = true
+            positionPanel(130)
+          } else makeStudio(data)
+          break
+        case 'macHide':
+          if (process.platform === 'darwin') trayController.hideToTray('mac-hide')
+          break
+        case 'macRequestPermission':
+        case 'macReauthorize':
+          return await requestMacPermission(data?.kind, op === 'macReauthorize', data?.lang)
         case 'testMic':
           // The volume meter runs locally. Keep the PCM / speech planner gate closed.
           if (data === true) stopSpeaking('test-mic')
@@ -2660,7 +2690,9 @@ function register() {
           if (process.platform === 'darwin') return {
             accessibility: systemPreferences.isTrustedAccessibilityClient(false),
             screen: systemPreferences.getMediaAccessStatus('screen') === 'granted',
+            microphone: systemPreferences.getMediaAccessStatus('microphone'),
             canRevealApp: Boolean(macBundle),
+            canReauthorize: Boolean(macBundle),
           }
           break
         case 'doctor':
@@ -2950,7 +2982,7 @@ function register() {
           if (!control || !control.capabilities?.keyState) escapeSession()
           break
         case 'exit':
-          closeSession()
+          exitControl()
           break
         case 'mic':
           if (data && typeof data === 'object') {
@@ -3170,9 +3202,9 @@ else app.whenReady().then(async () => {
   restrict(win)
   const { source, unreadable } = setup.status()
   // Size the window before first paint. Only explicit consent constructs Control or an overlay.
-  standby = !unreadable && (source === 'locked' || !!defaultVisionSlot(config))
+  standby = process.platform !== 'darwin' && !unreadable && (source === 'locked' || !!defaultVisionSlot(config))
   if (standby) positionPanel(245)
-  else makeStudio()
+  else makeStudio(process.platform === 'darwin' ? 'intro' : undefined)
   permissionHandlers()
   register()
   trayController = createTrayController({
@@ -3214,7 +3246,7 @@ else app.whenReady().then(async () => {
   toggleShortcutHandler = () => {
     if (!win || win.isDestroyed() || selecting || recordingShortcuts) return
     if (win.isVisible() && !trayController.isHidden()) {
-      if (trayController.status().trayEnabled) {
+      if (process.platform === 'darwin' || trayController.status().trayEnabled) {
         trayController.hideToTray('shortcut-toggle')
       } else {
         closeSession()
