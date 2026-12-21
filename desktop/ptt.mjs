@@ -14,7 +14,10 @@ function joinUtteranceParts(parts) {
       out = part
       continue
     }
-    const needsSpace = /[a-z0-9]$/i.test(out) && /^[a-z0-9]/i.test(part)
+    // Keep the repair marker distinct from a short label or stop command.
+    const needsSpace =
+      (/[a-z0-9]$/i.test(out) && /^[a-z0-9]/i.test(part)) ||
+      (out.endsWith('不对') && awaitingReplacement(out))
     out += (needsSpace ? ' ' : '') + part
   }
   return out.trim()

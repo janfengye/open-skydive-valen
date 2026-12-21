@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { parseResult } from '../src/actions.mjs'
 import { createGuideEscape } from '../desktop/window-policy.mjs'
 import { Session, defaults } from '../src/session.mjs'
-import { Control } from '../desktop/control.mjs'
+import { Control, createGuideOnlyDriver } from '../desktop/control.mjs'
 import { snapshotWithMeta } from '../desktop/capture.mjs'
 import { createOverlayCaptureGuard, shouldTakeOver } from '../desktop/virtual-pointer.mjs'
 import { inspectWalkthroughScreen } from '../desktop/native-route.mjs'
@@ -648,6 +648,8 @@ test('AC4: zero synthetic input even when planner proposes click/key, authorized
     isDestroyed: () => false,
     setPosition() {},
   }
+  // The fixture owns both lock signals, even when the host Mac is locked.
+  let locked = false
   const control = new Control(
     platform,
     panel,
@@ -660,7 +662,7 @@ test('AC4: zero synthetic input even when planner proposes click/key, authorized
       user() {},
       fault() {},
     },
-    undefined,
+    (host, screen) => createGuideOnlyDriver(host, screen, { os: 'darwin', screenLocked: () => locked }),
     'darwin',
   )
   try {
@@ -769,6 +771,8 @@ test('AC4: zero synthetic input even when planner proposes click/key, authorized
       [...capturedMaskedBitmap.pixels.subarray(unmaskedOffset, unmaskedOffset + 4)],
       [255, 10, 10, 255],
     )
+    locked = true
+    assert.throws(() => control.assertUnlocked(), /屏幕已锁定/)
   } finally {
     control.close()
   }

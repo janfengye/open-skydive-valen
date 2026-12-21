@@ -207,8 +207,22 @@ export class SpeechTurns {
   // An echo is not a new command. Release an onset-only hold, discard a
   // provisional draft and leave the last committed command alone.
   discardPending() {
-    this.takeGuard()?.release?.()
-    if (this.current && !this.current.committed) this.reset(true)
+    const guard = this.takeGuard()
+    const turn = this.current
+    // A new onset replaces the session hold and clears the prior deadline.
+    // An echo settles only that onset, not the earlier pending verdict.
+    if (
+      guard?.release && turn?.committed && turn.decision && turn.release &&
+      guard.active() && (turn.acousticOwner?.() ?? true)
+    ) {
+      turn.release()
+      turn.release = guard.release
+      turn.acousticOwner = guard.active
+      this.watch(turn)
+      return
+    }
+    guard?.release?.()
+    if (turn && !turn.committed) this.reset(true)
   }
 
   begin() {
