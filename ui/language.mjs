@@ -395,6 +395,8 @@ const translations = {
     'Smart (Dual): runs automatically only when independent location agrees, the action has a low-risk verdict, and the screen and focus stay valid. Reviewer failures never downgrade; send and high-risk actions always ask.',
   'Turbo 仅本次会话生效。单脑模式下，文字指令可自动执行点击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息。语音指令发送消息、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。':
     'Turbo applies to this session only. In Single, typed requests can automatically click, type, drag, press Enter or Shift+Enter and send ordinary single-line messages. Voice sends, multiline messages, password fields, terminal input, deletion, payment, publishing and authorization still require confirmation. Changing scope, leaving desktop control or restarting clears Turbo.',
+  'Turbo 仅本次会话生效（双脑）。在独立定位与低风险复核通过后，文字指令可自动执行点击、双击、右击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息；复核失败绝不降级，语音指令发送消息、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。':
+    'Turbo applies to this session only (Dual). After independent location and low-risk checks pass, typed requests can automatically click, double-click, right-click, type, drag, press Enter or Shift+Enter and send ordinary single-line messages. Reviewer failures never downgrade; voice sends, multiline messages, password fields, terminal input, deletion, payment, publishing and authorization still require confirmation. Changing scope, leaving desktop control or restarting clears Turbo.',
   '发送消息前需要你明确确认。': 'Confirm before sending this message.',
   '该操作已标记为需要人工确认。': 'This action requires manual confirmation.',
   '操作落点位于受保护区域，需要你明确确认。': 'Target is inside a protected region and requires confirmation.',
@@ -515,6 +517,8 @@ const translations = {
     'This model is unavailable to your project or does not exist. Choose another model or check the model ID.',
   '服务商拒绝了测试请求。请确认模型支持图片输入和 JSON 输出。':
     'The provider rejected the test. Check that your model supports image input and JSON output.',
+  '自定义服务拒绝了 Responses 视觉测试请求。请核对模型 ID，或将 API 协议切换为 Chat Completions 后重试。':
+    'The custom endpoint rejected the Responses image test. Check the model ID, or switch API protocol to Chat Completions and try again.',
   '粘贴 API 密钥': 'Paste your API key',
   使用系统加密存储记住密钥: 'Remember key in encrypted system storage',
   已配置: 'Configured',
@@ -1430,6 +1434,7 @@ const spanishTranslations = {
   "Smart (Recommended): automatically runs low-risk steps with verified control evidence. Unlabeled icons, send, delete, payment, publish, authorization, terminals and password fields always ask.": "Inteligente (recomendado): ejecuta automáticamente pasos de bajo riesgo con evidencia verificada. Íconos sin etiqueta, enviar, eliminar, pagos, publicar, autorizaciones, terminales y campos de contraseña siempre preguntan.",
   "Smart (Dual): runs automatically only when independent location agrees, the action has a low-risk verdict, and the screen and focus stay valid. Reviewer failures never downgrade; send and high-risk actions always ask.": "Inteligente (Dual): ejecuta solo si la ubicación independiente coincide, el riesgo es bajo y la pantalla y el foco siguen vigentes. Si falla el revisor nunca baja la seguridad; enviar y acciones de alto riesgo siempre preguntan.",
   "Turbo applies to this session only. In Single, typed requests can automatically click, type, drag, press Enter or Shift+Enter and send ordinary single-line messages. Voice sends, multiline messages, password fields, terminal input, deletion, payment, publishing and authorization still require confirmation. Changing scope, leaving desktop control or restarting clears Turbo.": "Turbo aplica solo a esta sesión. En Simple, los comandos escritos pueden hacer clic, escribir, arrastrar, pulsar Enter o Shift+Enter y enviar mensajes simples de una línea. Envíos por voz, mensajes multilínea, contraseñas, terminales, eliminar, pagos, publicar y autorizaciones siguen pidiendo confirmación. Cambiar el área, salir del control o reiniciar desactiva Turbo.",
+  "Turbo applies to this session only (Dual). After independent location and low-risk checks pass, typed requests can automatically click, double-click, right-click, type, drag, press Enter or Shift+Enter and send ordinary single-line messages. Reviewer failures never downgrade; voice sends, multiline messages, password fields, terminal input, deletion, payment, publishing and authorization still require confirmation. Changing scope, leaving desktop control or restarting clears Turbo.": "Turbo aplica solo a esta sesión (Dual). Tras aprobar la ubicación independiente y la revisión de bajo riesgo, los comandos escritos pueden hacer clic, doble clic, clic derecho, escribir, arrastrar, pulsar Enter o Shift+Enter y enviar mensajes simples de una línea. Si falla el revisor nunca baja la seguridad; envíos por voz, mensajes multilínea, contraseñas, terminales, eliminar, pagos, publicar y autorizaciones siguen pidiendo confirmación. Cambiar el área, salir del control o reiniciar desactiva Turbo.",
   "Confirm before sending this message.": "Confirma antes de enviar este mensaje.",
   "This action requires manual confirmation.": "Esta acción requiere confirmación manual.",
   "Target is inside a protected region and requires confirmation.": "El destino está en una zona protegida y requiere confirmación.",
@@ -1526,6 +1531,7 @@ const spanishTranslations = {
   "Your project cannot access DeepSeek V4.1 Flash. Check model access on the DeepSeek Platform.": "Tu proyecto no tiene acceso a DeepSeek V4.1 Flash. Revisa los permisos del modelo en DeepSeek.",
   "This model is unavailable to your project or does not exist. Choose another model or check the model ID.": "Este modelo no existe o no está disponible para tu proyecto. Elige otro modelo o revisa el ID.",
   "The provider rejected the test. Check that your model supports image input and JSON output.": "El proveedor rechazó la prueba. Verifica que el modelo admita imágenes y salida JSON.",
+  "The custom endpoint rejected the Responses image test. Check the model ID, or switch API protocol to Chat Completions and try again.": "El endpoint personalizado rechazó la prueba de imagen de Responses. Revisa el ID del modelo o cambia el protocolo de API a Chat Completions e inténtalo de nuevo.",
   "Paste your API key": "Pega tu clave de API",
   "Remember key in encrypted system storage": "Recordar clave en el almacenamiento cifrado del sistema",
   "Configured": "Configurado",
@@ -2226,12 +2232,15 @@ const probeMessages = {
   codexToolBlocked: '检测到规划会话尝试调用外部工具，已立即拦截。',
 }
 
-export function probeMessage(code, provider) {
+export function probeMessage(code, provider, protocol) {
   if (provider === 'deepseek' && code === 'unavailableModel') {
     return t('当前项目无法调用 DeepSeek V4.1 Flash。请在 DeepSeek 开放平台核对模型权限。')
   }
   if ((provider === 'ollama' || provider === 'lmstudio') && (code === 'visionRequest' || code === 'notVision')) {
     return t('该本机模型不支持图片输入或不是视觉模型。请改选视觉模型（如 Qwen2.5-VL、Gemma 3、LLaVA）。')
+  }
+  if (provider === 'proxy' && protocol === 'responses' && (code === 'visionRequest' || code === 'unavailableModel')) {
+    return t('自定义服务拒绝了 Responses 视觉测试请求。请核对模型 ID，或将 API 协议切换为 Chat Completions 后重试。')
   }
   return t(probeMessages[code] ?? probeMessages.network)
 }
