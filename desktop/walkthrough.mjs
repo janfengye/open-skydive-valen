@@ -158,7 +158,9 @@ function deriveStepKey(stepKey, instruction, highlight) {
 
 // Bind the observation to the step being checked, independently of the next target.
 function verification(proposal, currentStep) {
-  if (!currentStep || proposal.verifiedStep !== currentStep.stepKey) return {}
+  if (!currentStep) return {}
+  const verifiedStep = cleanText(proposal.verifiedStep, 120).toLowerCase()
+  if (!verifiedStep || verifiedStep !== currentStep.stepKey) return {}
   const stepEvidence = cleanText(proposal.stepEvidence, 200)
   return stepEvidence ? { verifiedStep: currentStep.stepKey, stepEvidence } : {}
 }

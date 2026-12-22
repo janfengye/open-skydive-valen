@@ -16,10 +16,45 @@ const flags = [
 // Tests never need access to a real macOS Keychain.
 if (process.platform === 'darwin') flags.push('--use-mock-keychain')
 if (process.env.SKYDIVE_TEST_NO_SANDBOX === '1') flags.push('--no-sandbox')
+const CLEAN_ENV = {
+  BASE_URL: '',
+  AUTH_TOKEN: '',
+  OPENAI_BASE_URL: '',
+  OPENAI_API_KEY: '',
+  OPENAI_REALTIME_MODEL: '',
+  OPENAI_REALTIME_VOICE: '',
+  SKYDIVE_PROVIDER: '',
+  SKYDIVE_MODEL: '',
+  SKYDIVE_ALTERNATE_MODEL: '',
+  SKYDIVE_EFFORT: '',
+  DEEPSEEK_API_KEY: '',
+  GEMINI_API_KEY: '',
+  GEMINI_MODEL: '',
+  GEMINI_LIVE_MODEL: '',
+  ANTHROPIC_API_KEY: '',
+  ANTHROPIC_MODEL: '',
+  CHAT_BASE_URL: '',
+  CHAT_API_KEY: '',
+  CHAT_MODEL: '',
+  OPENROUTER_API_KEY: '',
+  OPENROUTER_MODEL: '',
+  SKYDIVE_CODEX_ENABLED: '',
+  SKYDIVE_CODEX_MODEL: '',
+  SKYDIVE_CODEX_EFFORT: '',
+  DASHSCOPE_API_KEY: '',
+  DASHSCOPE_WORKSPACE_ID: '',
+  QWEN_REALTIME_URL: '',
+  QWEN_REALTIME_MODEL: '',
+  VALEN_API_KEY: '',
+  DECISION_BASE_URL: '',
+  DECISION_API_KEY: '',
+  TYPESAFE_API_KEY: '',
+  JEV_API_KEY: '',
+}
 let app
 try {
-  const launch = (env) => _electron.launch({
-    env,
+  const launch = (env = {}) => _electron.launch({
+    env: { ...process.env, ...CLEAN_ENV, ...env },
     executablePath: exe || createRequire(import.meta.url)('electron'),
     args: exe ? flags : [...flags, '.'],
     timeout: 30000,
@@ -656,7 +691,7 @@ try {
   assert.equal((await boot()).defaultVisionSlot, 'chat')
   assert.deepEqual(errors, [])
   await app.close()
-  app = await launch({ ...process.env, DEEPSEEK_API_KEY: 'local-return-only', GEMINI_API_KEY: 'mock-live-key' })
+  app = await launch({ DEEPSEEK_API_KEY: 'local-return-only', GEMINI_API_KEY: 'mock-live-key' })
   const panel = await app.firstWindow()
   await panel.waitForSelector(mac ? '#macText' : 'body.standby[data-ready=yes] #quickCommand')
   const state = await panel.evaluate(() => window.sky.call('boot'))
@@ -693,10 +728,8 @@ try {
   }
   await app.close()
   app = await launch({
-    ...process.env,
-    DEEPSEEK_API_KEY: '', OPENAI_API_KEY: '', AUTH_TOKEN: '', ANTHROPIC_API_KEY: '',
     GEMINI_API_KEY: 'AIzaMisplacedFixture', GEMINI_MODEL: 'models/AIzaMisplacedFixture',
-    CHAT_API_KEY: '', CHAT_BASE_URL: 'http://127.0.0.1:11434/v1', CHAT_MODEL: 'qwen3-vl:235b-cloud',
+    CHAT_BASE_URL: 'http://127.0.0.1:11434/v1', CHAT_MODEL: 'qwen3-vl:235b-cloud',
   })
   const cloud = await app.firstWindow()
   if (mac) await cloud.locator('#macModels').click()

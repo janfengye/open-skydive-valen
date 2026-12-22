@@ -1,3 +1,35 @@
+const CG_DOCK_WINDOW_LEVEL_KEY = 7
+const CG_CURSOR_WINDOW_LEVEL_KEY = 19
+export const CG_DOCK_WINDOW_LEVEL = 20
+export const CG_CURSOR_WINDOW_LEVEL = 2147483630
+
+export function macWindowLevels(cg) {
+  try {
+    const levelForKey = cg.func('int32_t CGWindowLevelForKey(int32_t)')
+    return {
+      dockLevel: levelForKey(CG_DOCK_WINDOW_LEVEL_KEY),
+      cursorLevel: levelForKey(CG_CURSOR_WINDOW_LEVEL_KEY),
+    }
+  } catch {
+    return { dockLevel: CG_DOCK_WINDOW_LEVEL, cursorLevel: CG_CURSOR_WINDOW_LEVEL }
+  }
+}
+
+// AX and the desktop trial must agree on which overlays cannot cover a target.
+export function classifyMacSystemWindow({
+  layer,
+  owner,
+  bundleId,
+  dockLevel = CG_DOCK_WINDOW_LEVEL,
+  cursorLevel = CG_CURSOR_WINDOW_LEVEL,
+}) {
+  // Dock's owner name is localized. Only fall back to it when the bundle is unavailable.
+  const dockBackdrop = layer === dockLevel && (bundleId ? bundleId === 'com.apple.dock' : owner === 'Dock')
+  // Window Server has no app bundle. A missing bundle alone also matches unrelated windows.
+  const cursorWindow = layer === cursorLevel && !bundleId && owner === 'Window Server'
+  return { dockBackdrop, cursorWindow }
+}
+
 export function sameWindowUrl(actual, expected, platform = process.platform) {
   if (typeof actual !== 'string' || typeof expected !== 'string') return false
   if (actual === expected) return true

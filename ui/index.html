@@ -434,6 +434,7 @@
           <option value="local">本地指令</option>
           <option value="deepseek" disabled hidden>DeepSeek 视觉</option>
           <option value="gemini" disabled hidden>Google Gemini</option>
+          <option value="qwen-live" disabled hidden>Qwen Live</option>
           <option value="valen" disabled hidden>Valen-Decision</option>
           <option value="vision">视觉模型</option>
           <option value="anthropic" disabled hidden>Anthropic Claude</option>
@@ -495,6 +496,10 @@
           </select>
           <label id="modelIdLabel" for="modelId">主模型</label>
           <input id="modelId" required maxlength="160" spellcheck="false">
+          <datalist id="codexModels"></datalist>
+          <label id="codexEffortLabel" for="codexEffort" hidden>Codex reasoning</label>
+          <select id="codexEffort" disabled hidden></select>
+          <p class="wide" id="customModelHint" hidden></p>
           <label id="secondLabel" for="secondModel">备选模型</label>
           <input id="secondModel" maxlength="160" placeholder="可选">
           <label id="apiKeyLabel" for="apiKey">API 密钥</label>
@@ -561,6 +566,7 @@
           <select id="liveProvider">
             <option value="gemini">Gemini Live</option>
             <option value="openai">OpenAI Realtime</option>
+            <option value="qwen" disabled hidden>Qwen Live</option>
           </select>
         </div>
         <div class="setting" id="liveVoiceRow" hidden>
@@ -582,6 +588,9 @@
           <span id="liveKeyLabel">密钥状态</span>
           <span id="liveKeyStatus" role="status"></span>
         </div>
+        <label class="setting" id="liveInputRow" hidden><span id="liveInputLabel">指令来源</span>
+          <select id="liveInput"></select>
+        </label>
         <div id="liveDisclosure" class="disclosure"></div>
         <div class="setting">
           <span id="liveStatus" role="status">未连接</span>

@@ -368,12 +368,14 @@ export function parseBackgroundSearchRequest(text, options = {}) {
   if (!raw) return null
 
   const command = raw.replace(/^(?:请\s*(?:帮我\s*)?|帮我\s*|(?:can|could|would) you\s+(?:please\s+)?|please\s+)/i, '')
-  const zh = /^(?:在\s*(\S*?)\s*)?(?:用)?后台(?:浏览器)?\s*(?:帮我\s*)?(?:搜索|检索|查询|查找|查一下|查(?!看))\s*(.*)$/.exec(command)
+  const zh = /^(?:在\s*(\S*?)\s*)?(?:用)?后台(?:浏览器)?\s*(?:(?:帮我\s*)?(?:在\s*(\S+?)\s*)?(?:帮我\s*)?)?(?:搜索|检索|查询|查找|查一下|查(?!看))\s*(.*)$/.exec(command)
   const direct = /^(?:(?:do|run|perform)\s+(?:a\s+)?)?(?:background(?:\s+browser)?|bg)\s+(?:search|look\s*up|find|query)\b(?:\s+on\b)?\s*(.*)$/i.exec(command)
   const trailing = /^(?:search|look\s*up|check|find)\s+(.+?)\s+in\s+(?:the\s+)?background(?:\s+(?:for\s+)?(.*))?$/i.exec(command)
-  if (zh?.[1]) return normalizeBackgroundSearchRequest({ url: zh[1], query: zh[2] }, options)
+  if (zh?.[1] && zh?.[2]) return { error: '后台检索请求无效，请提供目标域名和查询词。' }
+  const zhTarget = zh?.[1] || zh?.[2] || ''
+  if (zhTarget) return normalizeBackgroundSearchRequest({ url: zhTarget, query: zh[3] }, options)
   if (zh || direct || trailing) {
-    const { target, query } = splitTargetAndQuery(zh?.[2] ?? direct?.[1] ?? trailing[1])
+    const { target, query } = splitTargetAndQuery(zh?.[3] ?? direct?.[1] ?? trailing[1])
     if (query && trailing?.[2]) return { error: '后台检索请求无效，请提供目标域名和查询词。' }
     return normalizeBackgroundSearchRequest({ url: target, query: query || trailing?.[2] }, options)
   }

@@ -1238,3 +1238,73 @@ test('a background query containing how-to instructions cannot start or revise a
   session.review(session.state.id, false)
   await revision
 })
+
+test('walkthroughInstructions specifies 0..1000 coordinates and practiceCanvasControls target IDs', () => {
+  assert.match(walkthroughInstructions, /0\.\.1000/)
+  assert.match(walkthroughInstructions, /practiceCanvasControls/)
+})
+
+test('sanitizeWalkthroughProposal normalizes case and whitespace when matching verifiedStep', () => {
+  const currentStep = {
+    stepKey: 'open settings.',
+    instruction: 'Open Settings.',
+    expectedVisibleState: 'The Settings panel is visible.',
+  }
+  const fromStructured = sanitizeWalkthroughProposal(
+    {
+      status: 'step',
+      stepKey: 'Toggle-Captions',
+      verifiedStep: '  Open   Settings. ',
+      stepEvidence: 'Settings panel is now open.',
+      instruction: 'Click Captions',
+      expectedVisibleState: 'Captions are on.',
+      highlight: { name: 'mark', x: 500, y: 400, width: 120, height: 60, shape: 'box', color: 'blue', label: 'Click Captions' },
+    },
+    { language: 'en', currentStep },
+  )
+  assert.equal(fromStructured.verifiedStep, 'open settings.')
+  assert.equal(fromStructured.stepEvidence, 'Settings panel is now open.')
+  assert.equal(fromStructured.stepKey, 'toggle-captions')
+
+  const fromActions = sanitizeWalkthroughProposal(
+    [
+      {
+        name: 'mark',
+        x: 500,
+        y: 400,
+        width: 120,
+        height: 60,
+        shape: 'box',
+        color: 'blue',
+        label: 'Click Captions',
+        note: 'Captions are on.',
+        verifiedStep: 'OPEN SETTINGS.',
+        stepEvidence: 'Settings panel appeared.',
+      },
+    ],
+    { language: 'en', currentStep },
+  )
+  assert.equal(fromActions.verifiedStep, 'open settings.')
+  assert.equal(fromActions.stepEvidence, 'Settings panel appeared.')
+
+  // Mismatched verifiedStep still fails closed and strips verification metadata.
+  const mismatch = sanitizeWalkthroughProposal(
+    [
+      {
+        name: 'mark',
+        x: 500,
+        y: 400,
+        width: 120,
+        height: 60,
+        shape: 'box',
+        color: 'blue',
+        label: 'Click Captions',
+        verifiedStep: 'Different Step',
+        stepEvidence: 'Unrelated change.',
+      },
+    ],
+    { language: 'en', currentStep },
+  )
+  assert.equal(mismatch.verifiedStep, undefined)
+  assert.equal(mismatch.stepEvidence, undefined)
+})

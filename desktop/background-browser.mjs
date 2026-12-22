@@ -525,6 +525,7 @@ export function createBackgroundBrowser(electron, options = {}) {
         const onFinishLoad = () => {
           if (hardBlock) return done({ blocked: true })
           const waitMs = Math.min(settleMs, Math.max(0, deadline - Date.now()))
+          clearTimeout(finishTimer)
           finishTimer = setTimeout(() => {
             if (hardBlock) done({ blocked: true })
             else done({ loaded: true })
@@ -535,6 +536,7 @@ export function createBackgroundBrowser(electron, options = {}) {
           if (signal.aborted) return done(abortError(signal.reason), true)
           if (hardBlock) return done({ blocked: true })
           // Wait briefly for concurrent will-download / will-redirect / login handlers.
+          clearTimeout(finishTimer)
           finishTimer = setTimeout(() => {
             if (signal.aborted) return done(abortError(signal.reason), true)
             if (hardBlock) return done({ blocked: true })
@@ -567,6 +569,7 @@ export function createBackgroundBrowser(electron, options = {}) {
           if (hardBlock) return done({ blocked: true })
           if (Date.now() >= deadline) return done({ timedOut: true })
           // Let did-fail-load or a short tick catch concurrent hard blocks.
+          clearTimeout(finishTimer)
           finishTimer = setTimeout(() => {
             if (signal.aborted) return done(abortError(signal.reason), true)
             if (hardBlock) return done({ blocked: true })

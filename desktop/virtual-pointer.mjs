@@ -229,7 +229,6 @@ export function createOverlayCaptureGuard({
             settlePromise = null
             resolve()
           }, settleMs)
-          settleTimer.unref?.()
         })
       }
     }

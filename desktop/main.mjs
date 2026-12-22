@@ -5,7 +5,7 @@ import { checkReplan, checkRisk, confirmListSelection, createLabelObserver, step
 import { buildDeciders, configureExecution, developmentDecisions } from './decision-provider.mjs'
 import { DuplexPreview } from './duplex-preview.mjs'
 import { AudioCoordinator, speechEvidence, SpeechTurns } from './duplex.mjs'
-import { GeminiLiveSession, LIVE_INPUT_SAMPLE_RATE, submitLiveProposal } from './gemini-live.mjs'
+import { LiveSession, liveOptions, LIVE_INPUT_SAMPLE_RATE, submitLiveProposal } from './live/index.mjs'
 import {
   OpenAiRealtimeSession,
   normalizeOpenAiRealtimeModel,
@@ -114,7 +114,8 @@ let config = base,
   voiceProgress = ''
 
 function syncDeciders(next = config) {
-  config = next
+  // A saved planner connection has its own credentials. Live is selected separately.
+  config = next !== base && base.qwenLive ? { ...next, qwenLive: base.qwenLive } : next
   deciders = buildDeciders(config, { base, development, timing })
   goalVerifier = deciders.goalVerifier
   fastProvider = deciders.fastProvider
@@ -177,7 +178,7 @@ const backgroundBrowser = createBackgroundBrowser(electron)
 let mic = false,
   liveMic = false,
   liveRun = 0,
-  geminiLive = null,
+  sharedLive = null,
   openaiRealtime = null,
   liveFrameTimer = null,
   liveFrameController = null,
@@ -272,13 +273,18 @@ function request(op, value, signal) {
   })
 }
 
-async function image(signal, compact = false) {
+async function image(signal, compact = false, { hideInk = false } = {}) {
   if (control) {
     control.assertDisplay()
     return snapshot(electron, control, win, session.config.region, signal, compact, { overlay: overlayCaptureGuard })
   }
-  const box = await request('bounds', null, signal)
-  const native = await win.webContents.capturePage(box)
+  let native
+  try {
+    const box = await request('bounds', hideInk ? { hideInk: true } : null, signal)
+    native = await win.webContents.capturePage(box)
+  } finally {
+    if (hideInk) send('restoreInk')
+  }
   if (native.isEmpty()) throw Error('练习画布还未准备好')
   const photo = native.getSize().width > 900 ? native.resize({ width: 900 }) : native
   return 'data:image/jpeg;base64,' + photo.toJPEG(76).toString('base64')
@@ -765,7 +771,7 @@ async function planNativeDual(task, scene, native, signal, retried = false) {
 
 const walkthroughEngine = new GuidedWalkthrough({
   async observe(signal) {
-    const frame = await image(signal, true)
+    const frame = await image(signal, true, { hideInk: !control })
     signal.throwIfAborted()
     const hash = digest(frame)
     if (!control) {
@@ -1039,6 +1045,7 @@ const host = {
   },
   async plan(task, signal) {
     if (task.live) return planLiveProposal(task, signal)
+    if (task.config.mode === 'qwen-live') throw Error('请先连接千问实时会话')
     const flow = task.flow && typeof task.flow === 'object' ? task.flow : null
     let feedback
     if (flow) {
@@ -1337,7 +1344,7 @@ function warmSpeech(speed = preferredWarmSpeed()) {
 }
 
 function activeLive() {
-  return geminiLive || openaiRealtime
+  return sharedLive || openaiRealtime
 }
 
 function speakState(state) {
@@ -1634,7 +1641,12 @@ function stopLiveFrameLoop() {
 
 async function captureLiveFrame(force = false) {
   const live = activeLive()
-  if (!live?.ready || !live.screenSharing || !control || liveFrameController) return
+  if (!live?.ready || !live.screenSharing || !control) return
+  if (liveFrameController) {
+    if (!force) return
+    liveFrameController.abort()
+  }
+  if (live.protocol && !live.protocol.acceptsFrame()) return
   const turnId = live.turnId
   const controller = (liveFrameController = new AbortController())
   try {
@@ -1645,7 +1657,7 @@ async function captureLiveFrame(force = false) {
     if (controller.signal.aborted || activeLive() !== live || !live.ready || !live.screenSharing) return
     if (beforeFocus !== afterFocus || turnId !== live.turnId) return
     const evidence = visualEvidence(electron.nativeImage, frame)
-    live.sendFrame(frame, {
+    return live.sendFrame(frame, {
       displayId: control.display.id,
       regionKey: liveRegionKey(),
       focusToken: afterFocus,
@@ -1668,7 +1680,7 @@ function startLiveFrameLoop() {
   void captureLiveFrame(true)
   liveFrameTimer = setInterval(() => {
     void captureLiveFrame(false)
-  }, 1000)
+  }, activeLive().frameIntervalMs)
   liveFrameTimer.unref?.()
 }
 
@@ -1752,11 +1764,11 @@ function stopLive(reason = 'closed') {
   liveRun++
   stopLiveFrameLoop()
   const live = activeLive()
-  geminiLive = null
+  sharedLive = null
   openaiRealtime = null
   const hadLiveMic = liveMic
   liveMic = false
-  audio.releaseInput('gemini-live')
+  audio.releaseInput('shared-live')
   audio.releaseInput('openai-realtime')
   audio.stopOutput(reason)
   send('liveAudioStop', { reason })
@@ -1774,7 +1786,9 @@ function stopLive(reason = 'closed') {
 }
 
 async function startLive(options = {}) {
-  const provider = options?.provider === 'openai' ? 'openai' : 'gemini'
+  if (options?.consent !== true) throw Error('请先确认实时会话数据共享说明')
+  if (session.config.mode === 'qwen-live' && options.provider !== 'qwen') throw Error('当前桌面仅允许千问实时连接')
+  const provider = options.provider || 'gemini'
   if (provider === 'openai') {
     if (options?.consent !== true) throw Error('请先确认 OpenAI Realtime 数据共享说明后再开启')
     const apiKey = resolveOpenAiRealtimeApiKey(config)
@@ -1862,62 +1876,59 @@ async function startLive(options = {}) {
       throw e
     }
   }
-  if (options?.consent !== true) throw Error('请先确认 Gemini Live 数据共享说明后再开启')
-  if (!config.geminiKey) throw Error('Gemini Live 需要先配置 Gemini API 密钥')
-  if (!config.geminiLiveModel) throw Error('Gemini Live 模型名称无效')
+  const settings = liveOptions(config, options, electron.nativeImage, captureLiveFrame)
+  const needsMic = !settings.protocol || settings.protocol.inputMode === 'microphone'
   stopLive('restarting')
   const run = liveRun
-  const allowed = process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone')
+  const allowed = !needsMic || process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone')
   if (run !== liveRun) return null
   if (!allowed) throw Error('麦克风权限未开启')
-  audio.claimInput({
-    id: 'gemini-live',
-    stop: (reason) => stopLive(reason),
-  })
-  const live = (geminiLive = new GeminiLiveSession(
-    {
-      apiKey: config.geminiKey,
-      model: config.geminiLiveModel,
-      tagFrame: (frame, id) => tagLiveFrame(electron.nativeImage, frame, id),
-    },
+  if (needsMic) {
+    audio.claimInput({
+      id: 'shared-live',
+      stop: (reason) => stopLive(reason),
+    })
+  }
+  const live = (sharedLive = new LiveSession(
+    settings,
     {
       onState(status) {
-        if (geminiLive === live) send('liveState', { provider: 'gemini', ...status })
+        if (sharedLive === live) send('liveState', { provider, ...status })
       },
       onAudioChunk(chunk) {
-        if (geminiLive !== live) return
+        if (sharedLive !== live) return
         audio.claimOutput({
-          id: 'gemini-live-audio',
+          id: 'shared-live-audio',
           stop: (reason) => send('liveAudioStop', { reason }),
         })
         send('liveAudioChunk', chunk)
       },
       onStopAudio(reason) {
-        if (audio.outputOwner?.id === 'gemini-live-audio') audio.stopOutput(reason)
+        if (audio.outputOwner?.id === 'shared-live-audio') audio.stopOutput(reason)
         else send('liveAudioStop', { reason })
       },
       onTranscript(entry) {
-        if (geminiLive === live) send('liveTranscript', { provider: 'gemini', ...entry })
+        if (sharedLive === live) send('liveTranscript', { provider, ...entry })
       },
       onText(entry) {
-        if (geminiLive === live) send('liveTranscript', { provider: 'gemini', role: 'model', ...entry })
+        if (sharedLive === live) send('liveTranscript', { provider, role: 'model', ...entry })
       },
       onProposeActions(entry) {
-        if (geminiLive !== live || !live.isCallCurrent(entry)) {
+        if (sharedLive !== live || !live.isCallCurrent(entry)) {
           return { status: 'cancelled', reason: 'stale_turn', executed: false }
         }
         return submitLiveProposal(session, entry)
       },
       onError(reason) {
-        if (geminiLive === live) send('error', reason)
+        if (sharedLive === live) send('error', reason)
       },
       onClose() {
-        if (geminiLive !== live) return
-        geminiLive = null
+        if (sharedLive !== live) return
+        sharedLive = null
         stopLiveFrameLoop()
         const hadMic = liveMic
         liveMic = false
-        audio.releaseInput('gemini-live')
+        audio.releaseInput('shared-live')
         audio.stopOutput('disconnected')
         send('liveAudioStop', { reason: 'disconnected' })
         if (hadMic) send('endMic')
@@ -1926,12 +1937,12 @@ async function startLive(options = {}) {
   ))
   try {
     await live.connect()
-    if (geminiLive !== live) return null
-    liveMic = true
-    live.setMicActive(true)
-    return { sampleRate: LIVE_INPUT_SAMPLE_RATE, provider: 'gemini', ...live.status() }
+    if (sharedLive !== live) return null
+    liveMic = needsMic
+    live.setMicActive(needsMic)
+    return { sampleRate: needsMic ? LIVE_INPUT_SAMPLE_RATE : null, provider, ...live.status() }
   } catch (e) {
-    if (geminiLive === live) stopLive('connect_failed')
+    if (sharedLive === live) stopLive('connect_failed')
     throw e
   }
 }
@@ -2293,6 +2304,7 @@ async function configure(options, notify = true) {
           const live = activeLive()
           const liveActiveAction = Boolean((session.controller && session.task?.live) || live?.pendingCalls.size > 0)
           if (!onPanel && liveActiveAction) live?.interrupt('takeover')
+          else if (!onPanel && live?.protocol?.busy) live.interrupt('takeover')
           session.takeOver()
         },
         fault: (reason) => {
@@ -2328,6 +2340,7 @@ async function configure(options, notify = true) {
 }
 
 async function startMic(options = false) {
+  if (session.config.mode === 'qwen-live') throw Error('请在实时会话中选择麦克风输入')
   const inStudio = typeof options === 'object' && options !== null ? options.inStudio === true : options === true
   const isPtt = typeof options === 'object' && options !== null && options.ptt === true
   const isGlobalPtt = isPtt && options.global === true
@@ -2630,9 +2643,14 @@ function register() {
     if (testId !== undefined) return voiceTest.push(testId, chunk)
     if (tts.isGatingMic()) return
     const live = activeLive()
-    const liveOwnerId = live === openaiRealtime ? 'openai-realtime' : 'gemini-live'
+    const liveOwnerId = live === openaiRealtime ? 'openai-realtime' : 'shared-live'
     if (liveMic && live?.ready && audio.inputOwner?.id === liveOwnerId) {
-      live.pushAudio(chunk)
+      try {
+        live.pushAudio(chunk)
+      } catch {
+        stopLive('audio_failed')
+        send('error', '实时音频传输失败')
+      }
       return
     }
     if (!mic || audio.inputOwner?.id !== 'local-mic') return
@@ -2670,7 +2688,7 @@ function register() {
     if (!valid(e)) return
     try {
       if (trayController?.captureBlocked() && (
-        ['configure', 'submit', 'controlNumbers', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveScreenShare', 'resume', 'workflowRun', 'workflowDisambiguate'].includes(op) ||
+        ['configure', 'submit', 'controlNumbers', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveSubmit', 'liveScreenShare', 'resume', 'workflowRun', 'workflowDisambiguate'].includes(op) ||
         (op === 'voiceTest' && !data?.stop) ||
         (op === 'testMic' && data) || (op === 'mic' && data && data.action !== 'cancel')
       )) throw Error('应用已暂停，请先唤出窗口')
@@ -2931,7 +2949,15 @@ function register() {
         case 'localAxClear':
           localAx.clear()
           return true
+        case 'liveSubmit':
         case 'submit':
+          if (op === 'liveSubmit' || session.config.mode === 'qwen-live') {
+            const live = sharedLive
+            if (!live?.ready || !live.protocol) throw Error('请先在设置中连接千问实时会话')
+            if (typeof data !== 'string' || !data.trim() || data.length > 2500) throw Error('请输入 1 到 2500 个字符')
+            if (/^(停止|取消|stop|cancel)$/i.test(data.trim())) return live.interrupt('user_interrupt')
+            return await live.protocol.submit(data.trim())
+          }
           if (typeof data === 'string') {
             supersedeSpeech({ pause: session.isFollowUp(data) })
             activeLive()?.interrupt('superseded')
