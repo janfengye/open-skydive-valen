@@ -1,5 +1,8 @@
+import { CONTINUATION_POLICY, LiveGoal, panelRevision } from './interruption.mjs'
 import { createHash, randomInt, randomUUID } from 'node:crypto'
+import { questionKind } from '../../src/paused-questions.mjs'
 import { visibleOnly } from '../../src/actions.mjs'
+import { LiveFollowUpGuard } from './follow-up.mjs'
 import { DEFAULT_GEMINI_LIVE_MODEL, GEMINI_LIVE_ENDPOINT, normalizeGeminiLiveModel } from './providers/gemini.mjs'
 import {
   LIVE_SYSTEM_POLICY,
@@ -57,6 +60,11 @@ function frameDigest(data) {
   return createHash('sha256').update(data).digest('hex').slice(0, 16)
 }
 
+// Gemini reports offsets as protobuf durations, relative to the audio stream.
+function audioSeconds(offset) {
+  return typeof offset === 'string' && /^\d+(?:\.\d+)?s$/.test(offset) ? Number(offset.slice(0, -1)) : null
+}
+
 async function decodeMessageData(data) {
   if (typeof data === 'string') return data
   if (Buffer.isBuffer(data)) return data.toString('utf8')
@@ -109,6 +117,7 @@ export class LiveSession {
     this.tagFrame = tagFrame
     this.Socket = Socket
     this.handlers = handlers
+    this.liveGoal = protocol ? null : new LiveGoal()
 
     this.sessionId = ''
     this.turnSeq = 0
@@ -138,6 +147,9 @@ export class LiveSession {
   }
 
   #apiKey
+  #followUp
+  #speechStart = null
+  #speechEnd = null
 
   status() {
     return {
@@ -152,7 +164,37 @@ export class LiveSession {
       speaking: this.speaking,
       hasFrame: Boolean(this.frameContext?.reliable),
       pendingCalls: this.pendingCalls.size,
+      paused: this.screenSharing && !this.pendingCalls.size
+        ? this.protocol?.pausedState?.() ?? this.liveGoal?.pausedState() ?? null
+        : null,
     }
+  }
+
+  async continuePaused(options) {
+    if (this.protocol) {
+      const paused = this.protocol.pausedState?.()
+      if (!this.ready || !this.screenSharing || !paused || this.pendingCalls.size)
+        throw Error('没有可继续的暂停任务')
+      if (paused.uncertain) throw Error('上次输入结果不确定，请先核对，再下达新指令')
+      const revision = panelRevision(options)
+      if (!revision && !paused.goal) throw Error('请重新说明目标')
+      await this.protocol.submit(revision || 'Continue')
+    } else {
+      await this.liveGoal.continueFromPanel(this, options, (text) => {
+        if (!this.#sendJson({ realtimeInput: { text } })) return false
+        this.#followUp = new LiveFollowUpGuard()
+        return true
+      })
+    }
+    this.#emitState()
+  }
+
+  dismissPaused() {
+    if (!this.status().paused) return
+    this.interrupt('cancelled')
+    this.liveGoal?.clear()
+    this.protocol?.clearPaused?.()
+    this.#emitState()
   }
 
   #emitState() {
@@ -181,6 +223,10 @@ export class LiveSession {
     this.ready = false
     this.state = 'connecting'
     this.sessionId = 'live-' + randomUUID().slice(0, 12)
+    // Qwen manages its own recording and request boundaries.
+    this.#followUp = this.protocol ? null : new LiveFollowUpGuard()
+    this.#speechStart = null
+    this.#speechEnd = null
     this.#advanceTurn()
     // Screen sharing is ALWAYS opt-in separately after voice connects.
     this.screenSharing = false
@@ -223,7 +269,7 @@ export class LiveSession {
           },
           inputAudioTranscription: {},
           outputAudioTranscription: {},
-          systemInstruction: { parts: [{ text: LIVE_SYSTEM_POLICY }] },
+          systemInstruction: { parts: [{ text: LIVE_SYSTEM_POLICY + (this.protocol ? '' : CONTINUATION_POLICY) }] },
           tools: liveToolDeclarations(),
         },
       })
@@ -286,7 +332,10 @@ export class LiveSession {
 
   setMicActive(enabled) {
     this.micActive = Boolean(enabled) && this.ready && !this.closed
-    if (!this.micActive) this.bargeInSamples = 0
+    if (!this.micActive) {
+      this.bargeInSamples = 0
+      if (this.liveGoal) this.liveGoal.pendingSpeech = null
+    }
     this.#emitState()
   }
 
@@ -303,6 +352,8 @@ export class LiveSession {
       this.lastFrameHash = ''
       this.lastFrameSentAt = -Infinity
       this.cancelPendingCalls(reason)
+      this.liveGoal?.clear()
+      this.protocol?.clearPaused?.()
       if (wasSharing) this.#emitState()
       return false
     }
@@ -325,21 +376,32 @@ export class LiveSession {
     // Qwen can be waiting for a fresh frame between calls with no request in flight.
     // Keep listening for interruptions, but never interrupt the user's own recording.
     const awaitingResponse = this.protocol?.busy && !this.protocol.recording
-    if (this.autoBargeIn && (this.speaking || this.pendingCalls.size > 0 || awaitingResponse)) {
+    const canInterrupt = this.autoBargeIn && (this.speaking || this.pendingCalls.size > 0 || awaitingResponse)
+    if (canInterrupt || this.liveGoal?.paused) {
       let sum = 0
       for (let i = 0; i < samples.length; i++) {
         const s = Number(samples[i]) || 0
         sum += s * s
       }
       const rms = Math.sqrt(sum / samples.length)
-      if (rms >= BARGE_IN_RMS) {
+      const speech = this.liveGoal?.paused && this.liveGoal.pendingSpeech
+      if (rms < BARGE_IN_RMS) {
+        this.bargeInSamples = 0
+        // Keep the prefix for delayed transcripts until the next speech onset.
+        if (speech) speech.ended = true
+      } else if (canInterrupt || !speech || speech.ended) {
         this.bargeInSamples += samples.length
         if (this.bargeInSamples >= BARGE_IN_MIN_SAMPLES) {
           this.bargeInSamples = 0
-          this.interrupt('barge_in')
+          if (canInterrupt) this.interrupt('barge_in')
+          // Gemini has no committed item ID. Require new local speech
+          // before a transcript can change the paused request.
+          if (this.liveGoal?.paused) {
+            const pending = this.liveGoal.pendingSpeech
+            this.liveGoal.pendingSpeech = pending?.finished === false ? { ...pending, ended: false } : { text: '' }
+            this.liveGoal.readyToContinue = false
+          }
         }
-      } else {
-        this.bargeInSamples = 0
       }
     } else {
       this.bargeInSamples = 0
@@ -442,6 +504,14 @@ export class LiveSession {
   }
 
   interrupt(reason = 'barge_in') {
+    // Buffered audio can outlast turnComplete. An idle pause or a playback
+    // tail has no further server acknowledgement of its own.
+    const generating = this.speaking && !this.turnGenerationComplete
+    if (reason === 'server_interrupted') this.#followUp?.interrupt('server')
+    else if (generating || this.pendingCalls.size) this.#followUp?.interrupt()
+    else this.#followUp?.waitForInput()
+    const active = this.pendingCalls.values().next().value
+    this.liveGoal?.pause(active?.frameContext ?? this.frameContext, this.speaking, active)
     this.protocol?.interrupt()
     this.stopAudio(reason)
     this.#advanceTurn()
@@ -456,6 +526,7 @@ export class LiveSession {
       this.pendingCalls.delete(id)
       if (entry.settled) continue
       entry.settled = true
+      this.liveGoal?.record(entry)
       entry.abortController.abort(Error(reason))
       this.handlers.onCancelProposal?.(entry, reason)
       const acted = entry.executedActions.some(isLiveInput)
@@ -515,10 +586,22 @@ export class LiveSession {
         this.pendingCalls.delete(id)
         if (entry.settled) continue
         entry.settled = true
+        // The last cancellation can precede interrupted and an old final
+        // transcript. Retire only the named calls, without sending a reply.
+        if (!this.pendingCalls.size) this.#followUp?.interrupt()
+        this.liveGoal?.record(entry)
         entry.abortController.abort(Error('tool_cancelled'))
         this.handlers.onCancelProposal?.(entry, 'tool_cancelled')
       }
       if (ids.length) this.#emitState()
+    }
+
+    if (this.#followUp && event.voiceActivity?.type === 'ACTIVITY_START') {
+      const start = audioSeconds(event.voiceActivity.audioOffset)
+      if (start === null || start >= (this.#speechStart ?? this.#speechEnd ?? 0)) {
+        this.#followUp.waitForTranscript()
+        if (start !== null) this.#speechStart = start
+      }
     }
 
     if (event.serverContent) {
@@ -530,19 +613,96 @@ export class LiveSession {
     }
   }
 
-  #handleServerContent(content, sessionId) {
-    if (content.interrupted === true) {
-      this.interrupt('server_interrupted')
+  #hearInput({ text = '', finished }) {
+    const goal = this.liveGoal
+    // Provider transcripts still reach the follow-up guard when muted,
+    // but cannot create or resume a voice task without a live microphone.
+    if (!goal || !this.screenSharing || !this.micActive || typeof text !== 'string') return
+    if (goal.paused && goal.pendingSpeech == null) return
+    if (goal.turnEnded && !this.speaking && !goal.paused) goal.clear()
+    // Gemini can omit finished even on a single transcript. Apply it now,
+    // but keep a bounded prefix in case the next event completes the phrase.
+    const pending = goal.pendingSpeech
+    text = (pending?.text ?? '') + text
+    goal.pendingSpeech = null
+    if (goal.paused && text.length > 200) return
+    if (finished === false) {
+      goal.pendingSpeech = { text: text.slice(0, 200), finished, ended: pending?.ended }
       return
     }
+    if (!text.trim()) return
+    goal.awaitingSpeech = false
+    const revision = goal.revision
+    if (goal.hear(text, this.handlers)) {
+      this.#followUp = new LiveFollowUpGuard()
+      this.#advanceTurn()
+      this.handlers.onFreshFrame?.()
+    } else if (finished === undefined && (goal.paused ? goal.revision : goal.goal) !== '[redacted]') {
+      // A handled edit or question can be followed by a separate command
+      // even when Gemini omits the final marker and no quiet PCM was sent.
+      const handled = goal.paused && (goal.revision !== revision || questionKind(text))
+      goal.pendingSpeech = { text: text.slice(0, 200), ended: pending?.ended || Boolean(handled) }
+    }
+    this.#emitState()
+  }
 
+  #observeInput(input, text) {
+    const start = audioSeconds(input.startOffset)
+    const end = audioSeconds(input.endOffset)
+    // Delayed packets still go to the transcript UI. They cannot take
+    // ownership of a later utterance or move the audio clock backwards.
+    const boundary = this.#speechStart ?? this.#speechEnd ?? 0
+    const firstOffset = start ?? end
+    if (end !== null && start !== null && end < start) return
+    if (end !== null && end <= boundary) return
+    if (firstOffset !== null && firstOffset < boundary) {
+      // A revision overlapping a final interval cannot identify new speech.
+      if (end !== null) this.#followUp.waitForInput()
+      return
+    }
+    if (input.finished === false) {
+      this.#followUp.waitForTranscript()
+      this.#hearInput(input)
+      return
+    }
+    // Both an activity start beyond the last final and a corresponding
+    // transcript are needed to separate speech before the answer finishes.
+    if (start !== null && this.#speechStart !== null && this.#speechEnd !== null && !this.#followUp.interrupted) {
+      this.#followUp.beginInput()
+    }
+    const intent = this.#followUp.transcript(text)
+    this.#hearInput(input)
+    if (end !== null) this.#speechEnd = end
+    // A stray untimed fragment may belong to the preceding utterance. A
+    // question does consume the start even if its offsets are missing.
+    if (firstOffset !== null || intent) this.#speechStart = null
+  }
+
+  #handleServerContent(content, sessionId) {
+    // A delayed Gemini acknowledgment of local barge-in must not clear
+    // the utterance which caused that same interruption.
+    if (content.interrupted === true && !(this.liveGoal?.paused && this.liveGoal.pendingSpeech &&
+        !this.speaking && !this.pendingCalls.size)) this.interrupt('server_interrupted')
+
+    // Interim prefixes like "Wait" can become a command. Standard Gemini
+    // inputTranscription messages do not require a finished flag.
+    const interim = content.interimInputTranscription?.text
+    if (typeof interim === 'string' && interim.trim()) this.#followUp?.waitForTranscript()
     if (typeof content.inputTranscription?.text === 'string' && content.inputTranscription.text.trim()) {
+      const text = content.inputTranscription.text.trim()
+      if (this.#followUp) this.#observeInput(content.inputTranscription, text)
+      else if (this.protocol) this.#emitState()
       this.handlers.onTranscript?.({
         role: 'user',
-        text: content.inputTranscription.text.trim(),
+        text,
         sessionId,
         turnId: this.turnId,
       })
+    }
+
+    if (content.interrupted === true) {
+      if (content.turnComplete === true) this.#followUp?.finishModelTurn()
+      return
     }
 
     if (typeof content.outputTranscription?.text === 'string' && content.outputTranscription.text.trim()) {
@@ -555,7 +715,7 @@ export class LiveSession {
     }
 
     const parts = content.modelTurn?.parts
-    if (Array.isArray(parts)) {
+    if (Array.isArray(parts) && !this.liveGoal?.awaitingSpeech) {
       const activeTurn = this.turnId
       for (const part of parts) {
         if (this.closed || this.sessionId !== sessionId || this.turnId !== activeTurn) break
@@ -591,6 +751,7 @@ export class LiveSession {
     }
 
     if (content.turnComplete === true) {
+      this.#followUp?.finishModelTurn()
       this.turnGenerationComplete = true
       const remainingMs = Math.max(0, this.playbackEndAt - Date.now())
       if (this.speaking && remainingMs === 0) {
@@ -617,6 +778,7 @@ export class LiveSession {
         }, remainingMs + 25)
         this.playbackTimer.unref?.()
       }
+      if (this.liveGoal) this.liveGoal.turnEnded = true
       this.handlers.onTurnComplete?.({ sessionId, turnId: this.turnId })
       this.cancelPendingCalls('turn_complete')
       this.#advanceTurn()
@@ -736,6 +898,15 @@ export class LiveSession {
         continue
       }
 
+      if (this.#followUp?.readOnly) {
+        immediateResponses.push({
+          id: callId,
+          name,
+          response: formatToolOutcome({ status: 'rejected', reason: 'read_only_follow_up', executed: false }),
+        })
+        continue
+      }
+
       const goal = typeof args.goal === 'string' && args.goal.trim() ? args.goal.trim().slice(0, 400) : 'Live 动作建议'
 
       const entry = {
@@ -754,10 +925,18 @@ export class LiveSession {
         executedActions: [],
       }
 
+      if (this.liveGoal && !this.liveGoal.accept(entry)) {
+        immediateResponses.push({
+          id: callId, name,
+          response: formatToolOutcome({ status: 'rejected', reason: 'new_user_input_required' }),
+        })
+        continue
+      }
+      if (this.micActive || this.liveGoal?.goal) this.liveGoal?.propose(entry)
       this.pendingCalls.set(callId, entry)
 
       Promise.resolve()
-        .then(() => this.handlers.onProposeActions?.(entry))
+        .then(() => this.isCallCurrent(entry) && this.handlers.onProposeActions?.(entry))
         .then(
           (outcome) => this.#settleCall(entry, outcome),
           (err) =>
@@ -790,6 +969,8 @@ export class LiveSession {
     ) {
       return
     }
+    this.liveGoal?.record(entry, outcome)
+    if (entry.continuation) this.#emitState()
     this.#sendJson({
       toolResponse: {
         functionResponses: [
@@ -801,6 +982,7 @@ export class LiveSession {
         ],
       },
     })
+    if (this.protocol) this.#emitState()
   }
 
   #cleanupSocket() {
@@ -836,6 +1018,7 @@ export class LiveSession {
     this.stopAudio('disconnected')
     this.#advanceTurn()
     this.cancelPendingCalls('disconnected')
+    this.liveGoal?.clear()
     this.#cleanupSocket()
     const deferred = this.readyDeferred
     this.readyDeferred = null
@@ -859,6 +1042,7 @@ export class LiveSession {
     this.stopAudio(reason)
     this.#advanceTurn()
     this.cancelPendingCalls(reason === 'reconnecting' ? 'reconnecting' : 'cancelled')
+    this.liveGoal?.clear()
     this.#cleanupSocket()
     const deferred = this.readyDeferred
     this.readyDeferred = null

@@ -4,6 +4,7 @@ import { inspectApiKey, isLoopbackUrl, providerHost, requiresProviderConfirmatio
 import { downloadPoster } from './poster-file.mjs'
 import { en, lang, pick, t, localize, connectionMessage, probeMessage } from './language.mjs'
 import { visibleOnly } from '../src/actions.mjs'
+import { sanitizeLivePaused } from '../src/live-paused.mjs'
 import { defaults, Session } from '../src/session.mjs'
 import {
   assertWorkflowScope,
@@ -62,7 +63,7 @@ import {
 
 const $ = (id) => document.getElementById(id)
 const field = $('prompt')
-const revisionPrefix = en ? 'Revise: ' : '改口：'
+const revisionPrefix = pick('Revise: ', '改口：', 'Modificar: ')
 const native = window.sky
 const practiceHint = $('hint').textContent
 let caps = {},
@@ -129,6 +130,7 @@ let acting,
   retryHint = '',
   compactVoice = false,
   axReservedHeight = 0,
+  axReservedWidth = 0,
   launch,
   desktopFromLaunch = false,
   probeVersion = 0,
@@ -140,7 +142,9 @@ let acting,
   speechWarmup = true,
   ttsState = { available: null, enabled: false, headphones: false, speaking: false, engine: null, voices: 0, reason: null },
   updateState = null,
-  liveState = { provider: null, state: 'disconnected', ready: false, screenSharing: false, speaking: false, micActive: false },
+  liveState = { provider: null, state: 'disconnected', ready: false, screenSharing: false, speaking: false, micActive: false, paused: null },
+  liveRevision = null,
+  liveChoicePending = false,
   liveProviderChoice = '',
   liveVoiceTouched = false,
   liveBusy = false,
@@ -324,9 +328,23 @@ function refresh() {
   $('pause').hidden = !(cfg.desktop || walkthroughState?.active) || !['running', 'thinking'].includes(phase) || currentKind === 'background-browser'
   $('stop').hidden = !active
   $('revise').disabled = field.value.length + revisionPrefix.length > field.maxLength
+  const turn = pausedLiveTurn()
+  const canEdit = turn && !liveState.paused.uncertain && !spokenLiveChoice()
+  // A revision belongs to the exact paused turn that opened the editor.
+  // Clear it on replacement or disconnect before ordinary submission can resume.
+  if (liveRevision && (!canEdit || turn.sessionId !== liveRevision.sessionId || turn.turnId !== liveRevision.turnId)) {
+    liveRevision = null
+    field.value = ''
+  }
+  $('liveContinue').disabled = !canEdit || liveChoicePending || Boolean(liveRevision && field.value.trim())
+  $('liveRevise').disabled = !canEdit || liveChoicePending ||
+    (!field.value.startsWith(revisionPrefix) && field.value.length + revisionPrefix.length > field.maxLength)
+  $('liveStopPaused').disabled = !turn
   $('stopTts').hidden = !native || !ttsState.speaking
   $('submit').hidden = active && !field.value.trim()
-  $('submit').disabled = !field.value.trim() || (!$('revise').hidden && field.value.trim() === revisionPrefix.trim())
+  $('submit').disabled = liveRevision
+    ? liveChoicePending || !revisionText(field.value)
+    : !field.value.trim() || (!$('revise').hidden && field.value.trim() === revisionPrefix.trim())
   const isPtt = native && voiceTriggerMode === 'ptt'
   const pttActive = pttState !== 'idle'
   const globalPttActive = globalPttState !== 'idle'
@@ -557,9 +575,9 @@ function render(state) {
     $('panel').before(feedback)
   }
   if (review || phase === 'error') clearVoiceHints()
-  $('feedback').dataset.phase = phase
+  $('feedback').dataset.phase = isLivePaused() && ['idle', 'done'].includes(phase) ? 'paused' : phase
   $('feedback').dataset.walkthrough = state.walkthrough?.status || ''
-  $('feedback').hidden = compactVoice || (!state.text && !state.backgroundResult)
+  $('feedback').hidden = compactVoice || (!state.text && !state.backgroundResult && !isLivePaused())
   if (state.text) {
     const wt = state.walkthrough
     let prefix = ''
@@ -619,7 +637,7 @@ function render(state) {
   if ($('messageRecipient').hidden) $('messageRecipient').textContent = ''
   renderBackgroundApproval(review ? state.backgroundApproval || null : null)
   const canRevise = phase === 'paused' && state.canRevise === true
-  if (!$('revise').hidden && !canRevise && field.value === revisionPrefix) field.value = ''
+  if (!liveRevision && !$('revise').hidden && !canRevise && field.value === revisionPrefix) field.value = ''
   $('revise').hidden = !canRevise
   $('pausedLabel').hidden = $('stopLabel').hidden = !canRevise && !state.followUp
   if (state.followUp) $('status').scrollTop = 0
@@ -662,7 +680,12 @@ function render(state) {
     $('wfNewFromLast').disabled = !canSaveLastWorkflow
   }
   $('resume').hidden = phase !== 'paused' || Boolean(disambigCandidates)
-  $('dismiss').hidden = review || ['paused', 'running', 'thinking'].includes(phase)
+  $('dismiss').hidden = review || ['paused', 'running', 'thinking'].includes(phase) || isLivePaused()
+  $('verifyInputOption').hidden = !review || !state.verifyInputAvailable
+  if (!review || reviewId !== state.id) $('verifyInput').checked = false
+  $('verifyInputOption').lastChild.textContent = en
+    ? ' Allow local verification of this input if interrupted'
+    : ' 允许在本机核验本次输入，以便中断后继续'
   if (review) {
     const ms = state.countdownMs > 0 ? state.countdownMs : 0
     const groupedLabel = state.kind === 'click' ? '确认点击并允许输入' : '允许连续输入'
@@ -705,9 +728,9 @@ function render(state) {
   }
   reviewId = state.id
   if (review && launch?.isTrialActive()) feedback.scrollIntoView({ block: 'nearest' })
-  if (!state.backgroundResult && !state.report?.requests.length && ['done', 'idle'].includes(phase) && state.text?.length < 28)
+  if (!isLivePaused() && !state.backgroundResult && !state.report?.requests.length && ['done', 'idle'].includes(phase) && state.text?.length < 28)
     hideTimer = setTimeout(() => {
-      if (!$('activity').open) $('feedback').hidden = true
+      if (!$('activity').open && !isLivePaused()) $('feedback').hidden = true
     }, 5000)
   launch?.onTrialState?.(state)
   refresh()
@@ -789,15 +812,30 @@ function incrementalOptions(model, desktop) {
 
 function clearAxDockReservation() {
   axReservedHeight = 0
+  axReservedWidth = 0
   document.body.classList.remove('ax-stable')
   $('dock').style.minHeight = ''
   $('feedback').style.maxHeight = ''
 }
 
+async function syncDesktopLayout() {
+  if (!native || !cfg.desktop || !$('launch').hidden) return
+  const h =
+    axReservedHeight && !settingsOpen ? Math.max(axReservedHeight, $('dock').offsetHeight) : $('dock').offsetHeight
+  await call('layout', h).catch(() => {})
+}
+
 // Reserve enough height in the floating dock for review controls before the
 // first AX capture so review/checking/running never resize or shift the panel.
 function reserveAxDock() {
-  if (!cfg.desktop || !(cfg.axTree || cfg.localAx) || settingsOpen) {
+  if (
+    !cfg.desktop ||
+    !(cfg.axTree || cfg.localAx) ||
+    settingsOpen ||
+    workflowsOpen ||
+    !$('launch').hidden ||
+    document.body.classList.contains('starting')
+  ) {
     clearAxDockReservation()
     return
   }
@@ -805,6 +843,7 @@ function reserveAxDock() {
   const feedback = $('feedback')
   const review = $('review')
   const status = $('status')
+  const recipient = $('messageRecipient')
   const why = $('why')
   const dismiss = $('dismiss')
   const resume = $('resume')
@@ -814,6 +853,8 @@ function reserveAxDock() {
     fbMax: feedback.style.maxHeight,
     fbHidden: feedback.hidden,
     revHidden: review.hidden,
+    recipientHidden: recipient.hidden,
+    recipientText: recipient.textContent,
     dismissHidden: dismiss.hidden,
     resumeHidden: resume.hidden,
     activityHidden: activity.hidden,
@@ -824,21 +865,31 @@ function reserveAxDock() {
   feedback.style.maxHeight = ''
   feedback.hidden = false
   review.hidden = false
+  recipient.hidden = false
   dismiss.hidden = true
   resume.hidden = true
   activity.hidden = true
   status.textContent = pick('Review  ·  Click (500, 500)', '请确认  ·  点击 (500, 500)', 'Revisar  ·  Clic (500, 500)')
-  why.textContent = t('请检查执行目标和内容。')
+  recipient.textContent = t('收件人') + ' · Sample'
+  why.textContent = t('检测到发送、删除、支付、发布或授权类操作，需要你明确确认。')
   const fbHeight = Math.ceil(feedback.getBoundingClientRect().height)
   const dockHeight = Math.ceil(dock.getBoundingClientRect().height)
+  const dockWidth = Math.ceil(dock.getBoundingClientRect().width)
   feedback.hidden = prev.fbHidden
   review.hidden = prev.revHidden
+  recipient.hidden = prev.recipientHidden
+  recipient.textContent = prev.recipientText
   dismiss.hidden = prev.dismissHidden
   resume.hidden = prev.resumeHidden
   activity.hidden = prev.activityHidden
   status.textContent = prev.statusText
   why.textContent = prev.whyText
+  if (fbHeight <= 0 || dockHeight <= 0) {
+    clearAxDockReservation()
+    return
+  }
   axReservedHeight = dockHeight
+  axReservedWidth = dockWidth
   document.body.classList.add('ax-stable')
   dock.style.minHeight = dockHeight + 'px'
   feedback.style.maxHeight = fbHeight + 'px'
@@ -885,12 +936,12 @@ function configure(settings) {
   closeWorkflowsPanel()
   render({ phase: 'idle' })
   refreshLive()
-  if (cfg.desktop && (cfg.axTree || cfg.localAx)) reserveAxDock()
   launch?.onTrialConfigured?.(cfg)
   const inTrial = Boolean(launch?.isTrialActive?.())
   if (inTrial && cfg.desktop) requestAnimationFrame(fitLaunchPanel)
   if (!inTrial && leaving && caps.macOnboarding && desktopFromLaunch) launch.show(true, 'bar')
   else if (!inTrial && (cfg.desktop || leaving)) launch?.show(leaving && desktopFromLaunch && cfg.mode === 'local', 'desktop')
+  if (!inTrial && cfg.desktop && (cfg.axTree || cfg.localAx)) reserveAxDock()
   if ($('launch').hidden) field.focus({ preventScroll: true })
 }
 
@@ -1278,13 +1329,24 @@ function renderWorkflowList() {
     runBtn.className = 'solid'
     runBtn.dataset.wfAction = 'run'
     runBtn.textContent = t('运行')
-    runBtn.onclick = () => {
+    runBtn.onclick = async () => {
       clearWorkflowMessages()
-      call('workflowRun', { id: wf.id, source: 'ui' })
-        .then((res) => {
-          if (res?.status === 'started') closeWorkflowsPanel()
-        })
-        .catch(showWorkflowError)
+      const needsDesktopLayout = native && cfg.desktop && workflowsOpen
+      if (needsDesktopLayout) {
+        closeWorkflowsPanel()
+        await syncDesktopLayout()
+      }
+      try {
+        const res = await call('workflowRun', { id: wf.id, source: 'ui' })
+        if (res?.status === 'started' && workflowsOpen) closeWorkflowsPanel()
+      } catch (e) {
+        if (needsDesktopLayout && !workflowsOpen) {
+          workflowsOpen = true
+          $('workflowsPanel').hidden = false
+          setWorkflowView('list')
+        }
+        showWorkflowError(e)
+      }
     }
     const editBtn = document.createElement('button')
     editBtn.type = 'button'
@@ -1494,17 +1556,47 @@ function closeWorkflowsPanel(restoreFocus = false) {
   if (restoreFocus) field.focus({ preventScroll: true })
 }
 
-function submit(value) {
+function revisionText(value) {
+  const prefix = revisionPrefix.trim()
+  const text = value.trim()
+  return text.startsWith(prefix) ? text.slice(prefix.length).trim() : text
+}
+
+async function continueLive(turn, revision) {
+  const current = pausedLiveTurn()
+  if (!current || !turn || turn.sessionId !== current.sessionId || turn.turnId !== current.turnId ||
+      spokenLiveChoice() || liveState.paused.uncertain || liveChoicePending) return
+  const { sessionId, turnId } = turn
+  liveChoicePending = true
+  refresh()
+  try {
+    await call('liveContinue', revision ? { sessionId, turnId, revision } : { sessionId, turnId })
+  } catch (error) {
+    report(error)
+  } finally {
+    liveChoicePending = false
+    refresh()
+  }
+}
+
+async function submit(value) {
   if (!value.trim()) return
+  if (liveRevision) {
+    const revision = revisionText(value)
+    if (value === field.value && revision) await continueLive(liveRevision, revision)
+    return
+  }
   if (cfg.mode === 'qwen-live' && !liveState.ready) {
     $('panelLive').click()
     return
   }
   retryHint = ''
   field.value = ''
+  const shrunk = native && cfg.desktop && (settingsOpen || workflowsOpen)
   closeSettings()
   if (workflowsOpen) closeWorkflowsPanel()
   refresh()
+  if (shrunk) await syncDesktopLayout()
   const toLive = liveState.ready && liveState.provider === 'qwen' && liveState.inputMode !== 'microphone'
   call(toLive ? 'liveSubmit' : 'submit', value).catch(report)
 }
@@ -1512,7 +1604,7 @@ function submit(value) {
 function clearVoiceHints() {
   if (compactVoice) {
     compactVoice = false
-    $('dock').style.minHeight = ''
+    $('dock').style.minHeight = axReservedHeight ? axReservedHeight + 'px' : ''
   }
   $('voiceStage').hidden = true
   $('voiceStage').textContent = ''
@@ -1907,7 +1999,9 @@ function event(op, data) {
       refreshUpdate(data)
       break
     case 'liveState':
-      liveState = data || { provider: null, state: 'disconnected', ready: false, screenSharing: false, speaking: false, micActive: false }
+      liveState = data
+        ? { ...data, paused: sanitizeLivePaused(data.paused) }
+        : { provider: null, state: 'disconnected', ready: false, screenSharing: false, speaking: false, micActive: false, paused: null }
       if (!liveState.ready) {
         blockedAudioTurn = ''
         liveAudio.stop()
@@ -1937,7 +2031,7 @@ function event(op, data) {
       liveAudio.stop()
       break
     case 'liveTranscript':
-      if (liveState.ready && data?.text && phase !== 'review') {
+      if (liveState.ready && data?.text && phase !== 'review' && !isLivePaused()) {
         const engineName = liveName(data.provider || liveState.provider)
         const prefix = data.role === 'user' ? pick('Live you · ', '实时语音 · ', 'Live tú · ') : `${engineName} · `
         $('feedback').hidden = false
@@ -2030,6 +2124,15 @@ if (native) {
   refreshShortcuts()
   new ResizeObserver(() => {
     if (cfg.desktop && $('launch').hidden) {
+      if (
+        (cfg.axTree || cfg.localAx) &&
+        !settingsOpen &&
+        !workflowsOpen &&
+        (!axReservedHeight || Math.ceil($('dock').getBoundingClientRect().width) !== axReservedWidth)
+      ) {
+        reserveAxDock()
+        return
+      }
       const h = axReservedHeight && !settingsOpen ? Math.max(axReservedHeight, $('dock').offsetHeight) : $('dock').offsetHeight
       call('layout', h)
     }
@@ -2147,13 +2250,16 @@ document.addEventListener('keydown', (e) => {
     !field.value.trim() &&
     inPrompt
   ) {
-    if (phase === 'paused') {
+    if (isLivePaused()) {
+      e.preventDefault()
+      // Never auto-resume a paused Live session on Enter.
+    } else if (phase === 'paused') {
       e.preventDefault()
       // A second Enter after submitting a question must not authorize input.
       if ($('pausedLabel').hidden) call('resume').catch(report)
     } else if (phase === 'review' && reviewId != null && document.activeElement === field) {
       e.preventDefault()
-      call('review', { id: reviewId, accept: true }).catch(report)
+      approveReview().catch(report)
     }
   }
 })
@@ -2534,11 +2640,105 @@ function refreshLive() {
   }
   if (connected && typed) note.textContent += pick(' Close settings without applying again, then use the command box.', ' 直接关闭设置后在主输入框下达指令，重新应用设置会断开连接。', ' Cierra los ajustes sin volver a aplicar los cambios y usa el campo de instrucciones.')
   pill.hidden = !connected && !qwenOnly
+  const livePaused = isLivePaused()
   if (!connected) pill.textContent = pick('Connect Live', '连接 Live', 'Conectar Live')
+  else if (livePaused) pill.textContent = t('Live · 已暂停')
   else if (speaking) pill.textContent = t('Live · 播报中')
   else if (sharing) pill.textContent = t('Live · 画面')
   else pill.textContent = 'Live · ' + source
   pill.dataset.speaking = String(speaking)
+  pill.dataset.paused = String(livePaused)
+  renderLivePaused()
+}
+
+function isLivePaused() {
+  return Boolean(liveState?.ready && liveState.paused?.active)
+}
+
+function pausedLiveTurn() {
+  const { sessionId, turnId } = liveState
+  if (!isLivePaused() || !sessionId || !turnId) return null
+  return { sessionId, turnId }
+}
+
+function spokenLiveChoice() {
+  return liveState.provider === 'qwen' && liveState.inputMode === 'microphone'
+}
+
+function renderLivePaused() {
+  const box = $('livePaused')
+  if (!box) return
+  const paused = isLivePaused() ? liveState.paused : null
+  const feedback = $('feedback')
+  if (!paused) {
+    const wasVisible = !box.hidden
+    box.hidden = true
+    box.dataset.uncertain = 'false'
+    box.dataset.unclear = 'false'
+    box.dataset.wasSpeaking = 'false'
+    for (const id of ['livePausedBadge', 'livePausedDetail', 'livePausedWarning', 'livePausedChoiceHint']) {
+      $(id).textContent = ''
+      $(id).title = ''
+      $(id).hidden = true
+    }
+    $('livePausedTitle').textContent = ''
+    if (feedback) {
+      feedback.dataset.livePaused = ''
+      if (wasVisible) {
+        if (feedback.dataset.phase === 'paused' && phase !== 'paused') feedback.dataset.phase = phase
+        const hasOtherContent =
+          Boolean($('status').textContent) ||
+          !$('review').hidden ||
+          !$('backgroundResultCard').hidden ||
+          !$('wfDisambig').hidden ||
+          !$('activity').hidden
+        if (!hasOtherContent) feedback.hidden = true
+        $('dismiss').hidden = phase === 'review' || ['paused', 'running', 'thinking'].includes(phase)
+      }
+    }
+    if (wasVisible) refresh()
+    return
+  }
+  clearTimeout(hideTimer)
+  box.hidden = false
+  box.dataset.uncertain = String(paused.uncertain)
+  box.dataset.unclear = String(paused.unclearIntent)
+  box.dataset.wasSpeaking = String(paused.wasSpeaking)
+  $('livePausedTitle').textContent = t('实时语音已暂停')
+  const badge = $('livePausedBadge')
+  badge.hidden = !paused.wasSpeaking
+  badge.textContent = paused.wasSpeaking ? t('播报已打断') : ''
+  const parts = []
+  if (paused.goal) parts.push(`${t('当前目标')}：${paused.goal}`)
+  if (paused.pendingAction) parts.push(`${t('待执行动作')}：${paused.pendingAction}`)
+  const detailText = parts.length
+    ? parts.join(' · ')
+    : t(paused.wasSpeaking ? '已在模型播报时暂停，未继续执行桌面动作。' : '实时语音操作已暂停，等待你的选择。')
+  $('livePausedDetail').hidden = false
+  $('livePausedDetail').textContent = detailText
+  $('livePausedDetail').title = detailText
+  const warning = $('livePausedWarning')
+  warning.hidden = !paused.uncertain
+  warning.textContent = paused.uncertain
+    ? t('上一步操作可能已部分生效，请先核对屏幕，再下达新指令。')
+    : ''
+  const choiceHint = $('livePausedChoiceHint')
+  const spoken = spokenLiveChoice()
+  $('liveContinue').hidden = $('liveRevise').hidden = spoken
+  choiceHint.hidden = paused.uncertain || (!spoken && !paused.unclearIntent)
+  choiceHint.textContent = choiceHint.hidden ? '' : spoken
+    ? t('请说“继续”，或直接说出修改后的指令。')
+    : t('意图尚不明确，请在下方明确选择：继续、修改任务或停止。')
+  $('liveContinue').textContent = t('继续')
+  $('liveRevise').textContent = t('修改任务')
+  $('liveStopPaused').textContent = t('停止')
+  if (feedback) {
+    feedback.hidden = false
+    feedback.dataset.livePaused = 'true'
+    if (['idle', 'done'].includes(phase)) feedback.dataset.phase = 'paused'
+    $('dismiss').hidden = true
+  }
+  refresh()
 }
 
 function refreshTray() {
@@ -3652,7 +3852,7 @@ if (native) {
     refreshLive()
     try {
       const next = await call('liveScreenShare', { enabled: want, consent: want })
-      if (next) liveState = { ...liveState, ...next }
+      if (next) liveState = { ...liveState, ...next, paused: sanitizeLivePaused(next.paused) }
     } catch (e) {
       $('liveScreenToggle').checked = false
       report(e)
@@ -4171,6 +4371,12 @@ $('wfParamSubmit').onclick = async () => {
   }
   const req = pendingWorkflowParamReq
   pendingWorkflowParamReq = null
+  const needsDesktopLayout = native && cfg.desktop && workflowsOpen
+  if (needsDesktopLayout) {
+    workflowsOpen = false
+    $('workflowsPanel').hidden = true
+    await syncDesktopLayout()
+  }
   try {
     const res = await call('workflowRun', {
       id: req.workflow.id,
@@ -4181,6 +4387,11 @@ $('wfParamSubmit').onclick = async () => {
     if (res?.status === 'started') closeWorkflowsPanel()
   } catch (e) {
     pendingWorkflowParamReq = req
+    if (needsDesktopLayout) {
+      workflowsOpen = true
+      $('workflowsPanel').hidden = false
+      setWorkflowView('params')
+    }
     showWorkflowError(e)
   }
 }
@@ -4189,9 +4400,15 @@ $('forget').onclick = () => {
   call('reset')
 }
 $('dismiss').onclick = () => {
+  if (isLivePaused()) return
   $('feedback').hidden = true
 }
-$('allow').onclick = () => call('review', { id: reviewId, accept: true })
+const approveReview = () => call('review', {
+  id: reviewId,
+  accept: true,
+  verifyInput: !$('verifyInputOption').hidden && $('verifyInput').checked,
+})
+$('allow').onclick = approveReview
 $('deny').onclick = () => call('review', { id: reviewId, accept: false })
 $('pause').onclick = () => call('pause')
 $('panelBrain').onclick = () => {
@@ -4223,6 +4440,24 @@ $('revise').onclick = () => {
   refresh()
 }
 $('resume').onclick = () => call('resume')
+$('liveContinue').onclick = () => {
+  if (!$('liveContinue').disabled) void continueLive(pausedLiveTurn())
+}
+$('liveRevise').onclick = () => {
+  const turn = pausedLiveTurn()
+  if (!turn || $('liveRevise').disabled || spokenLiveChoice()) return
+  liveRevision = turn
+  if (!field.value.startsWith(revisionPrefix)) field.value = revisionPrefix + field.value
+  field.focus()
+  field.setSelectionRange(field.value.length, field.value.length)
+  refresh()
+}
+$('liveStopPaused').onclick = () => {
+  const turn = pausedLiveTurn()
+  if (!turn) return
+  const { sessionId, turnId } = turn
+  call('liveDismissPaused', { sessionId, turnId }).catch(report)
+}
 $('mic').onclick = () => {
   if (globalPttState === 'starting' || globalPttState === 'holding') {
     void call('globalPttEvent', { action: 'cancel', pttId: activeGlobalPttId, reason: 'mic-button' }).catch(() => {})

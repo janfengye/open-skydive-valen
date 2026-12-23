@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto'
 import { maintainWindowsPanel, raiseWindowsPanel } from './windows.mjs'
+import { createWindowsInputVerifier } from './windows-input-verifier.mjs'
 import { delay, isAxClick, visibleOnly } from '../src/actions.mjs'
 import { checkReplan, confirmListSelection, createActionAssessor, createLabelObserver, stepEvidence, decideSpeech, decisionReviewer, expectedEffect, routeSpeech } from './dual-brain.mjs'
 import { buildDeciders, configureExecution, developmentDecisions } from './decision-provider.mjs'
 import { DuplexPreview } from './duplex-preview.mjs'
 import { AudioCoordinator, speechEvidence, SpeechTurns } from './duplex.mjs'
+import { applyPausedChoice, formatLiveState } from '../src/live-paused.mjs'
 import { LiveSession, liveOptions, LIVE_INPUT_SAMPLE_RATE, submitLiveProposal } from './live/index.mjs'
 import {
   OpenAiRealtimeSession,
@@ -82,7 +84,7 @@ import { LocalTts } from './tts.mjs'
 import { createBridgeController } from './bridge.mjs'
 import { createUpdater, resolveMacBundlePath } from './updater.mjs'
 import { claimSingleInstance, revealWindow } from './single-instance.mjs'
-import { assertScreenUnlocked, createGuideEscape, registerShortcuts, sameWindowUrl, shouldMinimizeOnClose } from './window-policy.mjs'
+import { applyPanelBounds, applyStudioBounds, assertScreenUnlocked, createGuideEscape, registerShortcuts, sameWindowUrl, shouldMinimizeOnClose } from './window-policy.mjs'
 import { macScreenLocked } from './macos.mjs'
 import { createMacPermissionRequest } from './mac-permissions.mjs'
 import { createTrayController } from './tray.mjs'
@@ -845,9 +847,56 @@ const walkthroughEngine = new GuidedWalkthrough({
   },
 })
 
+const inputVerifier = process.platform === 'win32' ? createWindowsInputVerifier() : null
+const inputRecoveryScope = () => ({
+  shared: Boolean(control && session.config.desktop && focusToken()),
+  area: control?.area,
+  panels: win && !win.isDestroyed() && win.isVisible() ? [win.getBounds()] : [],
+  display: axDisplayMeta(control?.display),
+  displays: axDisplaysMeta(),
+})
+
 const host = {
   timing,
   focusToken,
+  ...(inputVerifier ? {
+    captureInputRecovery: async ({ action, focus, authorization, signal }) => {
+      if (!control || !session.config.desktop || focusToken() !== focus)
+        return { status: 'unknown', reason: 'window_changed' }
+      mark({ name: 'clearPreview' })
+      await control.dodgePanelFor(action, signal)
+      control.assertDisplay(null, true)
+      await control.restore(signal)
+      signal.throwIfAborted()
+      if (focusToken() !== focus) return { status: 'unknown', reason: 'window_changed' }
+      control.assertDisplay(null, true)
+      return inputVerifier.capture({
+        authorization: { ...authorization, approvalId: String(authorization.approvalId) },
+        window: { focusToken: focusToken() },
+        scope: inputRecoveryScope(),
+        expectedText: action.text,
+        signal,
+      })
+    },
+    checkInputRecovery: async ({ token, authorization, focus }, signal) => {
+      if (!control || !session.config.desktop || !token || authorization?.granted !== true)
+        return { status: 'unknown', reason: 'scope_revoked' }
+      if (!focus || focusToken() !== focus) return { status: 'unknown', reason: 'window_changed' }
+      control.assertDisplay(null, true)
+      await control.restore(signal)
+      signal.throwIfAborted()
+      if (focusToken() !== focus) return { status: 'unknown', reason: 'window_changed' }
+      control.assertDisplay(null, true)
+      return inputVerifier.check({
+        token,
+        authorization: { ...authorization, approvalId: String(authorization?.approvalId) },
+        window: { focusToken: focusToken() },
+        scope: inputRecoveryScope(),
+        signal,
+      })
+    },
+    releaseInputRecovery: (token) => inputVerifier.release(token),
+  } : {}),
   focusName: (focus) => control?.driver.focusName?.(focus),
   walkthrough: {
     shouldStart: (text, cfg) =>
@@ -1207,6 +1256,7 @@ const host = {
     timing('inference', inference)
     return actions
   },
+  reportsMouseDown: true,
   async perform(a, cfg, signal, assertFocus, beforePress, verifyAx, reportInputProgress) {
     const started = performance.now()
     if (cfg.desktop) {
@@ -1773,6 +1823,7 @@ function stopLive(reason = 'closed') {
     screenSharing: false,
     speaking: false,
     micActive: false,
+    paused: null,
   })
 }
 
@@ -1810,7 +1861,7 @@ async function startLive(options = {}) {
       },
       {
         onState(status) {
-          if (openaiRealtime === live) send('liveState', { provider: 'openai', ...status })
+          if (openaiRealtime === live) send('liveState', formatLiveState('openai', status))
         },
         onAudioChunk(chunk) {
           if (openaiRealtime !== live) return
@@ -1834,6 +1885,7 @@ async function startLive(options = {}) {
         onText(entry) {
           if (openaiRealtime === live) send('liveTranscript', { provider: 'openai', role: 'model', ...entry })
         },
+        onFreshFrame: () => captureLiveFrame(true),
         onProposeActions(entry) {
           if (openaiRealtime !== live || !live.isCallCurrent(entry)) {
             return { status: 'cancelled', reason: 'stale_turn', executed: false }
@@ -1861,7 +1913,7 @@ async function startLive(options = {}) {
       if (openaiRealtime !== live) return null
       liveMic = true
       live.setMicActive(true)
-      return { sampleRate: LIVE_INPUT_SAMPLE_RATE, provider: 'openai', ...live.status() }
+      return { sampleRate: LIVE_INPUT_SAMPLE_RATE, ...formatLiveState('openai', live.status()) }
     } catch (e) {
       if (openaiRealtime === live) stopLive('connect_failed')
       throw e
@@ -1884,7 +1936,7 @@ async function startLive(options = {}) {
     settings,
     {
       onState(status) {
-        if (sharedLive === live) send('liveState', { provider, ...status })
+        if (sharedLive === live) send('liveState', formatLiveState(provider, status))
       },
       onAudioChunk(chunk) {
         if (sharedLive !== live) return
@@ -1904,6 +1956,7 @@ async function startLive(options = {}) {
       onText(entry) {
         if (sharedLive === live) send('liveTranscript', { provider, role: 'model', ...entry })
       },
+      onFreshFrame: () => captureLiveFrame(true),
       onProposeActions(entry) {
         if (sharedLive !== live || !live.isCallCurrent(entry)) {
           return { status: 'cancelled', reason: 'stale_turn', executed: false }
@@ -1931,7 +1984,7 @@ async function startLive(options = {}) {
     if (sharedLive !== live) return null
     liveMic = needsMic
     live.setMicActive(needsMic)
-    return { sampleRate: needsMic ? LIVE_INPUT_SAMPLE_RATE : null, provider, ...live.status() }
+    return { sampleRate: needsMic ? LIVE_INPUT_SAMPLE_RATE : null, ...formatLiveState(provider, live.status()) }
   } catch (e) {
     if (sharedLive === live) stopLive('connect_failed')
     throw e
@@ -1944,7 +1997,8 @@ function setLiveScreenShare(options = {}) {
   if (!enabled) {
     stopLiveFrameLoop()
     live?.setScreenSharing(false, 'user_stopped')
-    return live?.status() ?? { provider: null, state: 'disconnected', ready: false, screenSharing: false }
+    const st = live?.status()
+    return st ? formatLiveState(st.provider || (live === openaiRealtime ? 'openai' : 'gemini'), st) : { provider: null, state: 'disconnected', ready: false, screenSharing: false, paused: null }
   }
   if (options?.consent !== true) throw Error('请先确认共享选区画面说明后再开启')
   if (!live?.ready) throw Error('请先开启实时语音连接')
@@ -1954,7 +2008,8 @@ function setLiveScreenShare(options = {}) {
   }
   live.setScreenSharing(true)
   startLiveFrameLoop()
-  return { provider: live === openaiRealtime ? 'openai' : 'gemini', ...live.status() }
+  const st = live.status()
+  return formatLiveState(st.provider || (live === openaiRealtime ? 'openai' : 'gemini'), st)
 }
 
 function stopMic(reason = 'mic-stop') {
@@ -2148,18 +2203,20 @@ async function chooseRegion(options) {
 function positionPanel(height, display = control?.display ?? screen.getPrimaryDisplay()) {
   const { workArea } = display
   const width = Math.min(510, workArea.width)
-  win.setMinimumSize(300, 60)
-  win.setResizable(false)
   win.setAlwaysOnTop(true, 'floating')
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
-  win.setBounds({
-    x: workArea.x + (process.platform === 'darwin'
-      ? Math.round((workArea.width - width) / 2)
-      : Math.max(0, workArea.width - width - 16)),
-    y: workArea.y + 14,
-    width,
-    height: Math.min(height, workArea.height),
-  })
+  applyPanelBounds(
+    win,
+    {
+      x: workArea.x + (process.platform === 'darwin'
+        ? Math.round((workArea.width - width) / 2)
+        : Math.max(0, workArea.width - width - 16)),
+      y: workArea.y + 14,
+      width,
+      height: Math.min(height, workArea.height),
+    },
+    { initial: true },
+  )
 }
 
 function makePanel() {
@@ -2208,14 +2265,16 @@ function makeStudio(surface) {
   const height = Math.min(intro ? 540 : surface === 'tools' ? 390 : 820, area.height)
   win.setAlwaysOnTop(false)
   win.setVisibleOnAllWorkspaces(false)
-  win.setResizable(true)
-  win.setMinimumSize(Math.min(680, width), Math.min(620, height))
-  win.setBounds({
-    x: area.x + Math.round((area.width - width) / 2),
-    y: area.y + Math.round((area.height - height) / 2),
-    width,
-    height,
-  })
+  applyStudioBounds(
+    win,
+    {
+      x: area.x + Math.round((area.width - width) / 2),
+      y: area.y + Math.round((area.height - height) / 2),
+      width,
+      height,
+    },
+    { width: Math.min(680, width), height: Math.min(620, height) },
+  )
 }
 
 async function configure(options, notify = true) {
@@ -2680,7 +2739,7 @@ function register() {
     if (!valid(e)) return
     try {
       if (trayController?.captureBlocked() && (
-        ['configure', 'submit', 'controlNumbers', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveSubmit', 'liveScreenShare', 'resume', 'workflowRun', 'workflowDisambiguate'].includes(op) ||
+        ['configure', 'submit', 'controlNumbers', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveSubmit', 'liveScreenShare', 'liveContinue', 'resume', 'workflowRun', 'workflowDisambiguate'].includes(op) ||
         (op === 'voiceTest' && !data?.stop) ||
         (op === 'testMic' && data) || (op === 'mic' && data && data.action !== 'cancel')
       )) throw Error('应用已暂停，请先唤出窗口')
@@ -2917,7 +2976,7 @@ function register() {
             const bounds = win.getBounds()
             const height = Math.min(area.height, Math.max(82, Math.ceil(data)))
             if (height !== bounds.height) {
-              win.setBounds({
+              applyPanelBounds(win, {
                 ...bounds,
                 height,
                 y: Math.min(bounds.y, area.y + area.height - height),
@@ -3135,13 +3194,26 @@ function register() {
           return await startLive(data)
         case 'liveStop':
           stopLive('user_stopped')
-          return { provider: null, state: 'disconnected', ready: false, screenSharing: false }
+          return { provider: null, state: 'disconnected', ready: false, screenSharing: false, paused: null }
         case 'liveScreenShare':
           return setLiveScreenShare(data)
         case 'liveInterrupt': {
           const live = activeLive()
           live?.interrupt('user_interrupt', data && typeof data === 'object' ? { playedMs: data.playedMs } : undefined)
-          return live?.status() ?? { provider: null, state: 'disconnected', ready: false, screenSharing: false }
+          const st = live?.status()
+          return st
+            ? formatLiveState(st.provider || (live === openaiRealtime ? 'openai' : 'gemini'), st)
+            : { provider: null, state: 'disconnected', ready: false, screenSharing: false, paused: null }
+        }
+        case 'liveContinue':
+        case 'liveDismissPaused': {
+          const live = activeLive()
+          await applyPausedChoice(live, op, data)
+          if (activeLive() !== live) throw Error('实时语音连接已变化')
+          const status = live.status()
+          const next = formatLiveState(status.provider || (live === openaiRealtime ? 'openai' : 'gemini'), status)
+          send('liveState', next)
+          return next
         }
         case 'livePlaybackEnded':
           activeLive()?.notifyPlaybackEnded(data)
@@ -3152,7 +3224,7 @@ function register() {
           // focus, before resolving the approval and restoring the target.
           if (data.accept === true && data.id === session.approval?.id &&
               process.platform === 'win32' && control?.focusState().panel) control.observe()
-          session.review(data.id, data.accept === true)
+          session.review(data.id, data.accept === true, { verifyInput: data.verifyInput === true })
           break
         case 'pause':
           supersedeSpeech({ pause: true })
@@ -3578,6 +3650,7 @@ app.on('before-quit', () => {
 })
 app.on('window-all-closed', () => app.quit())
 app.on('will-quit', () => {
+  inputVerifier?.dispose()
   codexBootstrap?.cancel()
   closeCodexRuntime()
   trayController?.destroy()
