@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { maintainWindowsPanel, raiseWindowsPanel } from './windows.mjs'
 import { createWindowsInputVerifier } from './windows-input-verifier.mjs'
@@ -22,13 +23,18 @@ import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
-import { createSetup } from './setup.mjs'
-import { probeConnection } from './probe.mjs'
+import { searchNotes } from './notes-search.mjs'
+import { appPreferences, bindPreferences } from './app-preferences.mjs'
+import { clientCommand, registration } from './mcp-clients.mjs'
+import { createQwenSetup, createSetup } from './setup.mjs'
+import { probeConnection, probeQwenConnection } from './probe.mjs'
 import { createCodexBootstrapController } from './codex-bootstrap.mjs'
-import { cancelCodexLogin, closeCodexRuntime, readCodexStatus, setCodexUserDataDir, startCodexLogin } from './codex-planner.mjs'
+import { handoffToCodex, cancelCodexLogin, closeCodexRuntime, readCodexStatus, setCodexUserDataDir, startCodexLogin } from './codex-planner.mjs'
 import { discoverLocalModels } from './local-discovery.mjs'
+import { fittingTiers, guideLocalModel, sampleToolbar } from './local-guide.mjs'
 import { SpeechPool } from './speech-pool.mjs'
 import electron from 'electron'
+import { parseBudget } from '../src/activity.mjs'
 import { viewport } from '../src/viewport.mjs'
 import { createVoiceTest } from '../src/voice-test.mjs'
 import { canvasGoal, canvasGoalMet, paletteNames } from '../src/canvas-state.mjs'
@@ -43,6 +49,8 @@ import {
   createLocalAxAccess,
   observeDesktopFrame,
 } from './ax.mjs'
+import { createGrid } from './grid.mjs'
+import { narrowTarget, chooseTarget, controlStrip } from './narrow-target.mjs'
 import { createControlNumberController } from './control-numbers.mjs'
 import { VisualStream } from './visual-stream.mjs'
 import { watchPlanning } from './planning-watch.mjs'
@@ -60,9 +68,11 @@ import {
   shouldTakeOver,
 } from './virtual-pointer.mjs'
 import { defaultVisionSlot, loadConfig, modelMenu, selectModel } from './config.mjs'
-import { createOcrReader, resolveLabel } from './ocr.mjs'
+import { createOcrReader, resolveLabel, watchRegion } from './ocr.mjs'
+import { windowShare } from './window-share.mjs'
 import { screenRows, textPlan } from './text-model.mjs'
 import { inspectWalkthroughScreen, nativePlanner as createNativePlanner, supportsAxTree, verifyScreenGoal, visualReviewer } from './native-route.mjs'
+import { parseTutorial, tutorialHelp, tutorialReader } from './tutorials.mjs'
 import { GuidedWalkthrough, isWalkthroughPauseCommand, isWalkthroughRequest, parseWalkthroughRevision, sanitizeWalkthroughProposal } from './walkthrough.mjs'
 import { landmarks, tagLiveFrame } from './landmarks.mjs'
 import { indexDeepSeek } from './deepseek-vision.mjs'
@@ -85,11 +95,18 @@ import { createBridgeController } from './bridge.mjs'
 import { createUpdater, resolveMacBundlePath } from './updater.mjs'
 import { claimSingleInstance, revealWindow } from './single-instance.mjs'
 import { applyPanelBounds, applyStudioBounds, assertScreenUnlocked, createGuideEscape, registerShortcuts, sameWindowUrl, shouldMinimizeOnClose } from './window-policy.mjs'
-import { macScreenLocked } from './macos.mjs'
+import { trackScroll } from './undo.mjs'
+import { appBundles, layoutCommand, windowLayout } from './window-layout.mjs'
+import { createMacKeyStateReader, macScreenLocked } from './macos.mjs'
+import { acceleratorToPhysicalKeys } from '../src/shortcuts.mjs'
 import { createMacPermissionRequest } from './mac-permissions.mjs'
 import { createTrayController } from './tray.mjs'
 import { PttSession } from './ptt.mjs'
+import { selectionReview } from './selection.mjs'
+import { bindInsertion } from './ax-macos.mjs'
+import { dictionary } from './dictation.mjs'
 import { extractWorkflowDraft, parseWorkflowTrigger } from '../src/workflows.mjs'
+import { demonstrate } from './demonstration.mjs'
 import { createWorkflowRunner, createWorkflowStore } from './workflows.mjs'
 import { createBackgroundBrowser } from './background-browser.mjs'
 import { isSafeVerifiedSourceUrl } from '../src/background-browser.mjs'
@@ -108,6 +125,7 @@ let config = base,
   fastDecider,
   fastGoalVerifier,
   setup,
+  qwenSetup,
   codexBootstrap,
   updater,
   workflowStore,
@@ -115,10 +133,12 @@ let config = base,
   installing,
   voiceProgress = ''
 
-function syncDeciders(next = config) {
-  // A saved planner connection has its own credentials. Live is selected separately.
-  config = next !== base && base.qwenLive ? { ...next, qwenLive: base.qwenLive } : next
-  deciders = buildDeciders(config, { base, development, timing })
+function syncDeciders(next) {
+  // Do not silently switch to environment credentials while a saved pair is locked.
+  const status = qwenSetup?.status()
+  const qwenLive = status?.source === 'locked' || status?.unreadable ? null : qwenSetup?.config ?? base.qwenLive
+  config = { ...next, qwenLive }
+  deciders = buildDeciders(next, { base, development, timing })
   goalVerifier = deciders.goalVerifier
   fastProvider = deciders.fastProvider
   fastDecider = deciders.fastDecider
@@ -776,6 +796,10 @@ const walkthroughEngine = new GuidedWalkthrough({
     const frame = await image(signal, true, { hideInk: !control })
     signal.throwIfAborted()
     const hash = digest(frame)
+    if (session.task?.tutorial) {
+      if (!control || !session.config.guide) throw Error('教程需要桌面只标注模式')
+      return { hash, labels: await ocr.scan(frame, signal, config.ocrLang), state: {} }
+    }
     if (!control) {
       const controls = await request('controls', null, signal)
       signal.throwIfAborted()
@@ -791,6 +815,8 @@ const walkthroughEngine = new GuidedWalkthrough({
     return { frame, hash, state: {} }
   },
   async inspect(context, observation, signal) {
+    if (session.task?.tutorial)
+      return session.task.tutorial(context, observation.labels, session.task.completedSteps)
     if (session.config.mode !== 'vision') {
       throw Error('桌面多步引导教学需要视觉模型，请先在设置中连接视觉模型')
     }
@@ -856,7 +882,120 @@ const inputRecoveryScope = () => ({
   displays: axDisplaysMeta(),
 })
 
+const grid = createGrid({
+  numbers: controlNumbers,
+  scope: () => ({ owner: control, focus: focusToken() }),
+  capture: async signal => visualEvidence(electron.nativeImage, await image(signal)),
+  unchanged: (before, after, point) => !compareEvidence(before, after, point).relevant &&
+    isTargetStable(before, after, point),
+  mark,
+  click: (point, checks) => session.submitActions([{ name: 'click', ...point }], '网格点击', checks),
+  failed: message => { if (!session.task) session.update('error', message) },
+})
+
+let preferences
+function activeApplication() {
+  if (!control || selecting || sharedLive || trayController.captureBlocked()) return
+  const id = focusToken()
+  const app = id == null ? '' : control.driver.focusName?.(id)?.trim()
+  if (app) return { id, app }
+}
+let notesSearch
+async function backgroundNotes(query) {
+  const owner = control
+  if (!canDictate() || session.config.region || demonstration || arranging || notesSearch)
+    throw Error('请开启 macOS 整屏控制和本地辅助功能读取，并结束当前任务')
+  const front = owner.focusToken()
+  let returned = false
+  session.interrupt()
+  const pending = notesSearch = new AbortController()
+  const { signal } = pending
+  const scope = () => {
+    signal.throwIfAborted()
+    if (owner !== control || !canDictate() || session.config.region || demonstration || arranging)
+      throw Error('桌面授权已变化')
+    owner.assertDisplay()
+    return { area: owner.area, front: returned ? owner.driver.foreground() : owner.focusToken() }
+  }
+  try {
+    const ok = await searchNotes(query, {
+      scope,
+      async choose(labels) {
+        const { response } = await dialog.showMessageBox(win, {
+          message: '后台搜索备忘录 · ' + query,
+          detail: '仅填写所选窗口的空搜索框。确认后请在 10 秒内回到原应用。不会读取笔记内容。',
+          buttons: ['Cancel', ...labels], defaultId: 0, cancelId: 0, signal,
+        })
+        return response - 1
+      },
+      async waitForFront(id) {
+        if (front !== id) throw Error('前台应用已变化')
+        for (let i = 0; i < 100; i++) {
+          await delay(100, signal)
+          if (owner.driver.foreground() === id && !win.isFocused()) {
+            returned = true
+            return
+          }
+        }
+        throw Error('未回到原应用，请重新发起搜索')
+      },
+    })
+    if (ok && !signal.aborted) session.update('done', '已填写备忘录搜索框，请在备忘录中查看结果')
+  } finally {
+    notesSearch = null
+  }
+}
+
+async function managePreferences(text) {
+  const active = activeApplication()
+  if (!active || session.task) throw Error('请先在桌面模式聚焦目标应用并停止当前任务')
+  const command = text.trim().replace(/^\/prefs\b/i, '').trim() || 'list'
+  if (command !== 'list') {
+    const { response } = await dialog.showMessageBox(win, {
+      message: command === 'recover' ? '备份并重置所有应用的损坏偏好文件？' : active.app, detail: command + '\n偏好保存在本机，并随该应用的单模型文字任务发给所选模型。',
+      buttons: ['Cancel', 'OK'], defaultId: 0, cancelId: 0,
+    })
+    if (!response) return
+    const now = activeApplication()
+    if (now?.id !== active.id || now.app !== active.app || session.task) throw Error('应用已切换')
+    if (command === 'recover') preferences.recover()
+    else preferences.edit(active.app, command)
+  }
+  const notes = preferences.list(active.app)
+  await dialog.showMessageBox(win, {
+    message: active.app + ' · ' + notes.length + '/5',
+    detail: notes.map((note, i) => (i + 1) + '. ' + note).join('\n') || '/prefs add …',
+  })
+}
+
+async function manageMcp(client) {
+  if (!app.isPackaged) throw Error('请使用安装版，源码模式请运行 npm run mcp -- --print-config codex')
+  if (!client) {
+    const { response } = await dialog.showMessageBox(win, {
+      message: 'MCP · 选择客户端', buttons: ['Cancel', 'Codex', 'Cursor'], defaultId: 0, cancelId: 0,
+    })
+    if (!response) return
+    client = response === 1 ? 'codex' : 'cursor'
+  }
+  const change = registration(client, clientCommand(process.execPath, process.env))
+  const verb = change.remove ? 'Remove' : 'Register'
+  const { response } = await dialog.showMessageBox(win, {
+    message: verb + ' · Open Skydive MCP · ' + client,
+    detail: change.path + '\n\n' + change.diff + '\n\n仅通过桌面共享桥接。视觉验证可发送图片到配置的模型服务。请重启客户端使配置生效。',
+    buttons: ['Cancel', verb], defaultId: 0, cancelId: 0,
+  })
+  if (response === 1) {
+    change.apply()
+    await dialog.showMessageBox(win, { message: client + ' · 配置已更新，请重启客户端。桌面桥接需在设置中单独开启。' })
+  }
+}
+
 const host = {
+  preferences: () => bindPreferences(preferences, activeApplication),
+  gridCommand(text) {
+    if (!control || session.task || selecting || sharedLive || trayController?.captureBlocked()) return null
+    return grid.command(text)
+  },
   timing,
   focusToken,
   ...(inputVerifier ? {
@@ -982,12 +1121,45 @@ const host = {
     )
   },
   controlNumbers(op, signal) {
+    grid.clear()
     if (op === 'hide') return Promise.resolve(controlNumbers.hide('command'))
     if (op === 'toggle') return controlNumbers.toggle(signal)
     return controlNumbers.show(signal)
   },
   resolveControlNumber(cmd, signal) {
     return controlNumbers.resolveNumber(cmd.number, cmd.gesture, signal)
+  },
+  resolveNarrowTarget(cmd, signal) {
+    const settings = session.config, owner = control, connection = config
+    const provider = settings.axTree && ['primary', 'alternate', 'chat'].includes(settings.modelSlot)
+      ? selectModel(connection, settings.modelSlot) : null
+    const allow = () => provider && !provider.textOnly && settings.mode === 'vision' && settings.brain !== 'dual' &&
+      settings === session.config && config === connection && owner === control && !selecting && !sharedLive &&
+      !trayController.captureBlocked() && !settings.dryRun
+    return narrowTarget(cmd, signal, {
+      numbers: controlNumbers, allow,
+      async confirm(data, strip) {
+        signal.throwIfAborted()
+        if (!allow()) return false
+        const task = session.task
+        task.choosingTarget = true
+        try {
+          const { response } = await dialog.showMessageBox(win, {
+            message: provider.model + ' · ' + new URL(provider.chatUrl || provider.responses).host,
+            detail: (strip ? '仍不明确。发送这些控件内部的局部图和候选信息？' : '只发送以下候选信息和提示？') +
+              '\n' + JSON.stringify(data, null, 1),
+            ...(strip && { icon: electron.nativeImage.createFromDataURL(strip) }),
+            buttons: ['手动选择 / Manual', strip ? '发送局部图 / Send crops' : '仅发送文字 / Text only'],
+            defaultId: 0, cancelId: 0, signal,
+          })
+          return response === 1
+        } finally {
+          task.choosingTarget = false
+        }
+      },
+      ask: (data, strip) => chooseTarget(provider, data, strip, signal),
+      crop: async items => controlStrip(electron.nativeImage, await image(signal), owner.area, items),
+    })
   },
   resolveControlName(cmd, signal) {
     return controlNumbers.resolveByName(cmd.label, cmd.gesture, signal)
@@ -1265,7 +1437,22 @@ const host = {
       await control.dodgePanelFor(a, signal)
       const settle = cfg.mode === 'vision' && !cfg.guide && !session.task?.voice && !session.task?.flow
       const focusBefore = settle && a.name === 'click' ? focusToken() : null
-      await control.perform(a, cfg, signal, assertFocus, beforePress, verifyAx, reportInputProgress)
+      const owner = control, task = session.task
+      const perform = observe => owner.perform(a, cfg, signal, position => {
+        assertFocus?.(position)
+        observe?.(position)
+      }, beforePress, verifyAx, reportInputProgress)
+      if (a.name === 'scroll' && task?.local && !task.external && !task.history.length && !task.flow &&
+          cfg.localOcr && !cfg.dryRun && owner.driver.physicalWheels && owner.driver.trialWindowAt &&
+          !trayController.captureBlocked()) {
+        const capture = async s => {
+          if (owner !== control || trayController.captureBlocked()) return null
+          return visualEvidence(electron.nativeImage, await image(s))
+        }
+        const epoch = inputEpoch
+        const inverse = await trackScroll(owner, a, signal, capture, perform)
+        if (inverse && epoch === inputEpoch && task === session.task) task.inverse = inverse
+      } else await perform()
       if (settle) {
         const settleMs =
           a.name === 'type' || (a.name === 'key' && (a.key === 'primary+k' || a.key === 'primary+f'))
@@ -1305,6 +1492,12 @@ const host = {
     }
   },
   cancel(reason) {
+    lastUndo = null
+    notesSearch?.abort()
+    selection?.close()
+    grid.clear()
+    endDemo()
+    arranging?.abort()
     // Retire queued audio too: a question decoded after the correction
     // deadline must not start a new task on an idle session.
     if (reason === 'timeout' && session.task?.awaitingRevision && (mic || ptt.isActive())) stopMic('revision-timeout')
@@ -1376,7 +1569,16 @@ function speakState(state) {
   void tts.speakStatus(state, win)
 }
 
+let windowViewer
+function endWindowShare() {
+  if (!windowViewer) return
+  windowViewer.close()
+  windowViewer = null
+  send('windowClosed')
+}
+
 function escapeSession() {
+  endWindowShare()
   if (selecting) return
   stopLive('escape')
   stopSpeaking('escape')
@@ -1404,7 +1606,13 @@ function refreshPanelOrder() {
   }, 35)
 }
 
+let lastUndo, inputEpoch = 0
 const session = new Session(host, (state) => {
+  const task = session.task
+  if (state.phase === 'done' && task?.inverse && task.history.length === 1 && task.history[0].name === 'scroll') {
+    lastUndo = { ...task.inverse, state, owner: control, epoch: inputEpoch }
+    state = { ...state, text: state.text + ' · /undo ' + lastUndo.label }
+  }
   // Raise the panel without stealing focus. Enter in the prompt accepts a
   // review, so a key intended for the target app must stay with that app.
   if (['review', 'paused', 'done', 'error'].includes(state.phase)) refreshPanelOrder()
@@ -1459,6 +1667,15 @@ function mark(a) {
       pendingOverlayMarks = pendingOverlayMarks.filter((item) => item.name !== 'controlNumbers')
     else pendingOverlayMarks.push(a)
   }
+}
+
+let demonstration
+function endDemo() {
+  if (!demonstration) return
+  demonstration.cancel()
+  demonstration = null
+  if (control) delete control.events.demonstrate
+  send('demonstration', null)
 }
 
 function shouldRunWorkflow(text) {
@@ -1629,12 +1846,122 @@ function answerDiscardedQuestion(reason, text) {
   if (reason === 'cancelled') return session.answerDiscardedQuestion(text)
 }
 
+let selection
+function armSelection({ rewrite, instruction }) {
+  selection?.close()
+  const cfg = session.config
+  const owner = control
+  const connection = config
+  if (!canDictate() || cfg.mode !== 'vision' || !['primary', 'alternate', 'chat'].includes(cfg.modelSlot) ||
+      typeof instruction !== 'string' || !instruction.trim() || instruction.length > 1000)
+    throw Error('请在 macOS 开启桌面本地控件读取，使用 Responses 或 Chat 模型并输入问题')
+  const provider = selectModel(connection, cfg.modelSlot)
+  const readKey = 'Control+Alt+S'
+  const replaceKey = 'Control+Alt+R'
+  let timer, registeredRead, registeredReplace
+  const review = selection = selectionReview({
+    instruction, rewrite, provider,
+    bind: () => bindInsertion(() => {
+      if (!canDictate() || owner !== control || cfg !== session.config || connection !== config || selection !== review)
+        throw Error('选区会话已变化')
+      owner.assertDisplay()
+      owner.assertUnlocked()
+      return { pid: owner.driver.foreground(), area: owner.area, panel: win.getBounds() }
+    }, undefined, true),
+    show: async (data, signal) => {
+      send('selectionPreview', data)
+      if (!data.rewrite) return
+      if (!await request('selectionPaint', null, signal)) throw Error('无法确认预览已显示')
+      const reader = createMacKeyStateReader()
+      try {
+        const { keyCode } = acceleratorToPhysicalKeys(replaceKey, 'darwin')
+        while (reader.isKeyDown(keyCode)) await delay(40, signal)
+        signal.throwIfAborted()
+      } finally {
+        reader.close()
+      }
+    },
+    finish: () => {
+      clearTimeout(timer)
+      if (registeredRead) globalShortcut.unregister(readKey)
+      if (registeredReplace) globalShortcut.unregister(replaceKey)
+      selection = null
+      send('selectionPreview', null)
+    },
+  })
+  registeredRead = globalShortcut.register(readKey, () => {
+    void review.read().catch(error => send('error', error.message))
+  })
+  if (!registeredRead) {
+    review.close()
+    throw Error('Control + Option + S 已被占用')
+  }
+  if (rewrite) {
+    registeredReplace = globalShortcut.register(replaceKey, () => {
+      if (!review.apply() && !selection) send('error', '原选区已变化或应用拒绝替换')
+    })
+    if (!registeredReplace) {
+      review.close()
+      throw Error('Control + Option + R 已被占用')
+    }
+  }
+  timer = setTimeout(review.close, 90000)
+  send('selectionPreview', { model: provider.model })
+}
+
+const dictationKey = 'Control+Alt+V'
+let dictationRules, dictationField, fieldTimer
+function canDictate() {
+  return process.platform === 'darwin' && control && session.config.localAx && !session.config.guide &&
+    !session.config.dryRun && !trayController.captureBlocked() && !selecting && !recordingShortcuts &&
+    !session.task && !sharedLive && !mic && !ptt.isActive()
+}
+function releaseField() {
+  clearInterval(fieldTimer)
+  dictationField?.close()
+  dictationField = null
+}
+function disableDictation() {
+  if (!dictationRules) return
+  globalShortcut.unregister(dictationKey)
+  dictationRules = null
+  if (dictationField) void globalPttController.cancel('dictation-disabled')
+  releaseField()
+}
+function startDictation() {
+  if (!canDictate() || !dictationRules) throw Error('听写未启用')
+  const owner = control
+  const replace = dictationRules
+  const field = bindInsertion(() => {
+    if (owner !== control || !dictationRules || session.task || sharedLive || selecting || trayController.captureBlocked())
+      throw Error('听写范围已变化')
+    owner.assertDisplay()
+    owner.assertUnlocked()
+    return { pid: owner.driver.foreground(), area: owner.area, panel: win.getBounds() }
+  })
+  dictationField = field
+  fieldTimer = setInterval(() => {
+    if (!field.current()) void globalPttController.cancel('dictation-focus')
+  }, 200)
+  return text => {
+    const inserted = field.insert(replace(text))
+    send('voiceStage', '')
+    send('transcript', { text: '', final: true, ptt: true })
+    if (!inserted) send('error', '焦点已变化或输入框不支持听写，已停止')
+    return inserted
+  }
+}
+
 const ptt = new PttSession({
   session,
   onPartial: (text) => send('transcript', { text, final: false, ptt: true }),
   onCommit: (text) => {
     send('voiceStage', '')
     send('transcript', { text: '', final: true, ptt: true })
+    if (layoutCommand(text)) {
+      void arrangeWindow(text).catch(error => send('error', error.message))
+      return
+    }
     if (shouldRunWorkflow(text)) {
       try {
         workflowRunner.handleCommand(text, { voice: true })
@@ -1793,6 +2120,9 @@ async function planLiveProposal(task, signal) {
     }
     return out
   }
+  if (!task.history?.length) {
+    throw Error('目标已变化，请重新下令')
+  }
   // Post-action observation round: let Session verify screen change before done.
   if (control) {
     await observeFrame(task, signal, true)
@@ -1828,6 +2158,7 @@ function stopLive(reason = 'closed') {
 }
 
 async function startLive(options = {}) {
+  selection?.close()
   if (options?.consent !== true) throw Error('请先确认实时会话数据共享说明')
   if (session.config.mode === 'qwen-live' && options.provider !== 'qwen') throw Error('当前桌面仅允许千问实时连接')
   const provider = options.provider || 'gemini'
@@ -2051,6 +2382,10 @@ function supersedeSpeech({ pause = false } = {}) {
 }
 
 function dispose({ keepSpeech = false } = {}) {
+  layouts?.close()
+  layouts = null
+  disableDictation()
+  endWindowShare()
   pendingPortal?.abort()
   pendingPortal = null
   backgroundBrowser.cancel()
@@ -2127,6 +2462,8 @@ function checkDesktopStart() {
 }
 
 async function chooseRegion(options) {
+  grid.clear()
+  endDemo()
   if (selecting) return
   checkDesktopStart()
   stopMic()
@@ -2257,6 +2594,65 @@ function makePanel() {
   }).catch(() => {})
 }
 
+let layouts, arranging
+function undoLast() {
+  const last = lastUndo
+  lastUndo = null
+  const valid = () => last?.owner === control && last?.epoch === inputEpoch && !trayController.captureBlocked()
+  if (!last || last.state !== session.state || !valid() || session.task || arranging || sharedLive || selecting ||
+      session.config.guide || session.config.dryRun || demonstration) throw Error('没有可核验的最近操作')
+  if (last.layout) return arrangeWindow(null, last.layout, valid)
+  return last.run(session, valid)
+}
+
+async function arrangeWindow(text, inverse, valid) {
+  const command = inverse ?? layoutCommand(text)
+  if (!command) throw Error('/app open | switch | left | right | maximize | restore + App name')
+  const owner = control
+  if (arranging || !canDictate() || session.config.region || demonstration)
+    throw Error('请先在 macOS 开启整屏桌面控制和本地控件读取，停止其他任务')
+  session.interrupt('window-layout')
+  const pending = arranging = new AbortController()
+  const scope = () => {
+    pending.signal.throwIfAborted()
+    if ((valid && !valid()) || owner !== control || !canDictate() || demonstration || session.config.region) throw Error('桌面授权已变化')
+    owner.assertDisplay()
+    return { area: owner.area, workArea: screen.getDisplayMatching(owner.area).workArea }
+  }
+  const choose = async labels => {
+    if (!labels.length || labels.length > 8) throw Error('未找到应用或匹配窗口太多')
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'question', message: command.op + ' · ' + command.name,
+      buttons: ['Cancel', ...labels], defaultId: 0, cancelId: 0, signal: pending.signal,
+    })
+    scope()
+    return response - 1
+  }
+  try {
+    scope()
+    controlNumbers.invalidate('cleared')
+    if (command.op === 'open') {
+      const paths = appBundles(command.name)
+      const index = await choose(paths)
+      if (index < 0) return
+      const error = await shell.openPath(paths[index])
+      if (error) throw Error('无法打开应用')
+    } else {
+      layouts ??= windowLayout(owner.driver)
+      let layout
+      if (!await layouts.run(command, scope, choose, entry => { layout = entry })) return
+      if (layout && !pending.signal.aborted) {
+        session.update('done', command.op + ' · ' + command.name + ' #' + layout.undo.id + ' · /undo')
+        lastUndo = { layout, state: session.state, owner, epoch: inputEpoch }
+        return
+      }
+    }
+    if (!pending.signal.aborted) session.update('done', command.op + ' · ' + command.name)
+  } finally {
+    arranging = null
+  }
+}
+
 function makeStudio(surface) {
   standby = false
   const area = screen.getPrimaryDisplay().workArea
@@ -2331,14 +2727,18 @@ async function configure(options, notify = true) {
           session.observeFocus(id)
           controlNumbers.observeFocus(id)
         },
-        scroll: () => controlNumbers.notifyScroll(),
+        scroll: () => {
+          if (lastUndo) lastUndo = null
+          controlNumbers.notifyScroll()
+        },
         escape: escapeSession,
         user: ({ onPanel, changedFocus, duringInput, jitter, keyboardOnly }) => {
+          if (changedFocus && !arranging) inputEpoch++
           if (
             !shouldTakeOver({
               phase: session.state.phase,
               countdownMs: session.state.countdownMs,
-              navigation: Boolean(session.task?.navigation || session.task?.backgroundBrowser),
+              navigation: Boolean(session.task?.navigation || session.task?.backgroundBrowser || session.task?.observing || session.task?.choosingTarget),
               guide: Boolean(session.config.guide),
               moveTakeover: Boolean(session.config.moveTakeover),
               onPanel,
@@ -2391,6 +2791,8 @@ async function configure(options, notify = true) {
 }
 
 async function startMic(options = false) {
+  selection?.close()
+  endDemo()
   if (session.config.mode === 'qwen-live') throw Error('请在实时会话中选择麦克风输入')
   const inStudio = typeof options === 'object' && options !== null ? options.inStudio === true : options === true
   const isPtt = typeof options === 'object' && options !== null && options.ptt === true
@@ -2405,7 +2807,7 @@ async function startMic(options = false) {
   liveRun++
   if (mic || ptt.isActive()) stopMic('mic-restart')
   const run = ++voiceRun
-  if (isPtt) ptt.begin(pttId, tts.echo.snapshot())
+  if (isPtt) ptt.begin(pttId, tts.echo.snapshot(), options.literal)
   if (process.platform === 'darwin' && !(await systemPreferences.askForMediaAccess('microphone'))) {
     if (run !== voiceRun) return
     if (isPtt) ptt.cancel('mic-permission-denied')
@@ -2585,6 +2987,7 @@ function capabilities() {
   const axSupported = supportsAxTree()
   return {
     connection: { ...setup.status(), hasSaved: setup.hasSaved() },
+    qwenConnection: qwenSetup.status(),
     standby,
     macOnboarding: process.platform === 'darwin',
     updater: updater ? updater.status() : null,
@@ -2679,7 +3082,7 @@ function register() {
   // Bind a successful image test to this exact connection without retaining the key.
   const localProbeId = ({ provider, baseUrl, model, token }) =>
     digest(JSON.stringify([provider, baseUrl, model, token]))
-  let discovering = null
+  let discovering = null, localGuide
   const valid = (e) =>
     !win.isDestroyed() &&
     e.sender === win.webContents &&
@@ -2866,6 +3269,39 @@ function register() {
           if (data === 'openrouter') await shell.openExternal('https://openrouter.ai/keys')
           if (data === 'nvidia') await shell.openExternal('https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b')
           break
+        case 'cancelLocalGuide':
+          localGuide?.abort()
+          return
+        case 'localGuide': {
+          if (localGuide || control || selecting || session.task || sharedLive) throw Error('请先结束当前任务')
+          const { signal } = localGuide = new AbortController()
+          try {
+            return await guideLocalModel(data, signal, {
+              sample: () => sampleToolbar(electron.nativeImage),
+              async choose({ ram, disk, vram, unified }, choices, status) {
+                const info = [
+                  'RAM ' + ram.toFixed(1) + ' GiB · ' + (unified ? 'Unified' : vram ? 'VRAM ' + vram.toFixed(1) + ' GiB' : 'VRAM ?') +
+                    ' · Disk ~' + disk.toFixed(1) + ' GB',
+                  'Qwen3-VL 2B / 4B / 8B · ~1.9 / 3.3 / 6.2 GB',
+                  ...(!choices.length ? fittingTiers({ ram, disk }).map(c => c.tag + ' · ' + c.use) : []),
+                  ...choices.map(c => c.model + ' · ' + c.use + ' · ' + (c.gpu ? 'GPU' : 'CPU') + ' · ~' + c.gb + ' GB'),
+                  status === 'unavailable' ? 'Start the local service manually · 请手动启动本机服务' :
+                    choices.length ? 'Test a synthetic toolbar only · 仅测试合成工具栏，下载将联网' :
+                      'Free memory or disk, or load a small local model · 请释放内存或磁盘，或手动加载小模型',
+                ]
+                const { response } = await dialog.showMessageBox(win, {
+                  message: data + ' · Available resources / 可用资源', detail: info.join('\n'),
+                  buttons: ['Cancel', ...choices.map(c => (c.download ? 'Download + test ' : 'Test ') + c.model)],
+                  defaultId: 0, cancelId: 0, signal,
+                })
+                if (control || selecting || session.task || sharedLive) return -1
+                return response - 1
+              },
+            })
+          } finally {
+            localGuide = null
+          }
+        }
         case 'discoverLocalModels':
           if (control || selecting) throw Error('请先退出桌面控制')
           if (!discovering) {
@@ -2920,11 +3356,16 @@ function register() {
           })
         case 'codexCancelLogin':
           return cancelCodexLogin()
+        case 'testQwenConnection':
         case 'testConnection':
           if (control || selecting) throw Error('请先退出桌面控制')
           if (probing) return 'busy'
           probing = true
           try {
+            if (op === 'testQwenConnection') {
+              if (!data && !config.qwenLive) return base.qwenError || 'key'
+              return await probeQwenConnection(data, config.qwenLive)
+            }
             verifiedLocal = null
             const code = await probeConnection(data)
             if (code === 'vision' && (data.provider === 'ollama' || data.provider === 'lmstudio')) {
@@ -2934,6 +3375,15 @@ function register() {
           } finally {
             probing = false
           }
+        case 'saveQwenConnection':
+        case 'unlockQwenConnection':
+        case 'clearQwenConnection':
+          if (control || selecting || activeLive()) throw Error('请先退出桌面控制并断开实时会话')
+          if (op === 'saveQwenConnection') qwenSetup.save(data)
+          else if (op === 'unlockQwenConnection') qwenSetup.unlock()
+          else qwenSetup.clear()
+          syncDeciders(setup.config)
+          return capabilities()
         case 'saveConnection':
         case 'unlockConnection':
         case 'clearConnection':
@@ -3004,6 +3454,67 @@ function register() {
           return true
         case 'liveSubmit':
         case 'submit':
+          if (typeof data === 'string' && /^\s*\/tutorial\b/i.test(data)) {
+            const input = data.trim().slice('/tutorial'.length).trim()
+            if (!input) {
+              await dialog.showMessageBox(win, { message: tutorialHelp })
+              return
+            }
+            if (!control || sharedLive || selecting || op === 'liveSubmit') throw Error('请在单次桌面模式中使用教程')
+            const tutorial = parseTutorial(input)
+            if (session.task || !session.config.guide) throw Error('请先结束任务并开启只标注模式')
+            supersedeSpeech()
+            return session.startTutorial(tutorial.title, tutorialReader(tutorial))
+          }
+          if (typeof data === 'string' && /^\s*\/target\b/i.test(data)) {
+            const args = data.trim().match(/^\/target\s+([^|\r\n]{1,80})\|([^|\r\n]{1,160})$/i)
+            if (!args || op !== 'submit' || !control || sharedLive || selecting || mic || ptt.isActive())
+              throw Error('/target Save | right panel')
+            supersedeSpeech()
+            return session.submitTarget(args[1].trim(), args[2].trim())
+          }
+          if (typeof data === 'string' && (/^\s*\/app\b/i.test(data) || layoutCommand(data))) return await arrangeWindow(data)
+          if (typeof data === 'string' && /^\s*\/undo\b/i.test(data)) {
+            if (data.trim().toLowerCase() !== '/undo' || op !== 'submit') throw Error('请输入 /undo')
+            return await undoLast()
+          }
+          if (typeof data === 'string' && /^\s*\/mcp\b/i.test(data)) {
+            if (op !== 'submit' || session.task || sharedLive) throw Error('请先结束当前任务或实时会话')
+            return await manageMcp(data.trim().slice(4).trim().toLowerCase())
+          }
+          if (typeof data === 'string' && /^\s*\/prefs\b/i.test(data)) return await managePreferences(data)
+          if (typeof data === 'string' && /^\s*\/notes-search\b/i.test(data)) {
+            if (op !== 'submit') throw Error('请在单次模式使用')
+            return await backgroundNotes(data.trim().slice('/notes-search'.length).trim())
+          }
+          if (typeof data === 'string' && /^\s*\/(?:watch|提醒)/i.test(data)) {
+            const { region, ocrLang } = session.config
+            const owner = control
+            if (!owner || !region || sharedLive || selecting) throw Error('请先关闭实时会话并框选状态栏')
+            supersedeSpeech()
+            return session.observeRegion(async (signal) => {
+              function check() {
+                signal.throwIfAborted()
+                if (owner !== control || region !== session.config.region || trayController?.captureBlocked())
+                  throw Error('共享范围已更改')
+              }
+              const result = await watchRegion(data, signal, {
+                capture: (s) => { check(); return image(s) },
+                scan: (frame, s) => ocr.scan(frame, s, ocrLang),
+              })
+              check()
+              const body = { success: '选区出现成功文字', failure: '选区出现失败文字', timeout: '选区提醒已超时' }[result]
+              if (electron.Notification.isSupported()) new electron.Notification({ title: 'Open Skydive', body }).show()
+              return body
+            })
+          }
+          if (typeof data === 'string' && /^\s*\/budget\b/i.test(data)) {
+            if (op !== 'submit' || sharedLive || session.config.mode !== 'vision' || mic || ptt.isActive())
+              throw Error('请在单次或双脑视觉模式下用文字设置任务预算')
+            const options = parseBudget(data)
+            supersedeSpeech()
+            return session.budgetCommand(options)
+          }
           if (op === 'liveSubmit' || session.config.mode === 'qwen-live') {
             const live = sharedLive
             if (!live?.ready || !live.protocol) throw Error('请先在设置中连接千问实时会话')
@@ -3023,6 +3534,22 @@ function register() {
           break
         case 'workflowList':
           return workflowStore ? workflowStore.list() : []
+        case 'demoStart':
+          checkDesktopStart()
+          if (trayController?.captureBlocked() || !control?.capabilities.pointerButtons || !control.capabilities.focusTracking ||
+              !session.config.localAx || session.task || sharedLive || selecting || mic || ptt.isActive() || demonstration)
+            throw Error('请停止任务并开启桌面本地控件读取')
+          demonstration = demonstrate(localAx, status => send('demonstration', status))
+          control.events.demonstrate = demonstration.sample
+          send('demonstration', { count: 0 })
+          break
+        case 'demoFinish':
+          if (!demonstration) throw Error('录制已结束')
+          try {
+            return demonstration.finish()
+          } finally {
+            endDemo()
+          }
         case 'workflowLastDraft':
           return session.lastCompletedTask ? extractWorkflowDraft(session.lastCompletedTask) : null
         case 'workflowSave': {
@@ -3077,6 +3604,7 @@ function register() {
           workflowRunner?.cancelPendingParams()
           return { ok: true }
         case 'controlNumbers':
+          grid.clear()
           return session.changeControlNumbers(data?.action)
         case 'openVerifiedSource':
           if (
@@ -3089,6 +3617,46 @@ function register() {
             await shell.openExternal(data)
           }
           break
+        case 'windowShare': {
+          if (data.action === 'close') return endWindowShare()
+          if (data.action === 'list') {
+            endWindowShare()
+            const settings = session.config
+            const connection = config
+            const slot = settings.modelSlot
+            const handoff = data.handoff === true
+            if (!handoff && (settings.mode !== 'vision' || !['primary', 'alternate', 'chat'].includes(slot) || settings.localOcr))
+              throw Error('Select a Single vision connection (Responses or Chat) with OCR off')
+            const provider = handoff ? null : selectModel(config, slot)
+            if (settings.brain === 'dual' || settings.desktop || process.platform === 'linux')
+              throw Error('Use Single on the practice canvas on macOS or Windows')
+            windowViewer = windowShare({
+              sources: options => electron.desktopCapturer.getSources(options),
+              ownId: win.getMediaSourceId(), bitmap: electron.nativeImage,
+              plan: handoff ? null : nativePlanner(slot, provider),
+              model: handoff ? 'Codex' : provider.model,
+              handoff: handoff && {
+                async choose() {
+                  const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+                    title: 'Codex · 选择可信项目', properties: ['openDirectory'],
+                  })
+                  return canceled ? null : realpathSync(filePaths[0])
+                },
+                async send(project, prompt, frame, signal) {
+                  if (realpathSync(project) !== project) throw Error('项目路径已变化')
+                  return handoffToCodex(project, prompt, frame, signal)
+                },
+              },
+              allowed: () => {
+                checkDesktopStart()
+                return !control && !sharedLive && !selecting && !session.task && !mic && !ptt.isActive() &&
+                  !trayController?.captureBlocked() && settings === session.config && connection === config
+              },
+            })
+          }
+          if (!windowViewer) throw Error('Window sharing ended')
+          return await windowViewer.request(data)
+        }
         case 'trialRunScroll': {
           if (!control || control.closed || !session.config.desktop || session.config.dryRun || session.config.guide) {
             throw Error('请先开启真实桌面控制后再实际执行')
@@ -3106,10 +3674,12 @@ function register() {
           return await runTrialScroll(session, activeControl, data, capture)
         }
         case 'erase':
+          grid.clear()
           controlNumbers.invalidate('cleared')
           mark({ name: 'clear' })
           break
         case 'stop':
+          endWindowShare()
           pendingPortal?.abort()
           controlNumbers.invalidate('stopped')
           stopLive('stop')
@@ -3181,6 +3751,21 @@ function register() {
             shortcutConflicts,
           }
         }
+        case 'selection':
+          return data ? armSelection(data) : selection?.close()
+        case 'dictation':
+          if (!data) return disableDictation()
+          if (data === 'clear') {
+            if (dictationRules) dictationRules = dictionary([])
+            return true
+          }
+          if (!canDictate()) throw Error('请在 macOS 桌面启用本地控件读取，关闭引导、预演和实时语音并停止当前任务')
+          const replace = dictionary(data)
+          if (!dictationRules && !globalShortcut.register(dictationKey, () => {
+            if (dictationRules && canDictate()) void globalPttController.trigger(dictationKey)
+          })) throw Error('Control + Option + V 已被占用')
+          dictationRules = replace
+          return true
         case 'setShortcutRecording':
           return setShortcutRecording(data === true)
         case 'globalPttEvent': {
@@ -3277,13 +3862,12 @@ function cancelExternalMcpTask() {
 if (!primaryInstance) app.quit()
 else app.whenReady().then(async () => {
   const userDataDir = app.getPath('userData')
+  preferences = appPreferences(userDataDir)
   setCodexUserDataDir(userDataDir)
   codexBootstrap = createCodexBootstrapController({ userDataDir })
-  setup = createSetup({
-    safeStorage: electron.safeStorage,
-    directory: userDataDir,
-    base,
-  })
+  const storage = { safeStorage: electron.safeStorage, directory: userDataDir }
+  setup = createSetup({ ...storage, base })
+  qwenSetup = createQwenSetup({ ...storage, base: base.qwenLive })
   workflowStore = createWorkflowStore({
     directory: app.getPath('userData'),
   })
@@ -3445,11 +4029,12 @@ else app.whenReady().then(async () => {
     isCaptureBlocked: () => Boolean(trayController?.captureBlocked() || selecting || recordingShortcuts),
     hasVoicePack: () => activeSpeechConfig().ready,
     isRealtimeActive: () => Boolean(liveMic || (audio.inputOwner && audio.inputOwner.id !== 'local-mic')),
-    onStart: async (pttId) => {
+    onStart: async (pttId, { dictation }) => {
       if (!win || win.isDestroyed() || selecting || recordingShortcuts || standby || (!control && !practiceReady)) {
         return false
       }
-      const sampleRate = await startMic({ ptt: true, pttId, global: true })
+      const literal = dictation ? startDictation() : null
+      const sampleRate = await startMic({ ptt: true, pttId, global: true, literal })
       if (!sampleRate) return false
       // Never focus or activate the Open Skydive window during Global PTT.
       send('globalPttStart', { pttId, sampleRate })
@@ -3463,6 +4048,10 @@ else app.whenReady().then(async () => {
       send('globalPttBlocked', { reason, detail })
     },
     onStateChange: (next) => {
+      if (next.state === 'idle') {
+        releaseField()
+        if (next.reason === 'dictation-focus') send('error', '输入焦点或共享范围已变化，听写已停止')
+      }
       send('globalPttState', next)
       trayController?.refreshMenu()
     },

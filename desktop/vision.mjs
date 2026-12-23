@@ -1,5 +1,5 @@
 import { describe, keys, parseResult } from '../src/actions.mjs'
-import { StreamError, requestPlan } from './action-stream.mjs'
+import { StreamError, planDeadline, requestPlan } from './action-stream.mjs'
 
 export const messagingInstructions = [
   'For a user-requested messaging task, use the current screen to search, open the conversation, read visible context, and enter the requested draft. Search fields and chat navigation are ordinary controls.',
@@ -146,6 +146,7 @@ export function requestText(task) {
       ? 'If the masked panel hides the target, return movePanel alone. Optional corner: top-left, top-right, bottom-left or bottom-right. Omit for the opposite corner. Inspect the next frame before acting.'
       : undefined,
     userPreferences: task.config.instructions,
+    applicationPreferences: task.applicationPreferences?.(),
     recentTasks: task.memory,
     practiceCanvasControls: task.controls,
     ...(uiControls ? { uiControls } : {}),
@@ -156,6 +157,20 @@ export function requestText(task) {
     ...historyPayload(task.history),
     step: task.rounds,
   })
+}
+
+// Standard OpenAI long-context rates in USD/M tokens. Ignore cache discounts.
+// Text UTF-8 bytes plus a fixed image allowance are a planning estimate.
+const rates = new Map([
+  ['gpt-6.1-terra', [2, 7.5]], ['gpt-6.2-sol', [4, 15]], ['gpt-6-luna', [0.2, 0.75]],
+])
+export function responseEstimate(config, body) {
+  if (String(config.responses) !== 'https://api.openai.com/v1/responses') return
+  const price = rates.get(config.model)
+  if (!price) return
+  const [input, output] = price
+  const text = JSON.stringify(body, (key, value) => key === 'image_url' ? '' : value)
+  return { input, output, reserve: Math.ceil((Buffer.byteLength(text) + 4096) * input + 4096 * output) }
 }
 
 export async function infer(config, task, image, signal, send = fetch) {
@@ -176,7 +191,12 @@ export async function infer(config, task, image, signal, send = fetch) {
       },
     ],
   }
-  const combined = AbortSignal.any([signal, AbortSignal.timeout(45000)])
+  let estimate
+  if (task.activity?.budget?.unit === 'usd') {
+    body.max_output_tokens = 4096
+    estimate = responseEstimate(config, body)
+  }
+  const { signal: combined, expiresAt } = planDeadline(signal)
   let res, data, axContext
   try {
     const request = (options) =>
@@ -187,7 +207,7 @@ export async function infer(config, task, image, signal, send = fetch) {
         signal: combined,
         redirect: 'error',
       })
-    ;({ res, data, axContext } = await requestPlan(task, combined, request, { protocol: 'responses' }))
+    ;({ res, data, axContext } = await requestPlan(task, combined, request, { protocol: 'responses', expiresAt, estimate }))
   } catch (e) {
     signal.throwIfAborted()
     if (e?.message === '无障碍观测已失效') throw e

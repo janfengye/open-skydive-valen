@@ -365,12 +365,8 @@ export class Control {
       if (id) this.target = id
       this.events.focus?.(id)
     }
-    if (
-      current?.wheel ||
-      (Number.isFinite(current?.wheelSeq) && current.wheelSeq !== prior?.wheelSeq)
-    ) {
-      this.events.scroll?.()
-    }
+    const wheel = current?.wheel || (Number.isFinite(current?.wheelSeq) && current.wheelSeq !== prior?.wheelSeq)
+    if (wheel) this.events.scroll?.()
     const now = performance.now()
     const moved = hasPointer ? pointDistance(current, prior) : 0
     const matchedSynthetic = hasPointer && isSyntheticMove(this.synthetic, current, now)
@@ -379,6 +375,13 @@ export class Control {
     const jitterInfo = unexpected ? this.jitter.classify(prior, current, now) : { step: moved, drift: 0, jitter: true }
     if (unexpected && !jitterInfo.jitter) this.nonJitterMoveSeq++
     const newButtons = current.buttons & ~prior.buttons
+    if (this.events.demonstrate) {
+      const active = hasPointer && !onPanel && !panel && !this.activePointerInput && contains(this.area, current)
+      this.events.demonstrate({
+        x: current.x, y: current.y, focus: active ? id : null,
+        wheel, down: Boolean(newButtons & 1), held: Boolean(current.buttons & 1),
+      })
+    }
     // On macOS, synthetic clicks use a private CGEventSource while api.held() reads
     // physical HID state, so physical left/right presses must never be masked.
     const heldMask = this.os === 'darwin' ? 0 : this.held ? (this.held.button === 'right' ? 6 : 1) : 0
@@ -680,6 +683,7 @@ export class Control {
         throw Error('Wayland 会话无法确认目标窗口焦点归属，已禁用键盘输入与快捷键注入')
       }
       await this.restore(signal)
+      if (a.name === 'type' && beforePress) await beforePress()
       const checkInput = () => {
         signal.throwIfAborted()
         this.assertDisplay(null, true)
@@ -1027,6 +1031,10 @@ export class Control {
       if (a.x != null) await move(a, false)
       if (a.name === 'move') return
       if (a.name === 'scroll') {
+        if (beforePress) {
+          await beforePress()
+          this.observe()
+        }
         signal.throwIfAborted()
         this.assertDisplay()
         guard(this.sample)

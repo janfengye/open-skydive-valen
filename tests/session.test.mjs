@@ -14,6 +14,31 @@ test('explicit revision prefixes in all three panel languages keep the goal', ()
   assert.equal(goalCorrection('Modificar un archivo'), undefined)
 })
 
+test('goalCorrection tells corrections, empty corrections and new instructions apart', () => {
+  const cases = [
+    // Explicit corrections keep the new target and its constraints.
+    ['改口：选择进行中', '选择进行中'],
+    ['改口：选择“进行中”，不要提交', '选择“进行中”，不要提交'],
+    ['不对，选择进行中', '选择进行中'],
+    ['等等，不对，选择进行中，其他设置保持不变', '选择进行中，其他设置保持不变'],
+    ['Revise: select Active', 'select Active'],
+    ['Revise: select Active, do not submit', 'select Active, do not submit'],
+    ['Actually, select Active but leave the owner unchanged', 'select Active but leave the owner unchanged'],
+    // A correction with no replacement yet is empty, not undefined.
+    ['改口：', ''],
+    ['不对', ''],
+    ['Revise:', ''],
+    ['Actually', ''],
+    // Ordinary instructions are not corrections, even with a cue word inside.
+    ['选择进行中', undefined],
+    ['选择“不对”', undefined],
+    ['不对称布局', undefined],
+    ['Select Active', undefined],
+    ['Select the actual owner', undefined],
+  ]
+  for (const [text, expected] of cases) assert.equal(goalCorrection(text), expected, text)
+})
+
 const click = { name: 'click', x: 30, y: 40 }
 const done = { name: 'done', text: 'OK' }
 function harness(extra = {}, config = {}) {
@@ -1269,7 +1294,7 @@ test('stopping an approval capture releases even a late verifier token and never
 })
 
 test('voice interrupts verification, original typing and suffix approval without stale dispatch', async () => {
-  for (const phase of ['capture', 'typing', 'approval']) {
+  for (const phase of ['capture', 'typing', 'after dispatch', 'approval']) {
     const writes = []
     const released = []
     const { session } = harness({
@@ -1283,6 +1308,7 @@ test('voice interrupts verification, original typing and suffix approval without
       perform: async (action) => {
         writes.push(action.text)
         if (phase === 'typing') session.holdVoiceInput()()
+        else if (phase === 'after dispatch') setImmediate(session.holdVoiceInput())
         else session.takeOver()
       },
     }, { desktop: true, mode: 'local', askPolicy: 'always' })
@@ -1326,7 +1352,9 @@ test('interrupted text only offers the verified suffix for a fresh approval', as
   const { session } = harness({
     plan: ({ rounds }) => rounds > 1 ? [done] : [{ name: 'type', text: '项目计划' }, done],
     focusToken: () => 'editor',
-    perform: async (action) => {
+    captureInputRecovery: async () => ({ status: 'captured', token: 'editor-token' }),
+    perform: async (action, _cfg, _signal, _focus, beforePress) => {
+      if (beforePress) await beforePress()
       writes.push(action.text)
       text += action.text === '项目计划' ? '项目' : action.text
       if (writes.length === 1) session.takeOver()
@@ -1335,12 +1363,13 @@ test('interrupted text only offers the verified suffix for a fresh approval', as
       status: text === '项目计划' ? 'complete' : 'prefix',
       prefixLength: Array.from(text).length,
     }),
-  }, { mode: 'vision' })
+  }, { mode: 'vision', desktop: true })
   const pending = session.submit('write')
-  if (session.state.phase === 'review') session.review(session.state.id, true)
+  await tick()
+  assert.equal(session.state.phase, 'review')
+  session.review(session.state.id, true, { verifyInput: true })
   await pending
   assert.equal(session.state.phase, 'paused')
-  Object.assign(session.task.interruptedInput, { token: 'editor-token', authorization: { granted: true } })
   const resumed = session.resume()
   await tick()
   assert.equal(session.state.phase, 'review')
@@ -1351,32 +1380,37 @@ test('interrupted text only offers the verified suffix for a fresh approval', as
   assert.deepEqual(writes, ['项目计划', '计划'])
 })
 
-test('moving the insertion point during suffix approval prevents another write', async () => {
-  let checks = 0
-  let writes = 0
-  const { session } = harness({
-    plan: ({ rounds }) => rounds > 1 ? [done] : [{ name: 'type', text: '项目计划' }, done],
-    focusToken: () => 'editor',
-    perform: async () => {
-      writes++
-      session.takeOver()
-    },
-    checkInputRecovery: async () => {
-      checks++
-      return checks === 1 ? { status: 'prefix', prefixLength: 2 } : { status: 'unknown' }
-    },
-  }, { mode: 'vision' })
-  const pending = session.submit('write')
-  if (session.state.phase === 'review') session.review(session.state.id, true)
-  await pending
-  Object.assign(session.task.interruptedInput, { token: 'editor-token', authorization: { granted: true } })
-  const resumed = session.resume()
-  await tick()
-  session.review(session.state.id, true)
-  await resumed
-  assert.equal(session.state.phase, 'paused')
-  assert.equal(writes, 1)
-})
+for (const change of ['during approval', 'on focus restore']) {
+  test('a changed field ' + change + ' prevents suffix input in the same window', async () => {
+    let moved = false
+    let writes = 0
+    const { session } = harness({
+      plan: ({ rounds }) => rounds > 1 ? [done] : [{ name: 'type', text: '项目计划' }, done],
+      focusToken: () => 'editor',
+      captureInputRecovery: async () => ({ status: 'captured', token: 'editor-token' }),
+      perform: async (_action, _cfg, _signal, _focus, beforePress) => {
+        if (writes && change === 'on focus restore') moved = true
+        if (beforePress) await beforePress()
+        writes++
+        session.takeOver()
+      },
+      checkInputRecovery: async () => moved ? { status: 'unknown' } : { status: 'prefix', prefixLength: 2 },
+    }, { mode: 'vision', desktop: true })
+    const pending = session.submit('write')
+    await tick()
+    session.review(session.state.id, true, { verifyInput: true })
+    await pending
+    const resumed = session.resume()
+    await tick()
+    assert.equal(session.state.phase, 'review')
+    if (change === 'during approval') moved = true
+    session.review(session.state.id, true)
+    await resumed
+    assert.equal(session.state.phase, 'paused')
+    assert.equal(moved, true)
+    assert.equal(writes, 1)
+  })
+}
 
 test('local editor fixture recovers a prefix through the real session approval path', async () => {
   const editor = createRecoveryEditor()
@@ -3295,7 +3329,7 @@ test('late risk votes trigger a strict watch check before fast decision can ask 
   await checkLateRisk('unknown', true)
 })
 
-test('exhausted planning retries explain the cause and preserve the live outcome', async () => {
+test('exhausted planning retries explain the cause and live proposals fail immediately without retrying StalePlan', async () => {
   for (const [reason, pattern] of [
     ['capture_timeout', /屏幕画面读取超时/],
     ['capture', /无法读取屏幕画面/],
@@ -3303,7 +3337,29 @@ test('exhausted planning retries explain the cause and preserve the live outcome
     ['display', /显示器状态持续变化/],
     ['body', /界面持续变化/],
   ]) {
-    let attempts = 0
+    // Non-live tasks still retry up to 2 times (3 total attempts) before failing with the cause.
+    let regularAttempts = 0
+    const regular = harness(
+      {
+        watchPlanning({ invalidate }) {
+          return { stop() {}, check: () => invalidate(reason) }
+        },
+        async plan(task) {
+          regularAttempts++
+          task.watchFrame('screen')
+          return [done]
+        },
+      },
+      { desktop: true, mode: 'vision', quick: false },
+    )
+    await regular.session.submit('Click target')
+    assert.equal(regularAttempts, 3)
+    assert.deepEqual(regular.actions, [])
+    assert.equal(regular.session.state.phase, 'error')
+    assert.match(regular.session.state.text, pattern)
+
+    // Live proposals do not retry StalePlan so round 1 never falls through to a false post-action done.
+    let liveAttempts = 0
     const outcomes = []
     const { session, actions } = harness(
       {
@@ -3311,7 +3367,7 @@ test('exhausted planning retries explain the cause and preserve the live outcome
           return { stop() {}, check: () => invalidate(reason) }
         },
         async plan(task) {
-          attempts++
+          liveAttempts++
           task.watchFrame('screen')
           return [done]
         },
@@ -3319,9 +3375,10 @@ test('exhausted planning retries explain the cause and preserve the live outcome
       { desktop: true, mode: 'vision', quick: false },
     )
     await session.submit('Click target', { live: { settle: (result) => outcomes.push(result) } })
-    assert.equal(attempts, 3)
+    assert.equal(liveAttempts, 1)
     assert.deepEqual(actions, [])
     assert.equal(outcomes.length, 1)
+    assert.equal(outcomes[0].status, 'failed')
     assert.equal(outcomes[0].reason, 'target_changed')
     assert.equal(outcomes[0].executed, false)
     assert.equal(session.state.phase, 'error')
@@ -3913,4 +3970,114 @@ test('issue #176: revisions cannot reset hard round/step limits or inherit group
     await r2
     assert.equal(state.phase, 'done')
   }
+})
+
+test('Live proposal StalePlan fails terminally as target_changed instead of retrying into round 2 done', async () => {
+  for (const proposed of [[click], [{ name: 'mark', x: 100, y: 100 }]]) {
+    let roundsSeen = []
+    const outcomes = []
+    const { session, actions } = harness(
+      {
+        watchPlanning({ invalidate }) {
+          return { stop() {}, check: () => invalidate('target') }
+        },
+        async plan(task) {
+          roundsSeen.push(task.rounds)
+          if (task.rounds === 1) {
+            task.watchFrame('screen')
+            return proposed
+          }
+          // Mirrors planLiveProposal's post-action round: must never be reached after round 1 StalePlan.
+          return [{ name: 'done', text: '已完成实时语音操作' }]
+        },
+      },
+      { desktop: true, mode: 'vision', quick: false },
+    )
+    await session.submit('Live action', {
+      live: { actions: proposed, settle: (result) => outcomes.push(result) },
+    })
+    assert.deepEqual(roundsSeen, [1])
+    assert.deepEqual(actions, [])
+    assert.equal(session.state.phase, 'error')
+    assert.equal(outcomes.length, 1)
+    assert.equal(outcomes[0].status, 'failed')
+    assert.equal(outcomes[0].reason, 'target_changed')
+    assert.equal(outcomes[0].executed, false)
+    assert.deepEqual(outcomes[0].executedActions, [])
+  }
+})
+
+test('a released voice hold only preserves typing recovery if text may have been sent', async () => {
+  for (const uncertain of [false, true]) {
+    let attempts = 0
+    const { session } = harness({
+      focusToken: () => 'editor',
+      perform(_action, _config, signal, _focus, _press, _ax, progress) {
+        attempts++
+        progress({ dispatched: 0, uncertain })
+        session.holdVoiceInput()()
+        signal.throwIfAborted()
+      },
+    }, { desktop: true, mode: 'local', askPolicy: 'always' })
+    const run = session.submit('type "draft"')
+    await tick()
+    session.review(session.state.id, true)
+    await run
+    assert.equal(attempts, 1)
+    assert.equal(session.state.phase, uncertain ? 'paused' : 'error')
+    if (uncertain) assert.equal(session.task.interruptedInput.progress.uncertain, true)
+  }
+})
+
+test('transient voice hold released while perform() unwinds its abort still pauses and preserves inputProgress', async () => {
+  const unwind = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  let abortReason
+  const { session } = harness(
+    {
+      focusToken: () => 'editor',
+      perform: async (_action, _config, signal, _focus, _press, _ax, progress) => {
+        progress({ dispatched: 3 })
+        signal.addEventListener('abort', () => {
+          abortReason = signal.reason
+        }, { once: true })
+        entered.resolve()
+        await unwind.promise
+        throw abortReason ?? Error('aborted')
+      },
+    },
+    { desktop: true, mode: 'local', askPolicy: 'always' },
+  )
+  const run = session.submit('type "0123456789"')
+  await tick()
+  assert.equal(session.state.phase, 'review')
+  session.review(session.state.id, true)
+  await entered.promise
+
+  // Voice onset aborts the in-flight dispatch, then releases as a transient BEFORE perform() finishes unwinding.
+  const release = session.holdVoiceInput()
+  assert.ok(abortReason)
+  release()
+  assert.equal(session.voiceHold, null)
+
+  unwind.resolve()
+  await run
+
+  assert.equal(session.state.phase, 'paused')
+  assert.equal(session.state.text, '输入已中断，请确认后重新下令')
+  assert.ok(session.task)
+  assert.equal(session.task.inputInFlight, 'type')
+  assert.deepEqual(session.task.inputProgress, {
+    dispatched: 3,
+    total: 10,
+    uncertain: false,
+    complete: false,
+  })
+  assert.equal(session.task.interruptedInput?.settled, true)
+  assert.deepEqual(session.task.interruptedInput?.progress, {
+    dispatched: 3,
+    total: 10,
+    uncertain: false,
+    complete: false,
+  })
 })

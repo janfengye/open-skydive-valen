@@ -61,6 +61,8 @@ import {
   validateShortcutMap,
 } from '../src/shortcuts.mjs'
 
+import { openWindowPreview } from './window-preview.mjs'
+
 const $ = (id) => document.getElementById(id)
 const field = $('prompt')
 const revisionPrefix = pick('Revise: ', '改口：', 'Modificar: ')
@@ -565,6 +567,9 @@ function render(state) {
     compactVoice = true
   } else if (compactVoice) clearVoiceHints()
   showReport(state.report)
+  const prefs = state.preferences
+  $('activePreferences').hidden = !prefs
+  $('activePreferences').textContent = prefs ? [prefs.app, ...prefs.notes].join(' · ') : ''
   const review = phase === 'review'
   // The launch pane hides the dock. Keep the same review details, IDs and
   // approval handlers in view while a trial command awaits a decision.
@@ -674,7 +679,13 @@ function render(state) {
     canSaveLastWorkflow = Boolean(state.canSaveWorkflow)
   }
   if ($('saveWorkflowBtn')) {
-    $('saveWorkflowBtn').hidden = !(phase === 'done' && canSaveLastWorkflow)
+    const save = $('saveWorkflowBtn')
+    save.hidden = !(phase === 'done' && canSaveLastWorkflow)
+    if (!save.hidden) {
+      save.lastChild.textContent = state.suggestWorkflow
+        ? pick('Done twice · Save workflow?', '已核验两次，存为工作流？', 'Hecho dos veces · ¿Guardar flujo?')
+        : t('存为工作流')
+    }
   }
   if ($('wfNewFromLast')) {
     $('wfNewFromLast').disabled = !canSaveLastWorkflow
@@ -1250,6 +1261,7 @@ function showSettings(desktop = cfg.desktop) {
   refreshMicDevices()
 }
 function closeSettings(restoreFocus = false) {
+  if (native && $('localGuide')?.dataset.busy) void call('cancelLocalGuide')
   settingsOpen = false
   setRecordingSlot(null)
   shortcutErrorText = ''
@@ -1257,6 +1269,7 @@ function closeSettings(restoreFocus = false) {
   resetProbe()
   $('modelHelp').open = false
   $('liveBox').open = false
+  resetQwenForm()
   $('apiKey').value = ''
   $('providerKeyDetect').hidden = true
   $('providerKeyDetect').replaceChildren()
@@ -1452,6 +1465,16 @@ function renderEditorParamsAndSteps() {
     addInput('context', '父面板上下文')
     addInput('expectedEffect', '预期效果')
     if (step.name === 'type') addInput('text', '输入文本')
+    if (step.name === 'scroll') {
+      const distance = document.createElement('input')
+      distance.type = 'number'
+      distance.min = '-1200'
+      distance.max = '1200'
+      distance.placeholder = pick('Down +300 / up -300', '下滚 300 / 上滚 -300', 'Abajo 300 / arriba -300')
+      distance.value = step.dy ?? ''
+      distance.oninput = () => { step.dy = distance.valueAsNumber }
+      grid.append(distance)
+    }
     row.append(head, grid)
     stepsList.append(row)
   })
@@ -1528,6 +1551,8 @@ function openWorkflowJsonView(mode, initialJson = '') {
 }
 
 async function openWorkflowsPanel(view = 'list') {
+  $('wfTeach').hidden = !native || !cfg.desktop || !cfg.localAx
+  $('wfTeach').textContent = pick('Record demo', '录制示范', 'Grabar demostración')
   if (settingsOpen) closeSettings()
   workflowsOpen = true
   $('workflowsPanel').hidden = false
@@ -1581,6 +1606,45 @@ async function continueLive(turn, revision) {
 
 async function submit(value) {
   if (!value.trim()) return
+  const selected = native && value.trim().match(/^\/(ask|rewrite)\b(.*)$/i)
+  if (selected) {
+    field.value = ''
+    return call('selection', { rewrite: selected[1].toLowerCase() === 'rewrite', instruction: selected[2].trim() }).catch(report)
+  }
+  if (native && /^\s*\/dictate\b/i.test(value)) {
+    field.value = ''
+    try {
+      const option = value.trim().slice(8).trim()
+      const key = 'skydive.dictation.words'
+      if (option === 'off') {
+        await call('dictation', null)
+        return render({phase:'idle',text:pick('Dictation off','听写已关闭','Dictado desactivado')})
+      }
+      if (option === 'clear') {
+        localStorage.removeItem(key)
+        await call('dictation', 'clear')
+        return render({ phase: 'idle', text: pick('Dictionary cleared', '听写词典已清空', 'Diccionario borrado') })
+      }
+      const entries = new Map(JSON.parse(localStorage.getItem(key) || '[]'))
+      if (option !== 'on') {
+        const split = option.indexOf('=')
+        if (split < 1 || !option.slice(split + 1).trim()) throw Error('/dictate on | off | clear | open sky dive = Open Skydive')
+        entries.set(option.slice(0, split).trim().toLowerCase(), option.slice(split + 1).trim())
+      }
+      await call('dictation', [...entries])
+      localStorage.setItem(key, JSON.stringify([...entries]))
+      render({phase:'idle',text:pick('Dictation','听写','Dictado') + ' · Control + Option + V · ' + entries.size})
+    } catch (error) { report(error) }
+    return
+  }
+  if (native && /^\s*\/handoff\b/i.test(value)) {
+    field.value = ''
+    return openWindowPreview(call, true).catch(report)
+  }
+  if (native && /^\s*\/window\b/i.test(value)) {
+    field.value = ''
+    return openWindowPreview(call).catch(report)
+  }
   if (liveRevision) {
     const revision = revisionText(value)
     if (value === field.value && revision) await continueLive(liveRevision, revision)
@@ -1771,6 +1835,11 @@ async function reply({ id, op, value }) {
       }
       result = bounds()
     }
+    else if (op === 'selectionPaint') {
+      await syncDesktopLayout()
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      result = document.visibilityState === 'visible' && $('selectionAnswer').offsetHeight > 0
+    }
     else if (op === 'controls') result = canvasControls()
     else if (op === 'stopLiveAudio') result = liveAudio.stopPlayback(value)
     else if (op === 'perform') {
@@ -1788,6 +1857,31 @@ function event(op, data) {
     case 'state':
       render(data)
       break
+    case 'selectionPreview': {
+      $('selectionPreview').hidden = !data
+      $('selectionOriginal').textContent = data?.original || ''
+      $('selectionAnswer').textContent = data?.answer || ''
+      $('selectionHelp').textContent = !data ? '' : data.model
+        ? pick('Send selected text to ', '发送选中文本给 ', 'Enviar selección a ') + data.model + ' · Control + Option + S'
+        : data.rewrite ? pick('Replace selection', '确认替换选区', 'Reemplazar selección') + ' · Control + Option + R'
+          : data.answer ? pick('Answer', '回答', 'Respuesta') : '…'
+      $('selectionClose').onclick = () => call('selection', null).catch(report)
+      void syncDesktopLayout()
+      break
+    }
+    case 'windowClosed':
+      document.querySelector('#windowPreview')?.close()
+      break
+    case 'demonstration': {
+      const finish = $('wfFinish')
+      finish.hidden = !data
+      if (data) {
+        const status = data.ready ? '✓' : '…'
+        finish.textContent = status + ' ' + pick('Recording · Finish', '录制中 · 完成', 'Grabando · Finalizar') + ' ' + data.count
+        finish.title = pick('Hover until ✓ then click. Esc discards.', '悬停至 ✓ 再点击，Esc 放弃', 'Espera ✓ y haz clic. Esc cancela.')
+      }
+      break
+    }
     case 'configured':
       configure(data)
       break
@@ -2352,13 +2446,21 @@ function refreshVoice() {
     )
 }
 
+function refreshQwenMode() {
+  const option = $('mode').querySelector('[value="qwen-live"]')
+  option.disabled = option.hidden = !caps.qwenLive
+  if (!caps.qwenLive && $('mode').value === 'qwen-live') {
+    $('mode').value = 'local'
+    notice()
+  }
+}
+
 function refreshModels() {
   const primary = $('mode').querySelector('[value=vision]')
   $('mode').querySelector('[value=alternate]')?.remove()
   primary.disabled = !caps.vision
   if (!native) return
-  const qwenOption = $('mode').querySelector('[value="qwen-live"]')
-  qwenOption.disabled = qwenOption.hidden = !caps.qwenLive
+  refreshQwenMode()
   const label = (profile) => (profile.textOnly ? 'OCR · ' : pick('Vision · ', '视觉 · ', 'Visión · ')) + profile.model
   primary.textContent = caps.vision ? label(caps) : t('视觉模型')
   if (caps.vision && caps.alternate) primary.after(new Option(label(caps.alternate), 'alternate'))
@@ -2478,11 +2580,44 @@ function selectedLiveProvider() {
   ) {
     return liveState.provider
   }
-  if (liveProviderChoice === 'openai' || liveProviderChoice === 'gemini') return liveProviderChoice
-  if (caps.qwenLive && (liveProviderChoice === 'qwen' || caps.qwenLive.preferred || !caps.geminiLive && !caps.openaiRealtime)) return 'qwen'
+  if (liveProviderChoice) return liveProviderChoice
+  if (caps.qwenLive && (caps.qwenLive.preferred || !caps.geminiLive && !caps.openaiRealtime)) return 'qwen'
   if (caps.geminiLive?.configured) return 'gemini'
   if (caps.openaiRealtime?.configured) return 'openai'
   return 'gemini'
+}
+
+function resetQwenForm() {
+  $('qwenForm').reset()
+  $('qwenResult').hidden = true
+}
+
+function refreshQwenForm() {
+  const { source, canPersist, unreadable } = caps.qwenConnection || {}
+  const locked = source === 'locked'
+  $('unlockQwen').hidden = !locked
+  $('clearQwen').hidden = !unreadable && !locked && source !== 'saved' && source !== 'session'
+  $('clearQwen').textContent = source === 'session' ? t('清除') : t('删除')
+  $('clearQwen').title = source === 'session' ? t('清除临时连接') : t('删除已保存连接')
+  for (const field of $('qwenForm').elements) field.disabled = liveBusy
+  $('qwenPersist').disabled = liveBusy || !canPersist
+  $('saveQwen').disabled = liveBusy || !$('qwenKey').value || !$('qwenWorkspace').value
+  if (locked) $('testQwen').disabled = $('saveQwen').disabled
+  $('qwenHint').textContent = pick(
+    'Test connects to Alibaba Cloud (Beijing) without using your mic or screen. Only encrypted settings are kept after you quit.',
+    '测试仅连接阿里云百炼（北京），不开麦、不截屏。未勾选加密存储时，仅本次生效。',
+    'La prueba contacta con Alibaba Cloud (Pekín) sin usar el micrófono ni la pantalla. Sin cifrado, los cambios duran hasta salir.',
+  )
+  if (caps.qwenLive) $('qwenHint').textContent += pick(
+    ' Leave both fields blank to test the current connection.',
+    '两项留空可测试当前配置。',
+    ' Deja ambos campos vacíos para probar la conexión actual.',
+  )
+  if (locked) return pick('Locked', '已锁定', 'Bloqueada')
+  if (unreadable) return pick('Key unavailable', '密钥不可用', 'Clave no disponible')
+  if (source === 'saved') return pick('Encrypted', '已加密', 'Cifrada')
+  if (source === 'session') return pick('This session', '仅本次', 'Esta sesión')
+  return caps.qwenLive ? pick('From environment', '来自环境配置', 'Del entorno') : pick('Not configured', '未配置', 'Sin configurar')
 }
 
 function refreshLive() {
@@ -2516,15 +2651,15 @@ function refreshLive() {
   const connecting = liveState.state === 'connecting'
   const input = $('liveInput')
   const qwenOnly = cfg.mode === 'qwen-live'
-  const qwenOption = providerSelect.querySelector('[value="qwen"]')
-  qwenOption.hidden = qwenOption.disabled = !caps.qwenLive
   providerSelect.disabled = liveBusy || qwenOnly
   input.disabled = liveBusy || connected || connecting
   const qwen = provider === 'qwen'
-  const info = qwen ? caps.qwenLive : voiceInfo
+  const info = qwen ? caps.qwenLive || { configured: false } : voiceInfo
+  $('qwenForm').hidden = !qwen || cfg.desktop || connected || connecting
+  $('liveDisclosure').hidden = qwen && !info.configured
   $('liveInputLabel').textContent = pick('Input', '指令来源', 'Entrada')
-  $('liveInputRow').hidden = !qwen
-  if (qwen && !input.options.length) {
+  $('liveInputRow').hidden = !qwen || !info.configured
+  if (qwen && info.configured && !input.options.length) {
     const labels = {
       text: pick('Text', '文字', 'Texto'),
       synthetic: pick('Simulated voice', '模拟语音', 'Voz sintetizada'),
@@ -2557,7 +2692,7 @@ function refreshLive() {
   const keyStatus = $('liveKeyStatus')
   if (keyStatus) {
     keyStatus.dataset.ready = info.configured ? 'yes' : 'no'
-    keyStatus.textContent = qwen ? pick('Qwen key ready', '千问密钥已就绪', 'Clave de Qwen lista') : isOpenAi
+    keyStatus.textContent = qwen ? refreshQwenForm() : isOpenAi
       ? t(info.configured ? '官方 OpenAI 密钥已就绪' : '缺少官方 OpenAI 密钥')
       : t(info.configured ? 'Gemini 密钥已就绪' : '缺少 Gemini 密钥')
   }
@@ -2567,7 +2702,10 @@ function refreshLive() {
   const area = !cfg.desktop ? t('桌面选区') : cfg.region
     ? screen + ' · ' + t('工作区') + ' ' + cfg.region.width + '×' + cfg.region.height
     : screen
-  if (qwen) {
+  if (qwen && !info.configured) {
+    $('liveBadge').textContent = $('liveStatus').textContent = t('未连接')
+    $('liveDisclosure').textContent = ''
+  } else if (qwen) {
     const recipient = pick('Alibaba Cloud', '阿里云百炼', 'Alibaba Cloud')
     const inputData = !typed
       ? pick('16 kHz microphone audio', '16 kHz 麦克风音频', 'audio del micrófono a 16 kHz')
@@ -2611,7 +2749,8 @@ function refreshLive() {
   }
   const toggle = $('liveVoiceToggle')
   toggle.textContent = connected || connecting ? pick('Disconnect', '断开连接', 'Desconectar') : pick('Connect', '连接', 'Conectar')
-  toggle.disabled = liveBusy || (!connected && !connecting && !info.configured)
+  const editingQwen = qwen && Boolean($('qwenKey').value || $('qwenWorkspace').value)
+  toggle.disabled = liveBusy || (!connected && !connecting && (!info.configured || editingQwen))
   $('liveInterrupt').hidden = !speaking && !(connected && qwen)
   $('liveInterrupt').textContent = pick('Interrupt', '中断', 'Interrumpir')
   const screenToggle = $('liveScreenToggle')
@@ -2619,7 +2758,13 @@ function refreshLive() {
   screenToggle.checked = sharing
   screenToggle.disabled = liveBusy || !connected || (!sharing && !canShareScreen)
   const note = $('liveNote')
-  if (!info.configured) {
+  if (qwen && !info.configured) {
+    note.textContent = cfg.desktop ? t('请先退出桌面控制') : pick(
+      'Enter a DashScope API key and a Beijing workspace ID.',
+      '请输入百炼 API 密钥和北京地域的业务空间 ID。',
+      'Ingresa una clave de DashScope y el ID del espacio de trabajo de Pekín.',
+    )
+  } else if (!info.configured) {
     note.textContent = isOpenAi
       ? t('请先在模型设置中配置官方 OpenAI API 密钥（不支持代理网关或 ChatGPT 订阅登录），再开启 OpenAI Realtime。')
       : t('请先配置 Gemini API 密钥，再开启 Gemini Live。')
@@ -3443,6 +3588,29 @@ if (native) {
   }
   $('codexLogin').onclick = () => runSettingsCodexLogin()
   $('codexRelogin').onclick = () => runSettingsCodexLogin()
+  const guide = $('localGuide')
+  const suggest = pick('Recommend a local model', '按硬件推荐本机模型', 'Recomendar modelo local')
+  guide.textContent = suggest
+  guide.onclick = async () => {
+    if (guide.dataset.busy) return call('cancelLocalGuide')
+    const provider = $('provider').value
+    const status = $('localDiscoverStatus')
+    guide.dataset.busy = '1'
+    guide.textContent = pick('Cancel', '取消', 'Cancelar')
+    status.textContent = pick('Checking…', '正在检查…', 'Comprobando…')
+    try {
+      const result = await call('localGuide', provider)
+      if ($('provider').value !== provider) return
+      status.textContent = !result ? '' : result.model + ' · ' + (result.ok ?
+        pick('Target found. Scan local models to select.', '定位通过，请检测本机模型后选用。', 'Objetivo encontrado. Buscar modelos.') :
+        pick('Target missed', '定位未通过', 'Objetivo no encontrado'))
+    } catch (error) {
+      status.textContent = error.message
+    } finally {
+      delete guide.dataset.busy
+      guide.textContent = suggest
+    }
+  }
   $('discoverLocal').onclick = async () => {
     const provider = $('provider').value
     const status = $('localDiscoverStatus')
@@ -3502,6 +3670,7 @@ if (native) {
   }
   $('provider').onchange = () => {
     codexStatusVersion++
+    if (guide.dataset.busy) void call('cancelLocalGuide')
     const provider = $('provider').value
     const openai = provider === 'openai'
     const codex = provider === 'codex'
@@ -3782,8 +3951,65 @@ if (native) {
     $('updateBox').scrollIntoView({ block: 'center' })
     if (!$('applyUpdate').hidden) $('applyUpdate').focus()
   }
+  async function updateQwen(op) {
+    if (liveBusy) return
+    const result = $('qwenResult')
+    const test = op === 'testQwenConnection'
+    liveBusy = true
+    refreshLive()
+    result.hidden = !test
+    result.dataset.error = 'no'
+    if (test) result.textContent = t('正在测试连接…')
+    try {
+      const token = $('qwenKey').value
+      const workspace = $('qwenWorkspace').value
+      const draft = { token, workspace, persist: $('qwenPersist').checked }
+      if (test) {
+        const code = await call(op, token || workspace ? draft : undefined)
+        if (code !== 'ok') throw Error(code)
+        result.textContent = pick('Connection test passed. Live is off.', '连接测试通过，未开启实时会话。', 'Prueba superada. Live sigue desactivado.')
+      } else {
+        caps = await call(op, op === 'saveQwenConnection' ? draft : undefined)
+        resetQwenForm()
+        $('liveInput').replaceChildren()
+        refreshQwenMode()
+      }
+    } catch (error) {
+      if (test && result.hidden) return
+      result.hidden = false
+      result.dataset.error = 'yes'
+      result.textContent = error.message === 'destination'
+        ? pick('Check the Beijing workspace ID or endpoint.', '请检查北京地域的业务空间 ID 或实时地址。', 'Revisa el ID del espacio de Pekín o la dirección.')
+        : error.message === 'key'
+          ? probeMessage('access')
+          : test ? probeMessage(error.message) : connectionMessage(error.message)
+    } finally {
+      liveBusy = false
+      refreshLive()
+    }
+  }
+  $('qwenForm').oninput = (e) => {
+    if (e.target === $('qwenPersist')) return
+    $('qwenResult').hidden = true
+    refreshLive()
+  }
+  $('liveBox').ontoggle = () => {
+    if (!$('liveBox').open) resetQwenForm()
+    else refreshLive()
+  }
+  $('qwenForm').onsubmit = (e) => {
+    e.preventDefault()
+    updateQwen('saveQwenConnection')
+  }
+  $('testQwen').onclick = () => updateQwen('testQwenConnection')
+  $('unlockQwen').onclick = () => updateQwen('unlockQwenConnection')
+  $('clearQwen').onclick = () => {
+    if (caps.qwenConnection.source !== 'session' && !window.confirm(t('确定要从本机删除已保存的连接吗？'))) return
+    updateQwen('clearQwenConnection')
+  }
   $('liveInput').onchange = refreshLive
   $('liveProvider').onchange = async () => {
+    resetQwenForm()
     const nextProvider = $('liveProvider').value
     liveProviderChoice = nextProvider
     if (liveState.ready || liveState.state === 'connecting') {
@@ -4297,6 +4523,17 @@ async function startSaveLastWorkflow() {
     if (workflowsOpen) showWorkflowError(e)
     else report(e)
   }
+}
+$('wfTeach').onclick = async () => {
+  try {
+    await call('demoStart')
+    closeWorkflowsPanel()
+  } catch (e) { showWorkflowError(e) }
+}
+$('wfFinish').onclick = async () => {
+  try {
+    openWorkflowEditor(await call('demoFinish'))
+  } catch (e) { report(e) }
 }
 $('wfNewFromLast').onclick = startSaveLastWorkflow
 $('saveWorkflowBtn').onclick = startSaveLastWorkflow

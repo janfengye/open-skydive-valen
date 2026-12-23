@@ -36,15 +36,22 @@ const sources = {
   desktop: [
     'action-stream.mjs',
     'anthropic.mjs',
+    'app-preferences.mjs',
     'ax-linux.mjs',
     'ax-macos.mjs',
+    'notes-search.mjs',
     'ax-windows.mjs',
     'windows-input-verifier.mjs',
+    'window-layout.mjs',
     'ax-worker.mjs',
     'ax.mjs',
     'background-browser.mjs',
     'bridge.mjs',
+    'start.mjs',
+    'mcp.mjs',
+    'mcp-clients.mjs',
     'capture.mjs',
+    'window-share.mjs',
     'chat-vision.mjs',
     'codex-bootstrap.mjs',
     'codex-planner.mjs',
@@ -52,9 +59,12 @@ const sources = {
     'control.mjs',
     'control-index.mjs',
     'control-numbers.mjs',
+    'narrow-target.mjs',
+    'demonstration.mjs',
     'deepseek-vision.mjs',
     'decision-answer.mjs',
     'decision-provider.mjs',
+    'dictation.mjs',
     'doctor.mjs',
     'dual-brain.mjs',
     'duplex.mjs',
@@ -62,6 +72,7 @@ const sources = {
     'gemini-live.mjs',
     'gemini-vision.mjs',
     'global-ptt.mjs',
+    'grid.mjs',
     'goal-check.mjs',
     'incremental.mjs',
     'mac-permissions.mjs',
@@ -80,6 +91,8 @@ const sources = {
     'jev-decision.mjs',
     'landmarks.mjs',
     'local-discovery.mjs',
+    'local-guide.mjs',
+    'selection.mjs',
     'setup.mjs',
     'single-instance.mjs',
     'speech-packs.mjs',
@@ -89,6 +102,7 @@ const sources = {
     'text-model.mjs',
     'tray.mjs',
     'trial-scroll.mjs',
+    'undo.mjs',
     'tts.mjs',
     'updater.mjs',
     'valen-decision.mjs',
@@ -97,6 +111,7 @@ const sources = {
     'voice-intent.mjs',
     'voice-flow.mjs',
     'visual-stream.mjs',
+    'tutorials.mjs',
     'walkthrough.mjs',
     'wayland-portal.py',
     'wayland.mjs',
@@ -144,6 +159,7 @@ const sources = {
     'overlay.mjs',
     'select.html',
     'select.mjs',
+    'window-preview.mjs',
     'style.css',
     'studio.css',
     'studio.mjs',
@@ -218,7 +234,7 @@ export function stageApp(target, app, options = {}) {
     env = process.env,
   } = options || {}
   const { name, productName, version, license, type, main } = manifest
-  if (!/^\d+\.\d+\.\d+$/.test(version) || lock[''].version !== version || main !== 'desktop/main.mjs')
+  if (!/^\d+\.\d+\.\d+$/.test(version) || lock[''].version !== version || main !== 'desktop/start.mjs')
     throw Error('Unexpected package metadata or stale lockfile')
   const native = realpathSync(process.env.SKYDIVE_NATIVE_MODULES || modules)
   const koffi = '@koromix/koffi-' + target
@@ -337,5 +353,6 @@ export function stageApp(target, app, options = {}) {
       join(app, 'package.json'),
       JSON.stringify({ name, productName, version, license, type, main }) + '\n',
     )
+  bundled.push('package.json')
   return bundled
 }

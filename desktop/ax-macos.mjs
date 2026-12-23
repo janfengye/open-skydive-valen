@@ -211,9 +211,12 @@ export function macAxApi() {
 
   const isTrusted = as.func('bool AXIsProcessTrusted()')
   const createApp = as.func('void *AXUIElementCreateApplication(int32_t)')
+  const setAttr = as.func('int32_t AXUIElementSetAttributeValue(void *, void *, void *)')
   const copyAttr = as.func('int32_t AXUIElementCopyAttributeValue(void *, void *, _Out_ void **)')
   const setMessagingTimeout = as.func('int32_t AXUIElementSetMessagingTimeout(void *, float)')
   const copyAtPos = as.func('int32_t AXUIElementCopyElementAtPosition(void *, float, float, _Out_ void **)')
+  const axValue = as.func('void *AXValueCreate(int32_t, const void *)')
+  const perform = as.func('int32_t AXUIElementPerformAction(void *, void *)')
   const axValGet = as.func('bool AXValueGetValue(void *, int32_t, _Out_ void *)')
   let getWindowIdFn = null
   try {
@@ -252,10 +255,16 @@ export function macAxApi() {
     const bundleSel = sel('bundleIdentifier')
     const utf8Sel = sel('UTF8String')
     if (runningApp) {
-      bundleIdForPid = (pid) => {
+      const executableSel = sel('executableURL'), pathSel = sel('path')
+      bundleIdForPid = (pid, requiredPath) => {
         const pool = poolPush()
         try {
           const target = lookup(runningApp, lookupSel, pid)
+          if (requiredPath) {
+            const url = target && objMsg(target, executableSel)
+            const path = url && objMsg(url, pathSel)
+            if (!path || utf8Msg(path, utf8Sel) !== requiredPath) return ''
+          }
           const bundle = target && objMsg(target, bundleSel)
           return bundle ? utf8Msg(bundle, utf8Sel) || '' : ''
         } finally {
@@ -321,6 +330,8 @@ export function macAxApi() {
         const buf = Buffer.alloc(16)
         if (axValGet(ref, AX_POINT, buf)) return { kind: 'point', x: buf.readDoubleLE(0), y: buf.readDoubleLE(8) }
         if (axValGet(ref, AX_SIZE, buf)) return { kind: 'size', width: buf.readDoubleLE(0), height: buf.readDoubleLE(8) }
+        if (axValGet(ref, 4 /* kAXValueTypeCFRange */, buf))
+          return { kind: 'range', location: Number(buf.readBigInt64LE(0)), length: Number(buf.readBigInt64LE(8)) }
         return { kind: 'other', value: null }
       }
       if (tid === TYPES.axElem) {
@@ -356,6 +367,36 @@ export function macAxApi() {
       const out = [null]
       const err = copyAttr(elem, key(attrName), out)
       return err !== AX_ERR_SUCCESS || !out[0] ? { err, value: null } : { err: AX_ERR_SUCCESS, ...decodeAttr(out[0]) }
+    },
+    bundleIdForPid,
+    setSearchValue(elem, query) {
+      const value = strCreate(null, query, UTF8)
+      if (!value) return false
+      try { return setAttr(elem, key('AXValue'), value) === AX_ERR_SUCCESS }
+      finally { release(value) }
+    },
+    raiseWindow(elem) {
+      return perform(elem, key('AXRaise')) === AX_ERR_SUCCESS
+    },
+    setWindowGeometry(elem, kind, rect) {
+      const set = (attr, type, a, b) => {
+        const value = axValue(type, new Float64Array([a, b]))
+        if (!value) return false
+        try { return setAttr(elem, key(attr), value) === AX_ERR_SUCCESS }
+        finally { release(value) }
+      }
+      return kind === 'position'
+        ? set('AXPosition', AX_POINT, rect.x, rect.y)
+        : set('AXSize', AX_SIZE, rect.width, rect.height)
+    },
+    insertAtSelection(elem, text) {
+      const value = strCreate(null, text, UTF8)
+      if (!value) return false
+      try {
+        return setAttr(elem, key('AXSelectedText'), value) === AX_ERR_SUCCESS
+      } finally {
+        release(value)
+      }
     },
     elementAtPosition(appElem, x, y) {
       const out = [null]
@@ -1168,5 +1209,63 @@ export function createMacAxReader(api = macAxApi(), now = () => performance.now(
       closed = true
       api.close?.()
     },
+  }
+}
+
+// Explicit macOS dictation uses a pinned AX element. No pasteboard, simulated
+// Return, AXValue read or fallback to whichever control is focused later.
+export function bindInsertion(scope, api = macAxApi(), selection = false) {
+  const budget = element => api.setTimeout(element, 0.08)
+  let app, field, pid, caret, original, closed = false
+  function close() {
+    if (closed) return
+    closed = true
+    if (field) api.release(field)
+    if (app) api.release(app)
+    api.close()
+  }
+  function current() {
+    if (closed) return false
+    try {
+      const { pid: active, area, panel } = scope()
+      if (active !== pid || !api.isTrusted()) return false
+      const { ref } = readElementAttr(api, app, 'AXFocusedUIElement', budget)
+      if (!ref) return false
+      try {
+        if (!api.equal(field, ref)) return false
+        const { rawRole, rawSubrole, reason } = readElementInfo(api, ref, budget)
+        if (reason || !INPUT_ROLES.has(rawRole) || isSensitiveRole(rawRole, rawSubrole)) return false
+        if (readScalarAttr(api, ref, 'AXEnabled', budget).value !== true) return false
+        if (!isVisibleRect(readRect(api, ref, budget).rect, area, panel ? [panel] : [])) return false
+        const range = readScalarAttr(api, ref, 'AXSelectedTextRange', budget)
+        if (range.kind !== 'range' || !Number.isSafeInteger(range.location) || range.location < 0) return false
+        if (selection) {
+          if (!(range.length > 0 && range.length <= 2000)) return false
+          const text = readScalarAttr(api, ref, 'AXSelectedText', budget)
+          if (text.kind !== 'string' || text.value.length !== range.length || !text.value.trim()) return false
+          original ??= text.value
+          if (text.value !== original) return false
+        } else if (range.length !== 0) return false
+        caret ??= range.location
+        return caret === range.location && scope().pid === pid
+      } finally {
+        api.release(ref)
+      }
+    } catch { return false }
+  }
+  try {
+    pid = scope().pid
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || !api.isTrusted()) throw Error('请聚焦外部输入框')
+    app = api.createApplication(pid)
+    if (app) field = readElementAttr(api, app, 'AXFocusedUIElement', budget).ref
+    if (!field || !current()) throw Error(selection ? '请在共享范围内的非敏感输入框中选中最多 2000 个字符' : '请在共享范围内选择非敏感输入框并取消文字选区')
+    return {
+      current, close, original,
+      insert: text => Boolean(text && text.length <= 2000 && !(selection ? /[\x00-\x08\x0b-\x1f]/ : /[\x00-\x1f]/).test(text) && current() &&
+        api.insertAtSelection(field, text)),
+    }
+  } catch (error) {
+    close()
+    throw error
   }
 }

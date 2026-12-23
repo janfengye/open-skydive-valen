@@ -483,6 +483,7 @@
               <button id="discoverLocal" type="button" class="outline">检测本机模型</button>
               <span id="localDiscoverStatus" role="status"></span>
             </div>
+            <button id="localGuide" type="button" class="outline">按硬件推荐本机模型</button>
             <select id="localModelList" hidden aria-label="已发现的本机模型"></select>
           </div>
           <label id="protocolLabel" for="apiProtocol" hidden>API 协议</label>
@@ -566,7 +567,7 @@
           <select id="liveProvider">
             <option value="gemini">Gemini Live</option>
             <option value="openai">OpenAI Realtime</option>
-            <option value="qwen" disabled hidden>Qwen Live</option>
+            <option value="qwen">Qwen Live</option>
           </select>
         </div>
         <div class="setting" id="liveVoiceRow" hidden>
@@ -588,6 +589,21 @@
           <span id="liveKeyLabel">密钥状态</span>
           <span id="liveKeyStatus" role="status"></span>
         </div>
+        <form id="qwenForm" autocomplete="off" hidden>
+          <button type="button" class="wide outline" id="unlockQwen" hidden>解锁已保存的连接</button>
+          <label for="qwenKey">DashScope API Key</label>
+          <input id="qwenKey" type="password" autocomplete="off" spellcheck="false">
+          <label for="qwenWorkspace">业务空间 ID</label>
+          <input id="qwenWorkspace" type="text" autocomplete="off" spellcheck="false">
+          <label class="wide remember"><input id="qwenPersist" type="checkbox">使用系统加密存储</label>
+          <p class="wide" id="qwenHint"></p>
+          <div class="wide" id="qwenActions">
+            <button type="button" id="clearQwen" hidden></button>
+            <button type="button" class="outline" id="testQwen" aria-describedby="qwenHint">测试连接</button>
+            <button class="outline" id="saveQwen">应用连接</button>
+          </div>
+          <p class="wide" id="qwenResult" role="status" hidden></p>
+        </form>
         <label class="setting" id="liveInputRow" hidden><span id="liveInputLabel">指令来源</span>
           <select id="liveInput"></select>
         </label>
@@ -737,6 +753,7 @@
       </div>
       <div id="wfToolbar" class="row">
         <button id="wfNewFromLast" type="button" class="outline" disabled><i data-icon="save"></i>保存最近任务</button>
+        <button id="wfTeach" type="button" class="outline" hidden>录制示范</button>
         <button id="wfImportToggle" type="button" class="outline">导入 JSON</button>
         <button id="wfExportAll" type="button" class="outline" disabled>导出全部</button>
       </div>
@@ -789,7 +806,15 @@
         </div>
       </section>
     </aside>
+    <aside id="selectionPreview" hidden style="order:3;background:white;border-radius:12px;padding:12px;user-select:text">
+      <button id="selectionClose" type="button" aria-label="Close" style="float:right">×</button>
+      <strong id="selectionHelp"></strong>
+      <div id="selectionOriginal" dir="auto" style="white-space:pre-wrap;overflow:auto;max-height:120px;overflow-wrap:anywhere;color:#526170"></div>
+      <hr>
+      <div id="selectionAnswer" dir="auto" style="white-space:pre-wrap;overflow:auto;max-height:150px;overflow-wrap:anywhere"></div>
+    </aside>
     <div id="feedback" role="status" aria-live="polite" hidden>
+      <div id="activePreferences" hidden style="max-height:66px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:#375578"></div>
       <div class="statusHead">
         <span id="indicator"></span><span id="status"></span>
         <button id="dismiss" class="icon" title="收起"><i data-icon="close"></i></button>
@@ -850,6 +875,7 @@
       <form id="compose">
         <button type="button" class="logo" id="config" title="控制设置"><i data-icon="logo"></i><i data-icon="tune"></i></button>
         <input id="prompt" maxlength="2500" autocomplete="off" spellcheck="false" aria-label="发送指令" placeholder="说出或输入你想做的事…">
+        <button type="button" id="wfFinish" class="outline" hidden></button>
         <span id="voiceStage" role="status" hidden></span>
         <button type="button" id="stopTts" class="icon" title="停止播报" hidden><i data-icon="stop"></i></button>
         <button type="button" id="mic" class="icon" title="开始说话" aria-pressed="false">
