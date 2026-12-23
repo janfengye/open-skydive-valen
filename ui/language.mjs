@@ -164,7 +164,11 @@ const translations = {
   'Polski · 波兰语 (pl)': 'Polski · Polish (pl)',
   '自动识别 · 多语 (auto)': 'Auto-detect · Multilingual (auto)',
   '中英流式 · Zipformer (134 MB · 默认)': 'Mandarin & English · Zipformer (134 MB · Default)',
+  '高精度中英多语 · Qwen3-ASR 0.6B + VAD (838 MB · Apache-2.0)':
+    'High-accuracy multilingual · Qwen3-ASR 0.6B + VAD (838 MB · Apache-2.0)',
   '多语言离线 · Whisper Base + VAD (198 MB · MIT)': 'Multilingual · Whisper Base + VAD (198 MB · MIT)',
+  '语音热词（可选，逗号分隔）': 'Speech hotwords (optional, comma-separated)',
+  '例如：京me, 飞书, Turbo, PR': 'e.g. Slack, Figma, Turbo, PR',
   '从 GitHub 下载并校验，安装后可离线使用。': 'Download from GitHub and verify the files for offline use.',
   '从 GitHub 下载并校验，或导入本地 .tar.bz2 离线归档，安装后可离线使用。':
     'Download from GitHub and verify, or import a local .tar.bz2 archive for offline use.',
@@ -178,6 +182,8 @@ const translations = {
   '离线语音归档校验失败，请确认文件完整且为官方中英语音包':
     'Archive SHA-256 verification failed. Make sure the official speech archive is intact.',
   '已在本机识别，未触发任何操作。': 'Recognized locally. No command was run.',
+  '请先下载或导入高精度离线语音包 (Qwen3-ASR)':
+    'Download or import the high-accuracy offline speech pack (Qwen3-ASR) first.',
   '请先下载或导入多语言离线语音包': 'Download or import the multilingual offline speech pack first.',
   '离线语音归档校验失败，请确认文件完整且为官方语音包':
     'Archive SHA-256 verification failed. Make sure the official speech archive is intact.',
@@ -393,10 +399,10 @@ const translations = {
     'Smart (Recommended): automatically runs low-risk steps with verified control evidence. Unlabeled icons, send, delete, payment, publish, authorization, terminals and password fields always ask.',
   '智能审批（双脑）：仅在独立定位同意、当前动作获低风险票且画面与焦点仍有效时自动执行；复核失败绝不降级，发送与高风险操作始终确认。':
     'Smart (Dual): runs automatically only when independent location agrees, the action has a low-risk verdict, and the screen and focus stay valid. Reviewer failures never downgrade; send and high-risk actions always ask.',
-  'Turbo 仅本次会话生效。单脑模式下，文字指令可自动执行点击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息。语音指令发送消息、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。':
-    'Turbo applies to this session only. In Single, typed requests can automatically click, type, drag, press Enter or Shift+Enter and send ordinary single-line messages. Voice sends, multiline messages, password fields, terminal input, deletion, payment, publishing and authorization still require confirmation. Changing scope, leaving desktop control or restarting clears Turbo.',
-  'Turbo 仅本次会话生效（双脑）。在独立定位与低风险复核通过后，文字指令可自动执行点击、双击、右击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息；复核失败绝不降级，语音指令发送消息、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。':
-    'Turbo applies to this session only (Dual). After independent location and low-risk checks pass, typed requests can automatically click, double-click, right-click, type, drag, press Enter or Shift+Enter and send ordinary single-line messages. Reviewer failures never downgrade; voice sends, multiline messages, password fields, terminal input, deletion, payment, publishing and authorization still require confirmation. Changing scope, leaving desktop control or restarting clears Turbo.',
+  'Turbo 仅本次会话生效。单脑模式下，文字指令可自动执行点击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息。离线语音结束后，明确说出收件人和正文且与本次输入的单行草稿匹配时，可自动发送一次。其他语音发送、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。':
+    'Turbo applies to this session only. In Single, typed requests can automatically click, type, drag, press Enter or Shift+Enter and send ordinary single-line messages. A completed offline voice command can send once if it names the recipient and gives the exact single-line message typed in this task. Other voice sends, multiline messages, password fields, terminal input, deletion, payment, publishing and authorization still require confirmation. Changing scope, leaving desktop control or restarting clears Turbo.',
+  'Turbo 仅本次会话生效（双脑）。点击须独立定位，操作须通过低风险复核。文字指令可自动执行点击、双击、右击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息。离线语音结束后，明确说出收件人和正文且与本次输入的单行草稿匹配时，可自动发送一次。其他语音发送、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。':
+    'Turbo applies to this session only (Dual). After independent location and low-risk checks pass, typed requests can automatically click, double-click, right-click, type, drag, press Enter or Shift+Enter and send ordinary single-line messages. A completed offline voice command can send once if it names the recipient and gives the exact single-line message typed in this task. Other voice sends, multiline messages, password fields, terminal input, deletion, payment, publishing and authorization still require confirmation. Changing scope, leaving desktop control or restarting clears Turbo.',
   '发送消息前需要你明确确认。': 'Confirm before sending this message.',
   '该操作已标记为需要人工确认。': 'This action requires manual confirmation.',
   '操作落点位于受保护区域，需要你明确确认。': 'Target is inside a protected region and requires confirmation.',
@@ -698,6 +704,8 @@ const translations = {
   'Windows 未接受输入，请检查窗口和权限': 'Windows refused input. Check window permissions.',
   '检测到手动按键，已取消输入': 'Keyboard input detected. Automatic input canceled.',
   'Mac 未接受输入，请检查窗口和权限': 'macOS refused input. Check window permissions.',
+  '检测到按住 Esc，已取消操作': 'Esc is held down. Action canceled.',
+  '检测到按住修饰键（⌘/⇧/⌥/⌃），已取消操作，松开后再试': 'A modifier key (⌘/⇧/⌥/⌃) is held down. Release it and try again.',
   请先松开鼠标按键: 'Release the mouse buttons first.',
 
   退出: 'Exit',
@@ -1316,8 +1324,12 @@ const spanishTranslations = {
   "Polski · Polish (pl)": "Polski · Polaco (pl)",
   "Auto-detect · Multilingual (auto)": "Detección automática · Multilingüe (auto)",
   "Mandarin & English · Zipformer (134 MB · Default)": "Mandarín e inglés · Zipformer (134 MB · Predeterminado)",
+  "High-accuracy multilingual · Qwen3-ASR 0.6B + VAD (838 MB · Apache-2.0)": "Alta precisión multilingüe · Qwen3-ASR 0.6B + VAD (838 MB · Apache-2.0)",
   "Multilingual · Whisper Base + VAD (198 MB · MIT)": "Multilingüe · Whisper Base + VAD (198 MB · MIT)",
+  "Speech hotwords (optional, comma-separated)": "Palabras clave de voz (opcional, separadas por comas)",
+  "e.g. Slack, Figma, Turbo, PR": "p. ej., Slack, Figma, Turbo, PR",
   "Recognized locally. No command was run.": "Reconocido en el dispositivo. No se ejecutó ningún comando.",
+  "Download or import the high-accuracy offline speech pack (Qwen3-ASR) first.": "Primero descarga o importa el paquete de voz de alta precisión (Qwen3-ASR) sin conexión.",
   "Download or import the multilingual offline speech pack first.": "Primero descarga o importa el paquete de voz multilingüe sin conexión.",
   "Offline import of the multilingual pack requires silero_vad.onnx in the same folder.": "Para importar el paquete multilingüe sin conexión, coloca silero_vad.onnx en la misma carpeta.",
   "Unsupported speech pack.": "Paquete de voz no compatible.",
@@ -1447,8 +1459,8 @@ const spanishTranslations = {
   "Ask every time: every real click, drag, text entry and key press requires confirmation. Countdown and grouped approvals are disabled.": "Preguntar cada vez: cada clic real, arrastre, escritura y tecla requiere confirmación. Se deshabilitan la cuenta regresiva y las aprobaciones agrupadas.",
   "Smart (Recommended): automatically runs low-risk steps with verified control evidence. Unlabeled icons, send, delete, payment, publish, authorization, terminals and password fields always ask.": "Inteligente (recomendado): ejecuta automáticamente pasos de bajo riesgo con evidencia verificada. Íconos sin etiqueta, enviar, eliminar, pagos, publicar, autorizaciones, terminales y campos de contraseña siempre preguntan.",
   "Smart (Dual): runs automatically only when independent location agrees, the action has a low-risk verdict, and the screen and focus stay valid. Reviewer failures never downgrade; send and high-risk actions always ask.": "Inteligente (Dual): ejecuta solo si la ubicación independiente coincide, el riesgo es bajo y la pantalla y el foco siguen vigentes. Si falla el revisor nunca baja la seguridad; enviar y acciones de alto riesgo siempre preguntan.",
-  "Turbo applies to this session only. In Single, typed requests can automatically click, type, drag, press Enter or Shift+Enter and send ordinary single-line messages. Voice sends, multiline messages, password fields, terminal input, deletion, payment, publishing and authorization still require confirmation. Changing scope, leaving desktop control or restarting clears Turbo.": "Turbo aplica solo a esta sesión. En Simple, los comandos escritos pueden hacer clic, escribir, arrastrar, pulsar Enter o Shift+Enter y enviar mensajes simples de una línea. Envíos por voz, mensajes multilínea, contraseñas, terminales, eliminar, pagos, publicar y autorizaciones siguen pidiendo confirmación. Cambiar el área, salir del control o reiniciar desactiva Turbo.",
-  "Turbo applies to this session only (Dual). After independent location and low-risk checks pass, typed requests can automatically click, double-click, right-click, type, drag, press Enter or Shift+Enter and send ordinary single-line messages. Reviewer failures never downgrade; voice sends, multiline messages, password fields, terminal input, deletion, payment, publishing and authorization still require confirmation. Changing scope, leaving desktop control or restarting clears Turbo.": "Turbo aplica solo a esta sesión (Dual). Tras aprobar la ubicación independiente y la revisión de bajo riesgo, los comandos escritos pueden hacer clic, doble clic, clic derecho, escribir, arrastrar, pulsar Enter o Shift+Enter y enviar mensajes simples de una línea. Si falla el revisor nunca baja la seguridad; envíos por voz, mensajes multilínea, contraseñas, terminales, eliminar, pagos, publicar y autorizaciones siguen pidiendo confirmación. Cambiar el área, salir del control o reiniciar desactiva Turbo.",
+  "Turbo applies to this session only. In Single, typed requests can automatically click, type, drag, press Enter or Shift+Enter and send ordinary single-line messages. A completed offline voice command can send once if it names the recipient and gives the exact single-line message typed in this task. Other voice sends, multiline messages, password fields, terminal input, deletion, payment, publishing and authorization still require confirmation. Changing scope, leaving desktop control or restarting clears Turbo.": "Turbo aplica solo a esta sesión. En Simple, los comandos escritos pueden hacer clic, escribir, arrastrar, pulsar Enter o Shift+Enter y enviar mensajes simples de una línea. Una orden de voz sin conexión ya finalizada puede enviar una sola vez si indica el destinatario y el texto exacto del borrador de una línea escrito en esta tarea. Los demás envíos por voz, mensajes multilínea, contraseñas, terminales, eliminaciones, pagos, publicaciones y autorizaciones requieren confirmación. Cambiar el área, salir del control o reiniciar desactiva Turbo.",
+  "Turbo applies to this session only (Dual). After independent location and low-risk checks pass, typed requests can automatically click, double-click, right-click, type, drag, press Enter or Shift+Enter and send ordinary single-line messages. A completed offline voice command can send once if it names the recipient and gives the exact single-line message typed in this task. Other voice sends, multiline messages, password fields, terminal input, deletion, payment, publishing and authorization still require confirmation. Changing scope, leaving desktop control or restarting clears Turbo.": "Turbo aplica solo a esta sesión (Dual). Tras aprobar la ubicación independiente y la revisión de bajo riesgo, los comandos escritos pueden hacer clic, doble clic, clic derecho, escribir, arrastrar, pulsar Enter o Shift+Enter y enviar mensajes simples de una línea. Una orden de voz sin conexión ya finalizada puede enviar una sola vez si indica el destinatario y el texto exacto del borrador de una línea escrito en esta tarea. Los demás envíos por voz, mensajes multilínea, contraseñas, terminales, eliminaciones, pagos, publicaciones y autorizaciones requieren confirmación. Cambiar el área, salir del control o reiniciar desactiva Turbo.",
   "Confirm before sending this message.": "Confirma antes de enviar este mensaje.",
   "This action requires manual confirmation.": "Esta acción requiere confirmación manual.",
   "Target is inside a protected region and requires confirmation.": "El destino está en una zona protegida y requiere confirmación.",
@@ -1693,6 +1705,8 @@ const spanishTranslations = {
   "Windows refused input. Check window permissions.": "Windows rechazó la entrada. Revisa los permisos de la ventana.",
   "Keyboard input detected. Automatic input canceled.": "Se detectó teclado físico. Entrada automática cancelada.",
   "macOS refused input. Check window permissions.": "macOS rechazó la entrada. Revisa los permisos de la ventana.",
+  "Esc is held down. Action canceled.": "Esc está presionado. Acción cancelada.",
+  "A modifier key (⌘/⇧/⌥/⌃) is held down. Release it and try again.": "Hay una tecla modificadora (⌘/⇧/⌥/⌃) presionada. Suéltala e inténtalo de nuevo.",
   "Release the mouse buttons first.": "Suelta primero los botones del mouse.",
   "Exit": "Salir",
   "Repeated action detected. Take over or rephrase your request.": "Se detectó una acción repetida. Toma el control o reformula tu solicitud.",

@@ -82,8 +82,10 @@ import { MAC_SETTINGS_URLS, runDoctor } from './doctor.mjs'
 import {
   DEFAULT_SPEECH_PACK,
   MULTILINGUAL_SPEECH_PACK,
+  QWEN3_SPEECH_PACK,
   getSpeechPack,
   listSpeechPacks,
+  normalizeSpeechHotwords,
   normalizeSpeechLanguage,
   normalizeSpeechPackId,
   parseSpeechPackId,
@@ -210,6 +212,7 @@ let mic = false,
   speechWarmupEnabled = process.env.SKYDIVE_SPEECH_WARMUP !== '0',
   speechPack,
   speechLanguage = 'zh',
+  speechHotwords = normalizeSpeechHotwords(process.env.SKYDIVE_ASR_HOTWORDS || ''),
   speechPrefsInitialized = false,
   openedMicAt = -Infinity,
   utteranceId = 0,
@@ -253,6 +256,7 @@ function activeSpeechConfig(speed = session.config.speed) {
     path: resolved?.dir,
     pack: selection.effectivePack,
     language: selection.language,
+    hotwords: speechHotwords,
     speed,
     ready: selection.ready,
   }
@@ -266,7 +270,7 @@ const voiceTest = createVoiceTest({
   allowMic: () => process.platform !== 'darwin' || systemPreferences.askForMediaAccess('microphone'),
   getConfig: () => {
     const cfg = activeSpeechConfig(session.config.speed)
-    return { path: cfg.path, speed: cfg.speed, pack: cfg.pack, language: cfg.language }
+    return { path: cfg.path, speed: cfg.speed, pack: cfg.pack, language: cfg.language, hotwords: cfg.hotwords }
   },
 })
 function restrict(w) {
@@ -408,7 +412,7 @@ async function observeFrame(task, signal, compact) {
     allowListUpdate: task.flow && typeof task.flow === 'object'
       ? !task.flow.tail && task.flow.index < task.flow.units.length
       : task.history.length < (literal?.length ?? 0),
-    allowDistantChange: Boolean(control && task.config.fastDecision && !task.voice && !task.flow && !literal),
+    allowDistantChange: Boolean(control && task.config.fastDecision && !task.flow && !task.live && !literal),
     earlyCheckWait: Boolean(
       task.config.fastDecision &&
         (literal || (typeof task.flow === 'object' && (task.flow?.sequence || task.flow?.started))),
@@ -784,7 +788,7 @@ async function planNativeDual(task, scene, native, signal, retried = false) {
   }
   return planWithGoalCheck({
     verifier: fastGoalVerifier, task, visibleState, image: scene.frame, plan, signal,
-    fallback: control && !task.voice && !task.flow
+    fallback: control && !task.flow && !task.live
       ? (requestSignal) => verifyScreenGoal(native, task, scene, requestSignal)
       : undefined,
     outcome: previous && { observation, effect, retry, retried },
@@ -1435,8 +1439,13 @@ const host = {
       if (!control) throw Error('桌面控制已退出')
       mark({ name: 'clearPreview' })
       await control.dodgePanelFor(a, signal)
-      const settle = cfg.mode === 'vision' && !cfg.guide && !session.task?.voice && !session.task?.flow
-      const focusBefore = settle && a.name === 'click' ? focusToken() : null
+      const settle = cfg.mode === 'vision' && !cfg.guide && !session.task?.flow && !session.task?.live
+      const hasMoreInBatch = Boolean(session.task?.pending?.length)
+      const mayLaunchApp =
+        !hasMoreInBatch &&
+        !a.messageReview &&
+        (a.name === 'click' || a.name === 'doubleClick' || (a.name === 'key' && a.key === 'enter'))
+      const focusBefore = settle && mayLaunchApp ? focusToken() : null
       const owner = control, task = session.task
       const perform = observe => owner.perform(a, cfg, signal, position => {
         assertFocus?.(position)
@@ -1454,18 +1463,39 @@ const host = {
         if (inverse && epoch === inputEpoch && task === session.task) task.inverse = inverse
       } else await perform()
       if (settle) {
-        const settleMs =
-          a.name === 'type' || (a.name === 'key' && (a.key === 'primary+k' || a.key === 'primary+f'))
+        const settleMs = hasMoreInBatch
+          ? a.name === 'click'
+            ? 60
+            : a.name === 'key' && a.key === 'primary+a'
+              ? 35
+              : 0
+          : a.name === 'type' || (a.name === 'key' && (a.key === 'primary+k' || a.key === 'primary+f' || a.key === 'enter'))
             ? 260
             : a.name === 'scroll'
               ? 240
-              : a.name === 'click' || a.name === 'move' || a.name === 'rightClick'
+              : a.name === 'click' || a.name === 'doubleClick' || a.name === 'move' || a.name === 'rightClick'
                 ? 220
                 : 0
-        // Give desktop UI transitions, smooth scrolling, search popovers and dropdown results a brief window to paint.
+        // Give desktop UI transitions, focus/selection updates, smooth scrolling, search popovers and dropdown results a brief window to paint.
         if (settleMs) await delay(settleMs, signal)
-        // Switching/opening another app (e.g. via Dock or background window click) takes longer to finish painting.
-        if (focusBefore != null && focusToken() !== focusBefore) await delay(280, signal)
+        // Switching/opening another app (e.g. via Dock, Spotlight Enter, or double-click) takes longer to finish painting.
+        if (!hasMoreInBatch && focusBefore != null) {
+          if (focusToken() !== focusBefore) {
+            await delay(280, signal)
+          } else if (
+            (a.name === 'key' && a.key === 'enter' && !a.messageReview) ||
+            a.name === 'doubleClick' ||
+            (a.name === 'click' && a.y != null && (a.y <= 35 || a.y >= 920))
+          ) {
+            for (let i = 0; i < 4; i++) {
+              await delay(120, signal)
+              if (focusToken() !== focusBefore) {
+                await delay(240, signal)
+                break
+              }
+            }
+          }
+        }
       }
       if (stream.active) stream.invalidate()
       timing(a.name === 'scroll' ? `scroll(dy=${a.dy ?? 0},dx=${a.dx ?? 0})` : a.name, started)
@@ -1549,6 +1579,7 @@ function warmSpeech(speed = preferredWarmSpeed()) {
     speed: active.speed,
     pack: active.pack,
     language: active.language,
+    hotwords: active.hotwords,
     onWarm: () => timing('speechWarm', started),
     onError: () => {},
   })
@@ -1737,7 +1768,13 @@ const turns = new SpeechTurns({
   },
   createFlow(turn) {
     const settings = session.config
-    if (!settings.continuous || !turn.draft || (settings.fastDecision && session.task)) return
+    if (
+      !settings.continuous ||
+      !turn.draft ||
+      !getSpeechPack(activeSpeechConfig().pack).streaming ||
+      (settings.fastDecision && session.task)
+    )
+      return
     startStream(turn)
     return new VoiceFlow({
       config: settings,
@@ -1804,9 +1841,7 @@ const turns = new SpeechTurns({
     else session.stop('指令不完整，请补充')
   },
   timing,
-  takeover: () => {
-    session.takeOver('正在听你的新指令')
-  },
+  takeover: (reason) => session.takeOver('正在听你的新指令', { voiceBargeIn: reason === 'bargeIn' }),
   transcript: (text, final) => send('transcript', { text, final }),
   submit: (text, route) => {
     if (route === 'pause') return session.takeOver('语音暂停')
@@ -2818,9 +2853,11 @@ async function startMic(options = false) {
   if (!active.ready) {
     if (isPtt && ptt.currentId() === pttId) ptt.cancel('voice-pack-missing')
     throw Error(
-      active.pack === MULTILINGUAL_SPEECH_PACK
-        ? '请先下载或导入多语言离线语音包'
-        : '运行 npm run voice:install 安装中英语音包',
+      active.pack === QWEN3_SPEECH_PACK
+        ? '请先下载或导入高精度离线语音包 (Qwen3-ASR)'
+        : active.pack === MULTILINGUAL_SPEECH_PACK
+          ? '请先下载或导入多语言离线语音包'
+          : '运行 npm run voice:install 安装中英语音包',
     )
   }
   audio.claimInput({
@@ -2839,6 +2876,7 @@ async function startMic(options = false) {
     speed: active.speed,
     pack: active.pack,
     language: active.language,
+    hotwords: active.hotwords,
     lookahead:
       isPtt || active.pack !== DEFAULT_SPEECH_PACK
         ? false
@@ -2979,6 +3017,7 @@ function speechStatus() {
     speechPack: selection.effectivePack,
     speechRequestedPack: speechPack,
     speechLanguage: selection.language,
+    speechHotwords,
     speechPacks,
   }
 }
@@ -3128,8 +3167,7 @@ function register() {
       } else if (session.config.fastDecision) {
         if (turns.onset(active)) onset.held()
       } else if (controller && !(task?.flow?.started && !task.flow.ended)) {
-        session.takeOver('正在听你的新指令')
-        onset.held()
+        if (turns.onset(active)) onset.held()
       } else if (!controller && (turns.followUp || turns.discardSegment)) {
         // A paused repair still needs the onset when fast routing is off.
         turns.onset()
@@ -3199,6 +3237,13 @@ function register() {
                 speechChanged = true
               }
               speechPrefsInitialized = true
+            }
+            if (typeof data.speechHotwords === 'string') {
+              const nextHotwords = normalizeSpeechHotwords(data.speechHotwords)
+              if (nextHotwords !== speechHotwords) {
+                speechHotwords = nextHotwords
+                speechChanged = true
+              }
             }
             if (speechChanged) {
               if (voiceTest.active) voiceTest.stop(undefined, { cancelled: true })

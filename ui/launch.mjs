@@ -132,8 +132,8 @@ export function askPolicyNote(policy, { dual = false, migrated = false } = {}) {
   const base =
     policy === 'turbo'
       ? dual
-        ? 'Turbo 仅本次会话生效（双脑）。在独立定位与低风险复核通过后，文字指令可自动执行点击、双击、右击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息；复核失败绝不降级，语音指令发送消息、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。'
-        : 'Turbo 仅本次会话生效。单脑模式下，文字指令可自动执行点击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息。语音指令发送消息、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。'
+        ? 'Turbo 仅本次会话生效（双脑）。点击须独立定位，操作须通过低风险复核。文字指令可自动执行点击、双击、右击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息。离线语音结束后，明确说出收件人和正文且与本次输入的单行草稿匹配时，可自动发送一次。其他语音发送、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。'
+        : 'Turbo 仅本次会话生效。单脑模式下，文字指令可自动执行点击、输入、拖动、Enter 和 Shift+Enter，也可自动发送普通单行消息。离线语音结束后，明确说出收件人和正文且与本次输入的单行草稿匹配时，可自动发送一次。其他语音发送、多行消息、密码字段、终端、删除、支付、发布和授权仍需确认。切换共享范围、结束控制或重启即清除。'
       : policy === 'smart'
         ? dual
           ? '智能审批（双脑）：仅在独立定位同意、当前动作获低风险票且画面与焦点仍有效时自动执行；复核失败绝不降级，发送与高风险操作始终确认。'
@@ -361,7 +361,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
   const phraseHint = () => {
     const lang = currentSpeechLanguage()
     const phrase = currentPhrase()
-    const seconds = currentSpeechPack() === 'multilingual' ? 15 : 12
+    const seconds = currentSpeechPack() === 'zh-en' ? 12 : 15
     const example = lang === 'auto'
     return pick(
       (example ? `Say a short phrase (e.g. “${phrase}”).` : `Say “${phrase}”.`) +
@@ -1496,6 +1496,12 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
               : endpoint
     const canGuide = !switching && (keyMode || customMode || ready)
     const displays = Array.isArray(caps.displays) ? caps.displays : []
+    if (selectedDisplayId == null && displays.length) {
+      try {
+        const savedDisplay = localStorage.getItem('lastDisplayId')
+        if (savedDisplay && displays.some((d) => String(d.id) === savedDisplay)) selectedDisplayId = savedDisplay
+      } catch {}
+    }
     selectedDisplayId = syncDisplayOptions($('launchDisplay'), caps.displays, selectedDisplayId)
     const missingDisplay = selectedDisplayId === ''
     if (missingDisplay) {
@@ -1652,22 +1658,32 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     const speechPack = currentSpeechPack()
     if ($('launchSpeechLang').value !== speechLang) $('launchSpeechLang').value = speechLang
     if ($('launchSpeechPack').value !== speechPack) $('launchSpeechPack').value = speechPack
+    if ($('launchSpeechHotwordsBox')) $('launchSpeechHotwordsBox').hidden = speechPack !== 'qwen3'
+    if ($('launchSpeechHotwords') && document.activeElement !== $('launchSpeechHotwords')) {
+      $('launchSpeechHotwords').value = caps?.speechHotwords || ''
+    }
     const phraseKey = `${Boolean(caps.voice)}:${speechPack}:${speechLang}`
     if ($('checkPhrase').disabled !== !caps.voice || (!micCheck && phraseKey !== lastPhraseKey)) {
       $('phraseResult').textContent = caps.voice ? phraseHint() : missingPack()
       $('checkPhrase').disabled = !caps.voice
       lastPhraseKey = phraseKey
     }
-    const sizeLabel = speechPack === 'multilingual' ? '198 MB' : '134 MB'
-    $('launchSpeechNote').textContent = speechPack === 'multilingual'
+    const sizeLabel = speechPack === 'qwen3' ? '838 MB' : speechPack === 'multilingual' ? '198 MB' : '134 MB'
+    $('launchSpeechNote').textContent = speechPack === 'qwen3'
       ? pick(
-          'Whisper Base + Silero VAD recognizes Bengali, Hindi, Chinese and English locally. For offline import, put silero_vad.onnx next to the .tar.bz2 file. A connected remote model may receive transcripts and screenshots.',
-          'Whisper Base + Silero VAD 在本机识别孟加拉语、印地语、中文和英文。离线导入时请将 silero_vad.onnx 与 .tar.bz2 归档放在同一目录。连接远程模型后，转写文字和画面可能发给该模型。',
-          'Whisper Base + Silero VAD reconoce bengalí, hindi, chino e inglés en el dispositivo. Para importar sin conexión, coloca silero_vad.onnx junto al archivo .tar.bz2. El modelo remoto conectado puede recibir transcripciones y capturas.',
+          'Qwen3-ASR 0.6B + Silero VAD delivers high-accuracy local recognition across 30 languages and 22 Chinese dialects and accents and supports custom hotwords. For offline import, put silero_vad.onnx next to the .tar.bz2 file.',
+          'Qwen3-ASR 0.6B + Silero VAD 提供高精度本机语音识别，支持 30 种语言、22 种中文方言和口音、中英混说与自定义热词。离线导入时请将 silero_vad.onnx 与 .tar.bz2 归档放在同一目录。',
+          'Qwen3-ASR 0.6B + Silero VAD ofrece reconocimiento local de alta precisión en 30 idiomas y 22 dialectos y acentos del chino con palabras clave personalizadas. Para importar sin conexión, coloca silero_vad.onnx junto al archivo .tar.bz2.',
         )
-      : t(caps.voice && caps.voiceSource === 'bundled'
-          ? '已内置中英语音包，断网即可离线使用。'
-          : '从 GitHub 下载并校验，或导入本地 .tar.bz2 离线归档，安装后可离线使用。')
+      : speechPack === 'multilingual'
+        ? pick(
+            'Whisper Base + Silero VAD recognizes Bengali, Hindi, Chinese and English locally. For offline import, put silero_vad.onnx next to the .tar.bz2 file. A connected remote model may receive transcripts and screenshots.',
+            'Whisper Base + Silero VAD 在本机识别孟加拉语、印地语、中文和英文。离线导入时请将 silero_vad.onnx 与 .tar.bz2 归档放在同一目录。连接远程模型后，转写文字和画面可能发给该模型。',
+            'Whisper Base + Silero VAD reconoce bengalí, hindi, chino e inglés en el dispositivo. Para importar sin conexión, coloca silero_vad.onnx junto al archivo .tar.bz2. El modelo remoto conectado puede recibir transcripciones y capturas.',
+          )
+        : t(caps.voice && caps.voiceSource === 'bundled'
+            ? '已内置中英语音包，断网即可离线使用。'
+            : '从 GitHub 下载并校验，或导入本地 .tar.bz2 离线归档，安装后可离线使用。')
     if (!voiceState) return
     const loading = voiceState === 'loading' || voiceState === 'importing'
     const failed = voiceState === 'failed' || voiceState === 'importFailed'
@@ -1812,6 +1828,12 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
         countdown: false,
       })
       if (savePolicy) saveAskPolicy(askPolicy)
+      try {
+        localStorage.setItem('macLastDesktop', 'vision')
+        if (selectedDisplayId != null && selectedDisplayId !== '') {
+          localStorage.setItem('lastDisplayId', String(selectedDisplayId))
+        }
+      } catch {}
       if (command) await call('submit', command)
     } catch (e) {
       if (compact) step('desktop')

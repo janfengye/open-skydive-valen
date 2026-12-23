@@ -1545,6 +1545,387 @@ test('a manual edit in the editor fixture keeps recovery paused without another 
   assert.equal(calls, 1)
 })
 
+test('read-only question followed by spoken correction verifies completed input just like resume and never duplicates it', async () => {
+  for (const pathKind of ['resume', 'spoken-correction', 'two-step-revise']) {
+    const editor = createRecoveryEditor()
+    const verifier = editor.createVerifier()
+    let checkCalls = 0
+    const offeredTexts = []
+    let heldAck = null
+    const { session } = harness(
+      {
+        focusToken: () => editor.getFocusToken(),
+        plan: ({ rounds, observe, validationFeedback }) => {
+          observe({ hash: String(rounds) })
+          if (validationFeedback) return [done]
+          // Mock planner proposes the original text again after recovery.
+          return [{ name: 'type', text: '项目计划' }, done]
+        },
+        perform: editor.createPerformHandler((handle) => {
+          if (editor.getRecord().typePerformCount === 1) {
+            handle.applyAll()
+            session.takeOver()
+            heldAck = handle
+            return
+          }
+          handle.applyAll()
+          handle.resolve()
+        }),
+        captureInputRecovery: ({ action, focus, authorization, signal }) =>
+          verifier.capture({
+            authorization: { ...authorization, approvalId: String(authorization.approvalId) },
+            window: { focusToken: focus },
+            scope: { shared: true },
+            expectedText: action.text,
+            signal,
+          }),
+        checkInputRecovery: ({ token, authorization }, signal) => {
+          checkCalls++
+          return verifier.check({
+            token,
+            authorization: { ...authorization, approvalId: String(authorization.approvalId) },
+            window: { focusToken: editor.getFocusToken() },
+            scope: { shared: true },
+            signal,
+          })
+        },
+        releaseInputRecovery: (token) => verifier.release(token),
+      },
+      { mode: 'vision', desktop: true, reviseGoal: true },
+    )
+
+    const work = session.submit('输入项目计划')
+    await tick()
+    assert.equal(session.state.phase, 'review', pathKind)
+    session.review(session.state.id, true, { verifyInput: true })
+    await tick()
+    assert.ok(heldAck, pathKind)
+    heldAck.resolve()
+    await work
+    assert.equal(session.state.phase, 'paused', pathKind)
+    assert.equal(editor.getText(), '项目计划', pathKind)
+
+    // Ask a read-only question while paused.
+    await session.submit('What did you just do?', { voice: true })
+    assert.equal(session.state.phase, 'paused', pathKind)
+
+    const origAsk = session.ask.bind(session)
+    session.ask = (action, ...rest) => {
+      if (action?.name === 'type') offeredTexts.push(action.text)
+      return origAsk(action, ...rest)
+    }
+
+    if (pathKind === 'resume') {
+      await session.resume()
+    } else if (pathKind === 'spoken-correction') {
+      await session.submit('改口：保留原文，补充备注，不要发送', { voice: true })
+    } else {
+      await session.submit('改口', { voice: true })
+      assert.equal(session.state.phase, 'paused', pathKind)
+      await session.submit('保留原文，补充备注，不要发送', { voice: true })
+    }
+
+    assert.equal(checkCalls, 1, `${pathKind}: expected 1 field check before planning`)
+    assert.deepEqual(offeredTexts, [], `${pathKind}: known complete text must never be proposed again`)
+    assert.equal(editor.getText(), '项目计划', `${pathKind}: editor must contain one copy`)
+    assert.equal(editor.getRecord().typePerformCount, 1, `${pathKind}: no second type perform`)
+    assert.equal(editor.getRecord().sendCount, 0, `${pathKind}: never sends`)
+    verifier.dispose()
+  }
+})
+
+test('spoken correction after partial prefix offers only the missing suffix, and manual edit or expired evidence stays paused', async () => {
+  // 1. Partial prefix: offer only the unambiguous missing suffix for fresh approval.
+  for (const [revision, keep, twoStep] of [
+    ['改口：保留原文，补充备注，不要发送', true],
+    ['Revise: keep the original text, do not send', true],
+    ['Modificar: conserva el texto original', true],
+    ['改口：标题改成项目总结', false],
+    ['改口：标题改成项目进度', false],
+    ['改口：保留原文，标题改成项目总结', false],
+    ['改口：不要再输入计划，改成项目总结', false],
+    ['改口：不要再输入任何文字', false],
+    ['不要再输入任何文字', false, true],
+    ['Revise: change the title to Project Summary', false],
+    ['Modificar: cambia el título', false],
+  ]) {
+    const editor = createRecoveryEditor()
+    const verifier = editor.createVerifier()
+    let heldAck = null
+    const { session, states } = harness(
+      {
+        focusToken: () => editor.getFocusToken(),
+        plan: ({ rounds, observe }) => {
+          observe({ hash: String(rounds) })
+          return rounds > 1 ? [done] : [{ name: 'type', text: '项目计划' }, done]
+        },
+        perform: editor.createPerformHandler((handle) => {
+          if (editor.getRecord().typePerformCount === 1) {
+            handle.applyPrefix(2)
+            session.takeOver()
+            heldAck = handle
+            return
+          }
+          handle.applyAll()
+          handle.resolve()
+        }),
+        captureInputRecovery: ({ action, focus, authorization, signal }) =>
+          verifier.capture({
+            authorization: { ...authorization, approvalId: String(authorization.approvalId) },
+            window: { focusToken: focus },
+            scope: { shared: true },
+            expectedText: action.text,
+            signal,
+          }),
+        checkInputRecovery: ({ token, authorization }, signal) =>
+          verifier.check({
+            token,
+            authorization: { ...authorization, approvalId: String(authorization.approvalId) },
+            window: { focusToken: editor.getFocusToken() },
+            scope: { shared: true },
+            signal,
+          }),
+        releaseInputRecovery: (token) => verifier.release(token),
+      },
+      { mode: 'vision', desktop: true, reviseGoal: true },
+    )
+
+    const work = session.submit('输入项目计划')
+    await tick()
+    session.review(session.state.id, true, { verifyInput: true })
+    await tick()
+    heldAck.resolve()
+    await work
+    assert.equal(editor.getText(), '项目')
+
+    await session.submit('What did you just do?', { voice: true })
+    if (twoStep) await session.submit('改口', { voice: true })
+    const revised = session.submit(revision, { voice: true })
+    await tick()
+    if (!keep) {
+      assert.equal(session.state.phase, 'paused', revision)
+      await revised
+      if (twoStep) await session.submit('What did you just do?', { voice: true })
+      const resumed = session.resume()
+      await tick()
+      assert.equal(session.state.phase, 'paused', revision)
+      await resumed
+      assert.equal(states.filter((state) => state.phase === 'review').length, 1, revision)
+      assert.equal(editor.getText(), '项目')
+      assert.equal(editor.getRecord().typePerformCount, 1)
+      assert.equal(editor.getRecord().sendCount, 0)
+      session.stop()
+      verifier.dispose()
+      continue
+    }
+    assert.equal(session.state.phase, 'review')
+    assert.match(session.state.text, /计划/)
+    assert.doesNotMatch(session.state.text, /项目计划/)
+    assert.equal(session.state.review, '只补输经核验缺少的文字')
+    session.review(session.state.id, true)
+    await revised
+    assert.equal(editor.getText(), '项目计划')
+    assert.equal(editor.getRecord().typePerformCount, 2)
+    assert.equal(editor.getRecord().sendCount, 0)
+    verifier.dispose()
+  }
+
+  // 2. Manual edit or expired evidence: preserve edit and stay paused with zero new inputs.
+  for (const mode of ['manual-edit', 'expired-evidence']) {
+    const editor = createRecoveryEditor()
+    const verifier = editor.createVerifier()
+    let heldAck = null
+    let capturedToken = null
+    const { session } = harness(
+      {
+        focusToken: () => editor.getFocusToken(),
+        plan: ({ rounds, observe }) => {
+          observe({ hash: String(rounds) })
+          return [{ name: 'type', text: '项目计划' }, done]
+        },
+        perform: editor.createPerformHandler((handle) => {
+          handle.applyPrefix(2)
+          session.takeOver()
+          heldAck = handle
+        }),
+        captureInputRecovery: async ({ action, focus, authorization, signal }) => {
+          const cap = await verifier.capture({
+            authorization: { ...authorization, approvalId: String(authorization.approvalId) },
+            window: { focusToken: focus },
+            scope: { shared: true },
+            expectedText: action.text,
+            signal,
+          })
+          capturedToken = cap.token
+          return cap
+        },
+        checkInputRecovery: ({ token, authorization }, signal) =>
+          verifier.check({
+            token,
+            authorization: { ...authorization, approvalId: String(authorization.approvalId) },
+            window: { focusToken: editor.getFocusToken() },
+            scope: { shared: true },
+            signal,
+          }),
+        releaseInputRecovery: (token) => verifier.release(token),
+      },
+      { mode: 'vision', desktop: true, reviseGoal: true },
+    )
+
+    const work = session.submit('输入项目计划')
+    await tick()
+    session.review(session.state.id, true, { verifyInput: true })
+    await tick()
+    heldAck.resolve()
+    await work
+    editor.replaceText('手动改过的标题')
+    if (mode === 'expired-evidence') verifier.release(capturedToken)
+
+    await session.submit('What did you just do?', { voice: true })
+    await session.submit('改口：保留原文，补充备注，不要发送', { voice: true })
+    assert.equal(session.state.phase, 'paused', mode)
+    assert.equal(session.state.recovery?.status, 'uncertain', mode)
+    assert.equal(editor.getText(), '手动改过的标题', mode)
+    assert.equal(editor.getRecord().typePerformCount, 1, mode)
+    assert.equal(editor.getRecord().sendCount, 0, mode)
+    verifier.dispose()
+  }
+})
+
+test('new instruction never inherits previous approval and Stop cancels pending verification during spoken correction', async () => {
+  // 1. New instruction releases old recovery token and requires fresh approval.
+  {
+    const editor = createRecoveryEditor()
+    const verifier = editor.createVerifier()
+    let heldAck = null
+    let checkCalls = 0
+    let releaseCalls = 0
+    const { session } = harness(
+      {
+        focusToken: () => editor.getFocusToken(),
+        plan: ({ goal, rounds, observe }) => {
+          observe({ hash: `${goal}-${rounds}` })
+          if (rounds > 1) return [done]
+          return [{ name: 'type', text: goal.includes('周报') ? '本周总结' : '项目计划' }, done]
+        },
+        perform: editor.createPerformHandler((handle) => {
+          if (editor.getRecord().typePerformCount === 1) {
+            handle.applyAll()
+            session.takeOver()
+            heldAck = handle
+            return
+          }
+          handle.applyAll()
+          handle.resolve()
+        }),
+        captureInputRecovery: ({ action, focus, authorization, signal }) =>
+          verifier.capture({
+            authorization: { ...authorization, approvalId: String(authorization.approvalId) },
+            window: { focusToken: focus },
+            scope: { shared: true },
+            expectedText: action.text,
+            signal,
+          }),
+        checkInputRecovery: ({ token, authorization }, signal) => {
+          checkCalls++
+          return verifier.check({
+            token,
+            authorization: { ...authorization, approvalId: String(authorization.approvalId) },
+            window: { focusToken: editor.getFocusToken() },
+            scope: { shared: true },
+            signal,
+          })
+        },
+        releaseInputRecovery: (token) => {
+          releaseCalls++
+          return verifier.release(token)
+        },
+      },
+      { mode: 'vision', desktop: true, reviseGoal: true },
+    )
+
+    const work = session.submit('输入项目计划')
+    await tick()
+    session.review(session.state.id, true, { verifyInput: true })
+    await tick()
+    heldAck.resolve()
+    await work
+
+    const next = session.submit('新任务：写周报')
+    await tick()
+    assert.equal(releaseCalls, 1)
+    assert.equal(checkCalls, 0)
+    assert.equal(session.state.phase, 'review')
+    assert.match(session.state.text, /本周总结/)
+    session.stop()
+    await next
+    assert.equal(editor.getRecord().typePerformCount, 1)
+    verifier.dispose()
+  }
+
+  // 2. Stop remains effective while verification is pending during spoken correction.
+  {
+    const editor = createRecoveryEditor()
+    const verifier = editor.createVerifier()
+    let heldAck = null
+    const pendingCheck = Promise.withResolvers()
+    let checkSignal = null
+    let releaseCalls = 0
+    const { session } = harness(
+      {
+        focusToken: () => editor.getFocusToken(),
+        plan: ({ rounds, observe }) => {
+          observe({ hash: String(rounds) })
+          return [{ name: 'type', text: '项目计划' }, done]
+        },
+        perform: editor.createPerformHandler((handle) => {
+          handle.applyPrefix(2)
+          session.takeOver()
+          heldAck = handle
+        }),
+        captureInputRecovery: ({ action, focus, authorization, signal }) =>
+          verifier.capture({
+            authorization: { ...authorization, approvalId: String(authorization.approvalId) },
+            window: { focusToken: focus },
+            scope: { shared: true },
+            expectedText: action.text,
+            signal,
+          }),
+        checkInputRecovery: (_, signal) => {
+          checkSignal = signal
+          return pendingCheck.promise
+        },
+        releaseInputRecovery: (token) => {
+          releaseCalls++
+          return verifier.release(token)
+        },
+      },
+      { mode: 'vision', desktop: true, reviseGoal: true },
+    )
+
+    const work = session.submit('输入项目计划')
+    await tick()
+    session.review(session.state.id, true, { verifyInput: true })
+    await tick()
+    heldAck.resolve()
+    await work
+
+    const revised = session.submit('改口：保留原文，补充备注，不要发送', { voice: true })
+    await tick()
+    assert.ok(checkSignal && !checkSignal.aborted)
+    session.stop()
+    assert.equal(checkSignal.aborted, true)
+    assert.equal(releaseCalls, 1)
+    assert.equal(session.state.phase, 'idle')
+    assert.equal(session.task, null)
+    pendingCheck.resolve({ status: 'prefix', prefixLength: 2 })
+    await revised
+    assert.equal(session.state.phase, 'idle')
+    assert.equal(editor.getRecord().typePerformCount, 1)
+    verifier.dispose()
+  }
+})
+
 test('takeover while re-observing cannot turn a stale confirmation into a second click', async () => {
   const hold = Promise.withResolvers(),
     started = Promise.withResolvers()
@@ -3136,9 +3517,9 @@ test('local model-output validation errors self-correct once while HTTP/network 
   assert.equal(failed.session.state.phase, 'error')
   assert.equal(httpCalls, 1)
 
-  // Voice and localOcr tasks keep direct repeat errors in assertNextStep without StalePlan replans.
+  // Streaming voice flow and localOcr tasks keep direct repeat errors in assertNextStep without StalePlan replans.
   for (const [opts, submitOpts] of [
-    [{ desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false }, { voice: true }],
+    [{ desktop: true, mode: 'vision', fastClicks: true, countdown: false, quick: false }, { voice: true, flow: { hold: false, cancel() {} } }],
     [{ desktop: true, mode: 'vision', localOcr: true, countdown: false, quick: false }, {}],
   ]) {
     let seenErr
@@ -3389,7 +3770,9 @@ test('exhausted planning retries explain the cause and live proposals fail immed
 const sendMessage = (text) => ({ name: 'click', x: 967, y: 967, messageReview: { recipient: 'Team', text } })
 const typeDraft = (text) => ({ name: 'type', text })
 
-async function runClickSequence(steps, { recover, approve = () => true, askPolicy = 'turbo' } = {}) {
+async function runClickSequence(steps, {
+  recover, approve = () => true, askPolicy = 'turbo', voice = false, goal = 'Reply to messages',
+} = {}) {
   const reviews = []
   const feedback = []
   const { session, actions } = harness({
@@ -3402,15 +3785,76 @@ async function runClickSequence(steps, { recover, approve = () => true, askPolic
       }
       return [steps[task.history.length] ?? done]
     },
-  }, { desktop: true, mode: 'vision', askPolicy, quick: false })
+  }, { desktop: true, mode: 'vision', askPolicy, turboAutoSend: askPolicy === 'turbo', quick: false })
   session.publish = (state) => {
     if (state.phase !== 'review') return
     reviews.push(state)
     queueMicrotask(() => session.review(state.id, approve(state)))
   }
-  await session.submit('Reply to messages')
+  await session.submit(goal, { voice })
   return { actions, reviews, feedback, state: session.state }
 }
+
+test('Turbo sends once for an explicit completed voice request with a matching local draft', async () => {
+  for (const [goal, recipient, text] of [
+    ['请给小李发送晚上好。', '小李', '晚上好。'],
+    ['Please send Hello to Alex.', 'Alex', 'Hello'],
+    ['Envía Hola a Ana', 'Ana', 'Hola'],
+  ]) {
+    const messageReview = { recipient, text }
+    const enter = { name: 'key', key: 'enter', messageReview }
+    const send = { ...sendMessage(text), messageReview }
+    for (const action of [enter, send]) {
+      const { actions, reviews } = await runClickSequence(
+        [typeDraft(text), action, typeDraft(text), enter],
+        { voice: true, goal, approve: () => false },
+      )
+      assert.deepEqual(actions.map((a) => a.name), ['type', action.name, 'type'], goal)
+      assert.deepEqual(reviews.map((r) => r.messageReview), [messageReview])
+    }
+  }
+})
+
+test('Turbo never reconstructs voice consent from altered text or multiple recipients', async () => {
+  for (const [goal, recipient, text] of [
+    ['Send https://example.org/A to Alex', 'Alex', 'https://example.org/a'],
+    ['Send Hi to Alex and send Bye to Bob', 'Bob', 'Hi to Alex and send Bye'],
+    ['给小李发送你好再给小王发送晚安', '小李', '你好再给小王发送晚安'],
+    ['给小李和小王发送你好', '小李和小王', '你好'],
+    ['Send Hi to Alex and Bob', 'Alex and Bob', 'Hi'],
+    ['Envía Hola a Ana y Luis', 'Ana y Luis', 'Hola'],
+  ]) {
+    const send = { name: 'key', key: 'enter', messageReview: { recipient, text } }
+    const { actions, reviews } = await runClickSequence(
+      [typeDraft(text), send], { voice: true, goal, approve: () => false },
+    )
+    assert.deepEqual(actions.map((a) => a.name), ['type'], goal)
+    assert.deepEqual(reviews.map((r) => r.messageReview), [send.messageReview], goal)
+  }
+})
+
+test('Turbo waits for confirmation on ambiguous, stale, edited or explicitly flagged voice sends', async () => {
+  const goal = 'Send Hello to Team'
+  const draft = typeDraft('Hello')
+  const send = sendMessage('Hello')
+  for (const [request, steps] of [
+    ['Draft Hello to Team', [draft, send]],
+    ['Do not send Hello to Team', [draft, send]],
+    ['Send Hello to Alex', [draft, send]],
+    ['Send Goodbye to Team', [draft, send]],
+    [goal, [send]],
+    [goal, [typeDraft('Other'), send]],
+    [goal, [draft, { name: 'key', key: 'left' }, send]],
+    [goal, [draft, { ...send, review: '请确认发送这条消息。' }]],
+    [goal, [draft, { name: 'key', key: 'enter' }]],
+    [goal, [draft, { name: 'click', x: 967, y: 967, note: 'Send' }]],
+  ]) {
+    const { actions, reviews } = await runClickSequence(steps, { voice: true, goal: request, approve: () => false })
+    assert.deepEqual(actions.map((a) => a.name), steps.slice(0, -1).map((a) => a.name), request)
+    assert.equal(reviews.length, 1, request)
+    assert.equal(reviews[0].countdownMs, 0)
+  }
+})
 
 test('Smart reviews each new draft at the same Send button, including multiline replies', async () => {
   const first = sendMessage('Reply 1')
@@ -4080,4 +4524,133 @@ test('transient voice hold released while perform() unwinds its abort still paus
     uncertain: false,
     complete: false,
   })
+})
+
+function approveEachReview(session) {
+  const reviews = []
+  session.publish = (state) => {
+    if (state.phase !== 'review') return
+    reviews.push(state)
+    queueMicrotask(() => session.review(state.id, true))
+  }
+  return reviews
+}
+
+test('repeated-click detection is scoped per foreground app so multi-app chat workflows can reuse composer/send coordinates', async () => {
+  let activeApp = 'Feishu'
+  const performed = []
+  const steps = [
+    [{ name: 'click', x: 300, y: 744 }, { name: 'type', text: '晚上好' }],
+    [{ name: 'click', x: 938, y: 853, messageReview: { recipient: '张智雄', text: '晚上好' } }],
+    [{ name: 'click', x: 532, y: 952, note: '飞书已发送，接下来切换京me发送' }],
+    [{ name: 'click', x: 300, y: 744 }, { name: 'type', text: '晚上好' }],
+    [{ name: 'click', x: 938, y: 853, messageReview: { recipient: '张智雄', text: '晚上好' } }],
+    [done],
+  ]
+  const { session } = harness(
+    {
+      focusToken: () => activeApp,
+      focusName: () => activeApp,
+      async plan(task) {
+        await task.observeAfterInput(async () => `${activeApp}-${task.rounds}`, String)
+        return steps[task.rounds - 1]
+      },
+      perform(a) {
+        performed.push([activeApp, a.name])
+        if (a.name === 'click' && a.x === 532 && a.y === 952) activeApp = 'JingME'
+      },
+    },
+    { desktop: true, mode: 'vision', brain: 'single', askPolicy: 'turbo', quick: false },
+  )
+  const reviews = approveEachReview(session)
+  await session.submit('打开飞书和京me分别给张智雄发送晚上好', { voice: true })
+  assert.deepEqual(reviews.flatMap((s) => s.messageReview?.text ?? []), ['晚上好', '晚上好'])
+  assert.equal(session.state.phase, 'done')
+  assert.deepEqual(performed, [
+    ['Feishu', 'click'],
+    ['Feishu', 'type'],
+    ['Feishu', 'click'],
+    ['Feishu', 'click'],
+    ['JingME', 'click'],
+    ['JingME', 'type'],
+    ['JingME', 'click'],
+  ])
+})
+
+test('offline voice tasks can re-focus the composer, confirm each send and compose multiline drafts in Turbo', async () => {
+  const performed = []
+  const steps = [
+    [{ name: 'scroll', dy: -400, note: '上翻查看历史，尚未发送' }],
+    [{ name: 'scroll', dy: -400, note: '继续上翻，尚未发送' }],
+    [{ name: 'scroll', dy: -400, note: '第三屏历史，尚未发送' }],
+    [{ name: 'click', x: 635, y: 896 }, { name: 'type', text: '消息一' }],
+    [{ name: 'click', x: 956, y: 896, messageReview: { recipient: '丁晟元', text: '消息一' } }],
+    [{ name: 'click', x: 632, y: 896 }, { name: 'type', text: '消息二' }],
+    [{ name: 'click', x: 956, y: 896, messageReview: { recipient: '丁晟元', text: '消息二' } }],
+    [{ name: 'move', x: 629, y: 785, note: '悬停消息准备引用回复，均未发送' }],
+    [{ name: 'rightClick', x: 629, y: 785, note: '右键打开回复菜单，尚未发送' }],
+    [{ name: 'click', x: 630, y: 896 }, { name: 'type', text: '第一行' }],
+    [{ name: 'key', key: 'shift+enter' }],
+    [{ name: 'type', text: '第二行' }],
+    [{ name: 'key', key: 'shift+enter' }],
+    [{ name: 'type', text: '第三行' }],
+    [done],
+  ]
+  const { session } = harness(
+    {
+      focusToken: () => 'Feishu',
+      focusName: () => 'Feishu',
+      async plan(task) {
+        await task.observeAfterInput(async () => `frame-${task.rounds}`, String)
+        return steps[task.rounds - 1]
+      },
+      perform(a) {
+        performed.push(a.name === 'key' ? `key:${a.key}` : a.name)
+      },
+    },
+    { desktop: true, mode: 'vision', brain: 'single', askPolicy: 'turbo', quick: false },
+  )
+  const reviews = approveEachReview(session)
+  await session.submit('在飞书发两条消息然后输入三行草稿', { voice: true })
+  assert.equal(session.state.phase, 'done')
+  assert.deepEqual(reviews.flatMap((s) => s.messageReview?.text ?? []), ['消息一', '消息二'])
+  assert.ok(reviews.every((s) => !s.countdownMs && !s.taskReview))
+  assert.deepEqual(performed, [
+    'scroll', 'scroll', 'scroll',
+    'click', 'type', 'click',
+    'click', 'type', 'click',
+    'move', 'rightClick',
+    'click', 'type', 'key:shift+enter', 'type', 'key:shift+enter', 'type',
+  ])
+})
+
+test('a stale focus after Enter, click or double-click pauses before typing into an unexpected app', async () => {
+  for (const first of [{ name: 'key', key: 'enter' }, click, { ...click, name: 'doubleClick' }]) {
+    let focus = 'Finder'
+    let calls = 0
+    const { session, actions } = harness(
+      {
+        focusToken: () => focus,
+        focusName: () => focus,
+        async plan(task) {
+          calls++
+          await task.observeAfterInput(async () => `${focus}-${calls}`, String)
+          if (calls === 1) return [first]
+          if (calls === 2) {
+            focus = 'Messages'
+            throw new StalePlan('focus')
+          }
+          return calls === 3 ? [{ name: 'type', text: '256*384' }] : [done]
+        },
+      },
+      { desktop: true, mode: 'vision', brain: 'single', askPolicy: 'turbo', quick: false },
+    )
+    approveEachReview(session)
+    await session.submit('打开计算器算 256*384', { voice: true })
+    assert.equal(session.state.phase, 'paused')
+    assert.match(session.state.text, /目标窗口已切换/)
+    assert.equal(calls, 2)
+    assert.deepEqual(actions, [first])
+    session.stop()
+  }
 })
