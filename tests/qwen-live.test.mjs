@@ -1113,6 +1113,13 @@ test('Qwen waits for the matching recording before allowing microphone proposals
 test('#223: target corrections reject stale/substring goals and accept only exact revised target (text & mic, EN & ZH)', async (t) => {
   const cases = [
     {
+      name: 'EN Switch that to Active',
+      initial: 'Choose Completed.',
+      correction: 'Switch that to Active.',
+      staleGoals: ['Click Completed', 'Click Inactive'],
+      validGoal: 'Click Active',
+    },
+    {
       name: 'EN Use Active instead',
       initial: 'Choose Completed.',
       correction: 'Use Active instead.',
@@ -1130,6 +1137,13 @@ test('#223: target corrections reject stale/substring goals and accept only exac
       name: 'ZH 换成进行中',
       initial: '选择已完成',
       correction: '换成进行中',
+      staleGoals: ['点击已完成', '点击进行'],
+      validGoal: '点击进行中',
+    },
+    {
+      name: 'ZH 换为进行中',
+      initial: '选择已完成',
+      correction: '换为进行中',
       staleGoals: ['点击已完成', '点击进行'],
       validGoal: '点击进行中',
     },
@@ -1228,6 +1242,8 @@ test('#223: ambiguous/empty corrections keep paused.active, unclearIntent, and r
   const ambiguous = [
     '改成',
     '换成',
+    '换为',
+    '换为哪个？',
     '改成哪个？',
     '换成那个',
     '换那个',
@@ -1235,6 +1251,7 @@ test('#223: ambiguous/empty corrections keep paused.active, unclearIntent, and r
     '不对，改成哪个？',
     '等等，换成那个',
     'Change it',
+    'Switch that to',
     'Use instead',
     'Use that instead',
     'Type secret123 instead',

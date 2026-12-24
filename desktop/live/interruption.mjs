@@ -10,7 +10,7 @@ export const CONTINUATION_POLICY =
   ' After interruption wait for explicit continuation. Use a new frame and call ID. ' +
   'For the goal repeat the user’s request or latest corrected target. Never repeat a completed or uncertain input.'
 
-export const continuation = /^(?:continue|resume|继续)[.!。！]?$/i
+export const continuation = /^(?:(?:please\s+)?(?:continue|resume)|请?(?:继续(?:执行|操作)?|接着做))[.!。！]?$/i
 
 function summary(text) {
   if (isSensitiveLabel(text) || containsSecretOrSensitive(text)) return '[redacted]'
@@ -22,7 +22,7 @@ function summary(text) {
 // Coordinates and the actual control still need review on the new frame.
 export function target(text) {
   return text.trim().toLowerCase().replace(/[.!。！]+$/, '')
-    .replace(/^(?:(?:use|choose|select|pick|click)\s+|点击|选择|改成|换成|改为)/, '')
+    .replace(/^(?:(?:use|choose|select|pick|click)\s+|点击|选择|[改换][成为用])/, '')
     .replace(/\s+instead$/, '').replace(/^["“]|["”]$/g, '').trim()
 }
 
@@ -81,7 +81,7 @@ export class LiveGoal {
       if (!continuation.test(text)) {
         const edit = goalCorrection(text)
         const selection = (edit ?? text).replace(/^(?:等一下|等等|慢着)[\s,，.。!！:：…]*/, '')
-        if (/^(?:改成|换成|改为)/.test(selection)) {
+        if (/^[改换][成为用]/.test(selection)) {
           // A paused selection can be revised with just a control label.
           this.revision = !questionKind(selection) && voiceLabel('点击' + target(selection)) ? summary(selection) : ''
         } else if (edit !== undefined && !questionKind(edit)) {

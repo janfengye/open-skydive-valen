@@ -1,8 +1,8 @@
 # Your first session with Open Skydive
 
-[简体中文](getting-started.zh-CN.md) · [Download v0.6.4](../README.md#download) · [Run from source](../README.md#build) · [MCP setup](mcp.md)
+[简体中文](getting-started.zh-CN.md) · [Download v0.6.5](../README.md#download) · [Run from source](../README.md#build) · [MCP setup](mcp.md)
 
-> This guide covers [Open Skydive v0.6.4](../README.md#download). Practice offline first, then choose which display or region to share.
+> This guide covers [Open Skydive v0.6.5](../README.md#download). Practice offline first, then choose which display or region to share.
 
 ## 1. Try the offline practice canvas (no key or permissions)
 
@@ -57,7 +57,7 @@ Choose **Connect your desktop** on the welcome screen (from the practice canvas,
 - **OpenAI.** Choose OpenAI to use `gpt-6.1-terra`. Paste your [OpenAI API key](https://platform.openai.com/api-keys) and click **Test connection**. Use **More settings → Model connection** to choose `gpt-6-luna`, `gpt-6.2-sol` or a custom model ID supporting Responses image input and JSON output.
 - **DeepSeek:** Uses DeepSeek V4.1 Flash (`deepseek-flash`). Paste your [DeepSeek API key](https://platform.deepseek.com/api_keys) and click **Test connection**.
 - **Gemini Vision.** Paste a Google AI Studio key and click **Test connection**. Presets cover `gemini-helium` (default), `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-4-carbon`. You can also set `GEMINI_API_KEY` and optionally `GEMINI_MODEL`.
-- **Anthropic Claude, OpenRouter and NVIDIA NIM.** Use `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, or the **NVIDIA NIM** vision preset in v0.6.3.
+- **Anthropic Claude, OpenRouter and NVIDIA NIM.** Use `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, or the **NVIDIA NIM** vision preset in v0.6.3. Direct Anthropic connections default to `claude-sonnet-4-6`. If you saved the retired Sonnet 4.5 model, update the model in Settings or `ANTHROPIC_MODEL`.
 - **Local models (Ollama / LM Studio):**
   - **Recommend a local model.** In More settings, select Ollama or LM Studio. The guide estimates [Qwen3-VL](https://ollama.com/library/qwen3-vl) tiers from free RAM, Apple unified memory or available NVIDIA VRAM where detected, and disk at the home folder or `OLLAMA_MODELS`. Actual model storage, context and caches can differ. Reuse a listed model or explicitly approve [Ollama download](https://docs.ollama.com/api/pull) and a synthetic blue-button location test. Cancel stops the request. Cached files may remain. No screen content, service startup or automatic provider change. Scan to select a passing model.
   - **Manual setup.** Start Ollama or LM Studio locally, enter the installed vision model ID, use the prefilled loopback URL and leave the key blank if unauthenticated.
@@ -95,7 +95,7 @@ Choose **Approval** with a desktop vision model and **Guide only** turned off. A
 
 Smart and Always ask before sending messages. **All three tiers** ask before sending by voice, sending via a saved workflow (v0.6.4), sending bulk messages or drafts containing secrets, deleting, paying, publishing, granting access, entering terminal commands, interacting with sensitive fields or protected regions, using dangerous shortcuts or entering multiline text.
 
-**Source builds from main.** In v0.6.4, voice sends always ask. On main, if you enable Turbo for this session, a completed offline voice command like “Send Hello to Alex” can send once by clicking Send or pressing Enter. The proposed recipient and text must match your command, and the assistant must have just typed the same single-line draft in the same window. Dual also requires the checks above. Requests to draft a message, unclear or multiple sends, live or streaming speech, workflow replays and any explicit review prompt still need your confirmation.
+**Voice sends in Turbo (v0.6.5+).** If you enable Turbo for this session, a completed offline voice command like “Send Hello to Alex” can send once by clicking Send or pressing Enter. The proposed recipient and text must match your command, and the assistant must have just typed the same single-line draft in the same window. Dual also requires the checks above. Requests to draft a message, unclear or multiple sends, live or streaming speech, workflow replays and any explicit review prompt still need your confirmation.
 
 **v0.6.1** has separate options for typed requests, including **Group keyboard approvals** and, in Single, **Auto-run routine steps**. AX clicks still require confirmation.
 
@@ -128,6 +128,8 @@ In **v0.6.2**, choose **Set up speech → Download · 134 MB** from Welcome (SHA
 
 In **v0.6.4**, you can also download or import the optional **Multilingual · Whisper Base + VAD (198 MB · MIT)** pack (`#145`) under **Offline speech pack**, adding Bengali (`বাংলা`, `bn`), Hindi (`हिन्दी`, `hi`), Polish (`pl`) and multilingual auto-detect (`auto`) while keeping all audio strictly on device. Unlike the default streaming `zh-en` Zipformer pack, this optional pack uses **VAD-segmented offline decoding** (`streaming: false`, no speculative streaming lookahead). As a compact `74M` model, Bengali (`bn`), Hindi (`hi`) and code-switched speech may output phonetic spelling variations or Latin romanization, whereas deterministic offline `bn`/`hi` shortcuts match Bengali and Devanagari Unicode script phrases; live-microphone WER and latency remain pending wider real-device verification.
 
+In **v0.6.5**, you can also download or import the optional **High-accuracy · Qwen3-ASR 0.6B + VAD (838 MB · Apache-2.0)** pack (`#279`) under **Offline speech pack**, supporting `auto`, `zh`, `en`, `hi`, and `pl` with a Silero VAD pre-roll ring and deterministic pinyin hotwords while keeping all audio strictly on device.
+
 - **Speech warmup.** Once a pack is installed, **Speech and action options → Preload local speech while ready** loads the recognizer without opening the mic. Turn it off there or launch with `SKYDIVE_SPEECH_WARMUP=0`.
 - **Local offline voice playback (off by default).** Enable this under **Speech and action options** for short completion, interruption and approval prompts. Speaker mode pauses mic input during playback. With headphones, enable **Headphone mode** to interrupt by speaking. **Esc** and **Stop speaking** also interrupt playback.
 
@@ -152,6 +154,10 @@ Enter both values again to replace the pair. A temporary connection overrides th
 - In **Tray & startup**, enable **Keep in system tray when closed**. Hiding stops active tasks, mic input, capture, Live Voice, offline playback and desktop bridge access. Reopening requires fresh screen consent and never resumes a task. **Start listening when revealed** is a separate opt-in. **Start silently at login** is available with tray residency on macOS and Windows.
 - In **Speech and action options → Voice trigger**, choose **In-panel push-to-talk (PTT)**. Hold the panel mic button or focus it and hold **Space**. Release to submit. **Esc**, losing focus or disconnecting the mic cancels the utterance.
 - **Global push-to-talk & customizable shortcuts (v0.6.3):** Opt into **Enable global push-to-talk (no focus steal)** to speak from any app without switching focus (defaults: `CommandOrControl+Shift+Space` on macOS/Linux X11, `CommandOrControl+Alt+Space` on Windows; `Alt+Space` / `Alt+Shift+Space` toggle voice; `Alt+Shift+X` emergency stop; `CommandOrControl+Shift+G` control numbers). Single-key, Shift-only and system/clipboard shortcuts are rejected. `Esc`, screen lock, sleep or a 60-second timeout cancels automatically. On **Wayland**, global key-release is unavailable to background apps, so the app degrades to in-panel PTT or toggle listening.
+- **Point and speak.** Enable **Allow local control reading (Accessibility)** and global push-to-talk. **Point and speak** is on by default when both are enabled. You can turn it off under local control reading for this desktop session. With desktop control idle, point at a named button in the foreground window. Hold the global shortcut, say “click this” or “click here”, and keep the pointer still until the review appears. Check the highlight and name before approving. Even Turbo asks first. Reviews expire after 60 seconds. If you take over, point and speak again to start a new action. Try Dry Run to preview without clicking.
+  To **drag**, point at the source, hold the shortcut, say “drag this there” and move to the destination before releasing the shortcut. Keep the pointer still until review. Check the arrow and both names. Use two distinct, named controls in the same foreground window. The app drags between their centers and cannot tell whether the destination will accept a drop. Dry Run shows the path without moving the mouse.
+
+  While Point and speak is on, each eligible global hold checks the control under the pointer locally at key-down. The pointing command uses no model or screenshots. Moving away during recognition, scrolling, switching windows, or an ambiguous or protected target cancels the click. This requires a supported global shortcut and local accessibility hit testing. In-panel speech and Live sessions do not bind a pointer.
 
 ### Limit a typed task
 
@@ -267,3 +273,25 @@ Compare the original (top) with the reply (bottom). For rewrites, **Control + Op
 In desktop Local mode, share a full display and enable local Accessibility reading. Use `/app open Safari` for an exact application bundle name under /Applications or the system application folders. Use `/app switch Safari`, `/app left Safari`, `/app right TextEdit`, `/app maximize TextEdit` or `/app restore TextEdit` with the running application name. Select the intended window by its ID, size and position in the confirmation dialog. Cancel is the default.
 
 Only visible windows fully inside the shared display qualify. The first layout is kept in memory for up to 32 windows until restore or session exit. Applications may constrain resizing. Check a partial resize and use restore if needed. No model connection, scripts or simulated mouse drags are required.
+
+### Record manual workflow drafts
+
+In desktop mode with **Allow local control reading (Accessibility)** enabled, open the Workflows panel and click **Record demonstration**. Focus the target window, hover over a named control until the panel shows `✓`, then click. Recording uses only local Accessibility and pointer sampling. Clicking a text field adds an empty parameter placeholder without capturing keystrokes or typed values. Password fields, clicks that fail hit-testing and clicks past the recording limit are skipped. Consecutive scrolls merge into one step when wheel counts are available; fill in a signed scroll distance in the draft (for example `300` down, `-300` up).
+
+Click **Recording · Done** to inspect each step, remove unnecessary parameter steps and save manually. Press Esc or leave sharing to discard the recording. Check replay behavior in Dry Run first; live replay keeps all existing approvals, duplicate-name disambiguation and sensitive-action checks.
+
+### Recursive desktop grid
+
+On desktops with foreground-window verification, type or hold push-to-talk and say `show grid` in Local mode. Call digits `1`–`9` (left-to-right, top-to-bottom) to narrow down up to four levels, or speak a full path such as `grid 537`. The blue pointer previews only. Say `grid click` and confirm manually to click. Say `hide grid` or press Esc to close.
+
+While the grid is visible, the shared region is checked locally; significant target or page changes require re-aiming. Move the panel aside or refocus the target window if it is covered or cannot be verified.
+
+### Repeated task reminder
+
+With goal verification enabled, if two verified tasks in the same session target the same application with matching controls and action order, the completion panel offers once to save them as a workflow. Different typed inputs still match and turn into placeholders in the save preview. Ignore the prompt if you do not want to save; nothing is saved or replayed automatically. Only the first 64 eligible templates are compared in memory and cleared on reset. Unverified completions, sensitive steps, unnamed coordinate clicks and dry runs are excluded.
+
+### Per-app preferences
+
+Focus the target application in desktop mode and enter `/prefs add Use formal tone in email`. Confirm the application name in the dialog. Use `/prefs list` to view preferences for that app, `/prefs remove 1` to delete the first entry, and `/prefs clear` to clear all entries for that app. Up to 5 entries per app, 160 characters each, shared by application name. Preferences are stored in plain text in local app data—do not store secrets.
+
+Single-model typed task planning displays and sends the current app's preferences, re-matching when you switch apps. Voice, Live sessions, Dual, Valen locate and offline shortcuts do not use them, and preferences never alter approval rules for sending or destructive actions. If the preferences file is corrupted, tasks skip it; confirm `/prefs recover` to back up the corrupted file locally and start fresh.
