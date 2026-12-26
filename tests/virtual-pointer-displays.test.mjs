@@ -9,6 +9,7 @@ import { executionSettings } from '../desktop/native-route.mjs'
 import {
   JitterFilter,
   createOverlayCaptureGuard,
+  setOverlayCaptureVisibility,
   isSyntheticMove,
   listDisplays,
   resolveDisplay,
@@ -1297,4 +1298,66 @@ test('createOverlayCaptureGuard rolls back depth and hidden state if hideWindow 
   assert.equal(restores, 1)
   assert.equal(guard.status().depth, 0)
   assert.equal(guard.status().hidden, false)
+})
+
+test('Wayland keeps the surface mapped and waits for hidden ink before sharing a capture', async () => {
+  const paint = Promise.withResolvers()
+  const events = []
+  const overlay = {
+    webContents: {
+      send: (_, { hidden }) => events.push(hidden ? 'hide ink' : 'show ink'),
+      executeJavaScript: () => paint.promise,
+    },
+    setOpacity: (value) => events.push(value),
+    hide: () => events.push('unmap'),
+    showInactive: () => events.push('remap'),
+  }
+  const toggle = (hidden) => setOverlayCaptureVisibility(overlay, hidden, 'wayland-portal')
+  const guard = createOverlayCaptureGuard({
+    isAlive: () => true,
+    hideWindow: () => toggle(true),
+    restoreWindow: () => toggle(false),
+    settleMs: 0,
+  })
+  guard.noteMark({ name: 'mark' })
+  const capture = () => withOverlayHidden(guard, () => events.push('capture'))
+  const both = Promise.all([capture(), capture()])
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(events, ['hide ink'])
+  paint.resolve()
+  await both
+  assert.deepEqual(events, ['hide ink', 'capture', 'capture', 'show ink'])
+
+  events.length = 0
+  setOverlayCaptureVisibility(overlay, true, 'native')
+  setOverlayCaptureVisibility(overlay, false, 'native')
+  assert.deepEqual(events, ['hide ink', 0, 'unmap', 'show ink', 1, 'remap'])
+})
+
+test('a missing Wayland paint fails closed and late replies cannot unblock a later capture', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const first = Promise.withResolvers()
+  const next = Promise.withResolvers()
+  const paints = [first, next]
+  let restored = 0
+  const guard = createOverlayCaptureGuard({
+    isAlive: () => true,
+    hideWindow: () => paints.shift().promise,
+    restoreWindow: () => restored++,
+  })
+  guard.noteMark({ name: 'mark' })
+  const capture = () => withOverlayHidden(guard, () => assert.fail('captured visible ink'))
+  const timeout = assert.rejects(capture(), /timed out/)
+  t.mock.timers.tick(1500)
+  await timeout
+  assert.equal(restored, 1)
+
+  const rejected = assert.rejects(capture(), /still visible/)
+  first.resolve()
+  await Promise.resolve()
+  t.mock.timers.tick(50)
+  next.reject(Error('Overlay still visible'))
+  await rejected
+  assert.equal(restored, 2)
+  assert.equal(guard.status().depth, 0)
 })

@@ -1,13 +1,35 @@
+import { ptBR } from './pt-br.mjs'
+
 const requested =
   (typeof location !== 'undefined' ? new URLSearchParams(location.search).get('lang') : '') ||
   (typeof localStorage !== 'undefined' ? localStorage.getItem('language') : '') ||
   globalThis.navigator?.language ||
   'en'
 const normalized = String(requested || '').toLowerCase()
-export const lang = normalized.startsWith('zh') ? 'zh' : normalized.startsWith('es') ? 'es' : 'en'
+export const lang = ['zh', 'es', 'pt'].find((code) => normalized.startsWith(code)) ?? 'en'
 export const en = lang !== 'zh'
 export const es = lang === 'es'
-export const pick = (english, chinese, spanish = english) => (lang === 'zh' ? chinese : lang === 'es' ? spanish : english)
+export const pick = (english, chinese, spanish = english) =>
+  lang === 'zh' ? chinese : lang === 'es' ? spanish : lang === 'pt' ? portuguese(english) : english
+
+// Some copy reaches pick() already formatted, such as "Step 3" or "Display 2".
+const portuguesePatterns = Object.keys(ptBR)
+  .filter((key) => /(?<!\{)\{\w+\}(?!\})/.test(key))
+  .map((key) => {
+    const source = key
+      .replace(/[.*+?^$()|[\]\\]/g, '\\$&')
+      .replace(/\{(\w+)\}/g, (_, name) => (name === 'n' ? '(?<n>\\d+)' : `(?<${name}>.*?)`))
+    return [new RegExp('^' + source + '$', 's'), ptBR[key]]
+  })
+
+function portuguese(english) {
+  if (Object.hasOwn(ptBR, english)) return ptBR[english]
+  for (const [pattern, translation] of portuguesePatterns) {
+    const values = pattern.exec(english)?.groups
+    if (values) return translation.replace(/\{(\w+)\}/g, (_, name) => values[name])
+  }
+  return english
+}
 
 const translations = {
   '后台检索超时，已停止。': 'Background search timed out.',
@@ -1216,6 +1238,76 @@ const translations = {
   "文字定位结果无效": "Invalid text match result.",
   "指令未确认，已暂停操作": "Instruction unconfirmed. Action paused.",
   "指令已更改，已暂停操作": "Instruction changed. Action paused.",
+  "分步引导与诊断": "Setup journey & diagnostics",
+  "设置分组": "Settings sections",
+  "常用": "General",
+  "权限": "Permissions",
+  "模型": "Models",
+  "扩展": "Extensions",
+  "让权后自动倒计时恢复": "Auto-resume countdown after yield",
+  "界面与胶囊外观": "Appearance & capsule",
+  "界面主题": "Theme",
+  "跟随系统": "System",
+  "浅色": "Light",
+  "深色": "Dark",
+  "胶囊尺寸": "Capsule size",
+  "紧凑": "Compact",
+  "标准": "Standard",
+  "大号": "Large",
+  "减少动态效果": "Reduce motion",
+  "窗口形态": "Window mode",
+  "切换胶囊模式": "Toggle capsule mode",
+  "更新源": "Update source",
+  "离线导入": "Import offline",
+  "知道了": "Got it",
+  "脱敏诊断信息": "Redacted diagnostics",
+  "查看摘要": "View summary",
+  "导出诊断": "Export diagnostics",
+  "首次使用引导": "First-run setup journey",
+  "隐私遮挡状态": "Privacy redaction status",
+  "正常": "Normal",
+  "共享已暂停": "Sharing paused",
+  "长任务屏幕事件摘要观察": "Long-task screen event observer",
+  "本机摘要服务": "Local observer service",
+  "仅规则摘要": "Rules only",
+  "本机摘要模型": "Local observer model",
+  "可选模型 ID": "Optional model ID",
+  "实验性落点对齐": "Experimental click alignment",
+  "保守否决（默认）": "Conservative veto (default)",
+  "吸附中心点（需复核）": "Snap center point (re-review)",
+  "吸附边界框（需复核）": "Snap bounding box (re-review)",
+  "偏好与语音记忆": "Preferences & voice memory",
+  "快捷动作与收藏": "Quick actions & favorites",
+  "桌面伙伴": "Desktop companion",
+  "本地文档工具（Office / PDF）": "Local document tools (Office / PDF)",
+  "独立窗口打开文档工具": "Open document tools dialog",
+  "日历与提醒草稿": "Calendar & reminder drafts",
+  "从选中文字或页面内容提取日程，核对时区与冲突后写入系统日历或导出 .ics。": "Extract events from selected text or page content, verify timezone and duplicates, then save to Calendar or export .ics.",
+  "打开日历草稿预览": "Open calendar draft preview",
+  "macOS 后台辅助操作": "macOS background accessibility",
+  "诊断后台能力": "Diagnose capabilities",
+  "隔离练习": "Isolated practice",
+  "动作上限": "Action limit",
+  "隔离后台工作流": "Isolated background workflows",
+  "议程示例": "Agenda demo",
+  "报价示例": "Quotes demo",
+  "这次不用": "Skip once",
+  "管理偏好": "Manage preferences",
+  "只教下一步与读屏建议": "One-shot guide & window suggestions",
+  "只教我": "Teach me",
+  "文档": "Docs",
+  "日历": "Calendar",
+  "日历草稿预览": "Calendar draft preview",
+  "收窄为胶囊": "Narrow to capsule",
+  "胶囊": "Capsule",
+  "隐藏到托盘": "Hide to tray",
+  "隐藏": "Hide",
+  "胶囊模式": "Capsule mode",
+  "文档预览": "Docs preview",
+  "日历预览": "Calendar preview",
+  "恢复执行": "Resume action",
+  "已对齐目标，原落点审批已撤销，请重新确认。": "Target aligned; prior approval was revoked. Please review again.",
+  "当前离线浏览器模式仅展示只读演示，桌面端支持完整操作。": "Offline browser mode shows a read-only demo. Full actions are available in the desktop app.",
 }
 const spanishTranslations = {
   'The focused field does not match the recorded control. Workflow stopped.': 'El campo activo no coincide con el control grabado. Se detuvo el flujo.',
@@ -2253,6 +2345,75 @@ const spanishTranslations = {
   "Allow local control reading (Accessibility)": "Permitir lectura local de controles (Accesibilidad)",
   "This session cannot verify top-level window occlusion; accessibility controls are read-only.": "Esta sesión no puede verificar la oclusión de la ventana superior; los controles de accesibilidad son de solo lectura.",
   "Sensitive control bounds could not be confirmed; accessibility targeting blocked.": "No se pudieron confirmar los límites del control sensible; selección por accesibilidad bloqueada.",
+  "Setup journey & diagnostics": "Guía inicial y diagnóstico",
+  "Settings sections": "Secciones de configuración",
+  "General": "General",
+  "Permissions": "Permisos",
+  "Models": "Modelos",
+  "Extensions": "Extensiones",
+  "Auto-resume countdown after yield": "Cuenta regresiva para reanudar tras ceder el control",
+  "Appearance & capsule": "Apariencia y cápsula",
+  "Theme": "Tema",
+  "System": "Sistema",
+  "Light": "Claro",
+  "Dark": "Oscuro",
+  "Capsule size": "Tamaño de cápsula",
+  "Compact": "Compacta",
+  "Standard": "Estándar",
+  "Large": "Grande",
+  "Reduce motion": "Reducir movimiento",
+  "Window mode": "Modo de ventana",
+  "Toggle capsule mode": "Alternar modo cápsula",
+  "Update source": "Fuente de actualización",
+  "Import offline": "Importar sin conexión",
+  "Got it": "Entendido",
+  "Redacted diagnostics": "Diagnóstico censurado",
+  "View summary": "Ver resumen",
+  "Export diagnostics": "Exportar diagnóstico",
+  "First-run setup journey": "Guía de configuración inicial",
+  "Privacy redaction status": "Estado de ocultación de privacidad",
+  "Sharing paused": "Compartición en pausa",
+  "Long-task screen event observer": "Observador de eventos de pantalla en tareas largas",
+  "Local observer service": "Servicio local de resumen",
+  "Rules only": "Solo reglas",
+  "Local observer model": "Modelo local de resumen",
+  "Optional model ID": "ID de modelo opcional",
+  "Experimental click alignment": "Alineación experimental de clics",
+  "Conservative veto (default)": "Veto conservador (predeterminado)",
+  "Snap center point (re-review)": "Ajustar al centro (requiere revisión)",
+  "Snap bounding box (re-review)": "Ajustar al contorno (requiere revisión)",
+  "Preferences & voice memory": "Preferencias y memoria de voz",
+  "Quick actions & favorites": "Acciones rápidas y favoritos",
+  "Desktop companion": "Compañero de escritorio",
+  "Local document tools (Office / PDF)": "Herramientas locales de documentos (Office / PDF)",
+  "Open document tools dialog": "Abrir ventana de documentos",
+  "Calendar & reminder drafts": "Borradores de calendario y recordatorios",
+  "Extract events from selected text or page content, verify timezone and duplicates, then save to Calendar or export .ics.": "Extrae eventos del texto seleccionado o de la página, revisa zona horaria y duplicados, y guarda en Calendario o exporta .ics.",
+  "Open calendar draft preview": "Abrir vista previa de calendario",
+  "macOS background accessibility": "Accesibilidad en segundo plano (macOS)",
+  "Diagnose capabilities": "Diagnosticar capacidades",
+  "Isolated practice": "Práctica aislada",
+  "Action limit": "Límite de acciones",
+  "Isolated background workflows": "Flujos aislados en segundo plano",
+  "Agenda demo": "Demo de agenda",
+  "Quotes demo": "Demo de cotizaciones",
+  "Skip once": "Omitir esta vez",
+  "Manage preferences": "Administrar preferencias",
+  "One-shot guide & window suggestions": "Guía paso a paso y sugerencias de ventana",
+  "Teach me": "Enséñame",
+  "Docs": "Docs",
+  "Calendar": "Calendario",
+  "Calendar draft preview": "Vista previa de calendario",
+  "Narrow to capsule": "Contraer a cápsula",
+  "Capsule": "Cápsula",
+  "Hide to tray": "Ocultar en la bandeja",
+  "Hide": "Ocultar",
+  "Capsule mode": "Modo cápsula",
+  "Docs preview": "Vista de docs",
+  "Calendar preview": "Vista de calendario",
+  "Resume action": "Reanudar acción",
+  "Target aligned; prior approval was revoked. Please review again.": "Destino alineado; la aprobación anterior fue revocada. Revisa de nuevo.",
+  "Offline browser mode shows a read-only demo. Full actions are available in the desktop app.": "El modo de navegador sin conexión muestra una demo de solo lectura. Las acciones completas están disponibles en la app de escritorio.",
 }
 
 const spanishSetupErrors = {
@@ -2396,6 +2557,13 @@ export function t(text) {
     const english = Object.hasOwn(translations, text) ? translations[text] : text
     return translateSpanish(text, english)
   }
+  const english = translateEnglish(text)
+  if (lang !== 'pt') return english
+  // Unknown text can come from a model, so only copy we translated is matched against patterns.
+  return english === text ? (Object.hasOwn(ptBR, text) ? ptBR[text] : text) : portuguese(english)
+}
+
+function translateEnglish(text) {
   if (Object.hasOwn(translations, text)) return translations[text]
   const deepseek = /^DeepSeek 请求失败 \(HTTP (\d+)\)/.exec(text)
   if (deepseek)
@@ -2451,12 +2619,12 @@ export function t(text) {
   }
   return text.replace(
     /^(点击|双击|右击|移动|标注|绘制|拖动|按下|输入|画箭头|等待|滚动|向上向左滚动|向上向右滚动|向下向左滚动|向下向右滚动|向上滚动|向下滚动|向左滚动|向右滚动)(?= |$)/,
-    (v) => verbs[v],
+    (v) => (lang === 'pt' ? portuguese(verbs[v]) : verbs[v]),
   )
 }
 
 export function localize() {
-  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : lang === 'es' ? 'es-419' : 'en'
+  document.documentElement.lang = { zh: 'zh-CN', es: 'es-419', pt: 'pt-BR' }[lang] ?? 'en'
   if (lang !== 'zh') {
     const it = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
     while (it.nextNode()) {
@@ -2470,9 +2638,11 @@ export function localize() {
     }
   }
   const language = document.getElementById('language')
-  const next = lang === 'en' ? 'es' : lang === 'es' ? 'zh' : 'en'
-  language.textContent = next === 'es' ? 'ES' : next === 'zh' ? '中文' : 'EN'
-  language.onclick = () => {
+  language.ariaLabel = { zh: '语言', en: 'Language', es: 'Idioma', pt: 'Idioma' }[lang]
+  language.value = lang
+  language.onchange = () => {
+    const next = language.value
+    if (next === lang || !['en', 'es', 'pt', 'zh'].includes(next)) return
     localStorage.setItem('language', next)
     if (window.sky) {
       window.sky.call('reloadLanguage')
